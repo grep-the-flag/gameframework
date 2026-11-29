@@ -67,7 +67,7 @@ executionEnvironments = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "--cov=gameframework --cov-report=term-missing --cov-fail-under=90"
+addopts = "--cov=gameframework --cov-report=term-missing --cov-fail-under=97"
 testpaths = ["tests"]
 
 [tool.coverage.run]

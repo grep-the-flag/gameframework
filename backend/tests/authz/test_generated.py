@@ -40,7 +40,6 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.play import TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus
 from gameframework.services.challenges import NoParticipationError, start_challenge
-from gameframework.services.definitions import DEFAULT_CONTRACT_RANGE
 from gameframework.services.passwords import hash_password
 from gameframework.services.preflight import compute_config_hash
 
@@ -157,26 +156,13 @@ def _make_publishable_draft(db: Session, *, minigame_id: str) -> tuple[EventDefi
     (confirmed by mutation, Step 2 report) even for a `story`-only edit.
     """
     digest = "sha256:" + uuid.uuid4().hex + uuid.uuid4().hex
-    # conftest.py's `make_event_definition`/`make_challenge` defaults
-    # (`contract_version="1.0"`, `minigame_version_range=">=1.0.0"`) are
-    # not valid document ranges — `>=A.B,<C.D` — because no other suite's
-    # fixture round-trips them through `existing_challenges_document`/
-    # `validate_definition` the way `publish`/a content-touching `PATCH`
-    # does; every other consumer of these two factories only ever reads
-    # the ORM columns directly. Confirmed by running this scenario
-    # unmodified first (Step 2 report): `contract`/`minigame/version`
-    # both failed schema validation on the stock defaults.
-    definition = make_event_definition(
-        db, status=DefinitionStatus.draft, contract_version=DEFAULT_CONTRACT_RANGE
-    )
+    definition = make_event_definition(db, status=DefinitionStatus.draft)
     make_challenge(
         db,
         definition=definition,
         minigame_id=minigame_id,
         minigame_version="1.0.0",
-        minigame_version_range=">=1.0,<2.0",
         minigame_image_digest=digest,
-        hint_cap=100,
     )
     make_installed_artifact(
         db,

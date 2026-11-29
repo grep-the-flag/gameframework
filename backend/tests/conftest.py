@@ -14,6 +14,60 @@ transaction, so that suite gets a database of its own per test, independently
 of the template database built here.
 """
 
+import atexit
+import os
+import shutil
+import tempfile
+
+# The one source for the test configuration. `from gameframework.main import
+# app` below builds `Settings` at import, so these defaults come first: a
+# default set after that import reaches nothing. `setdefault`, never
+# assignment — a value a developer or a CI job sets explicitly still wins.
+# Production never loads this file, so `Settings` keeps every no-default rule
+# (ADR-0007, M2 Task 3) and the tests that build a `Settings` with a value
+# missing on purpose are unaffected.
+#
+# GF_DATABASE_URL: the same name as .env.example and compose.yaml, so the repo
+# has one variable rather than a per-context alias. The value is CI's service
+# container and the Compose dev database. The role is the postgres image's
+# bootstrap superuser, so it has CREATEDB — required because tests/db's
+# fixture creates and drops scratch databases of its own for the
+# migration-chain tests.
+os.environ.setdefault(
+    "GF_DATABASE_URL",
+    "postgresql+psycopg://gameframework:gameframework@localhost:5432/gameframework",
+)
+# frontend_origin has no default (M2 Task 2): a misconfigured install must fail
+# at startup rather than silently trust a documentation domain.
+os.environ.setdefault("GF_FRONTEND_ORIGIN", "https://app.event.example.com")
+# data_dir has no default either (M2 Task 3, ADR-0007): the framework draws the
+# session-signing key into a file there, and that file is the one thing the
+# `from gameframework.main import app` below needs to succeed at collection —
+# every test, not just auth, would otherwise fail before running. A fresh
+# directory per test process, never a fixed path, so two local runs never
+# share a signing key — and the directory goes with the process, because it
+# holds that key: removed at exit, and only when this file created it, never a
+# `GF_DATA_DIR` the caller set.
+if "GF_DATA_DIR" not in os.environ:
+    _data_dir = tempfile.mkdtemp(prefix="gameframework-data-")
+    atexit.register(shutil.rmtree, _data_dir, ignore_errors=True)
+    os.environ["GF_DATA_DIR"] = _data_dir
+# cookie_domain has no default either (M2 Task 3 Step 4, ADR-0007,
+# api-surface.md §2.2): the session cookie's `Domain=` attribute is derived
+# from it. Bare domain, no leading dot — the app supplies the dot itself.
+os.environ.setdefault("GF_COOKIE_DOMAIN", "event.example.com")
+# player_tcp_host/event_domain have no default either (M2 Task 13): the run
+# preflight resolves <label>.event_domain into an instance hostname and hashes
+# both into its config hash, and neither has a plausible-looking wrong value to
+# fall back on.
+os.environ.setdefault("GF_PLAYER_TCP_HOST", "event.example.com")
+os.environ.setdefault("GF_EVENT_DOMAIN", "event.example.com")
+# tcp_port_range has no default either, though for a different reason than the
+# settings above: a range too small makes the preflight refuse loudly rather
+# than fail silently. It is required because an operator who never chose one
+# has opened no firewall rule for it.
+os.environ.setdefault("GF_TCP_PORT_RANGE", "20000-29999")
+
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -317,7 +371,7 @@ def make_event_definition(db_session: Session, **overrides: object) -> EventDefi
         unlock_mode=UnlockMode.manual,
         scoring_mode=ScoringMode.casual,
         language_default="en",
-        contract_version="1.0",
+        contract_version=">=0.1,<1.0",
         gamemaster_enabled=False,
         privacy_notice_md="notice",
     )
@@ -339,7 +393,7 @@ def make_challenge(
         title={"en": "Title"},
         text={"en": "Text"},
         minigame_id="demo-minigame",
-        minigame_version_range=">=1.0.0",
+        minigame_version_range=">=1.0,<2.0",
         minigame_version="1.0.0",
         minigame_image_digest="sha256:" + "0" * 64,
         minigame_host_label=f"host-{uuid.uuid4().hex[:8]}",
@@ -347,6 +401,9 @@ def make_challenge(
         hint_cost=1,
     )
     defaults.update(overrides)
+    if "hint_cap" not in overrides:
+        # data-model.md §3.5: "hint_cap ... default = points".
+        defaults["hint_cap"] = defaults["points"]
     challenge = Challenge(**defaults)  # type: ignore[arg-type]
     db_session.add(challenge)
     db_session.commit()

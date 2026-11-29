@@ -195,7 +195,7 @@ jobs:
           tags: |
             ghcr.io/grep-the-flag/gameframework-${{ matrix.component }}:develop
             ghcr.io/grep-the-flag/gameframework-${{ matrix.component }}:sha-${{ github.sha }}
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6   # v4.1.2
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab   # v4.1.4
       - name: Sign image (keyless, OIDC)
         run: cosign sign --yes ghcr.io/grep-the-flag/gameframework-${{ matrix.component }}@${{ steps.build.outputs.digest }}
       - uses: actions/attest-build-provenance@v3

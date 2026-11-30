@@ -10,6 +10,10 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    ignore:
+      - dependency-name: node
+        update-types:
+          - version-update:semver-major
 
   - package-ecosystem: github-actions
     directory: /
@@ -19,6 +23,13 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    groups:
+      actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: uv
     directory: /backend
@@ -28,3 +39,10 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    groups:
+      uv-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch

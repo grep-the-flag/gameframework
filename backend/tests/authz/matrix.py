@@ -107,6 +107,7 @@ EXPECTED_SECTION_217_ROWS = frozenset(
         "`POST /ratings` (§2.13)",
         "`GET /users/{id}/export`, `DELETE /users/{id}`",
         "`GET /security/blocked-addresses`, `DELETE /security/blocked-addresses/{id}`",
+        "`GET /jobs`, `POST /jobs/{id}/retry` (§2.8)",
         "Force-solve / cancel / score adjustments (§2.7, §2.12)",
         "Port and resources overrides (§2.8)",
         "Run preflight (§2.6)",
@@ -163,6 +164,7 @@ class RouteContext:
     challenge_id: uuid.UUID | None = None
     user_id: uuid.UUID | None = None
     blocked_id: uuid.UUID | None = None
+    job_id: uuid.UUID | None = None
     definition_id: uuid.UUID | None = None
     revision: int | None = None
 
@@ -254,7 +256,7 @@ MATRIX: list[MatrixRow] = [
         name="teams_rename",
         citation="api-surface.md §2.17 line 378",
         action_cell="`PATCH /teams/{id}` (rename)",
-        line=378,
+        line=379,
         route=Route("PATCH", lambda ctx: (f"/teams/{ctx.team_id}", {"name": "Renamed"})),
         roles=(Role.player, Role.admin, Role.gameadmin),
         scope=ObjectScope.OWN_TEAM,
@@ -271,7 +273,7 @@ MATRIX: list[MatrixRow] = [
             "`POST /runs/{id}/teams`, `PUT /teams/{id}/members`, "
             "`POST /runs/{id}/users/import`, `POST /runs/{id}/users`"
         ),
-        line=379,
+        line=380,
         route=Route(
             "POST",
             lambda ctx: (
@@ -296,7 +298,7 @@ MATRIX: list[MatrixRow] = [
             "`POST /runs/{id}/teams`, `PUT /teams/{id}/members`, "
             "`POST /runs/{id}/users/import`, `POST /runs/{id}/users`"
         ),
-        line=379,
+        line=380,
         route=Route(
             "PUT",
             lambda ctx: (
@@ -317,7 +319,7 @@ MATRIX: list[MatrixRow] = [
             "`POST /runs/{id}/teams`, `PUT /teams/{id}/members`, "
             "`POST /runs/{id}/users/import`, `POST /runs/{id}/users`"
         ),
-        line=379,
+        line=380,
         route=Route(
             "POST",
             lambda ctx: (
@@ -338,7 +340,7 @@ MATRIX: list[MatrixRow] = [
             "`POST /runs/{id}/teams`, `PUT /teams/{id}/members`, "
             "`POST /runs/{id}/users/import`, `POST /runs/{id}/users`"
         ),
-        line=379,
+        line=380,
         route=Route(
             "POST",
             lambda ctx: (
@@ -356,7 +358,7 @@ MATRIX: list[MatrixRow] = [
         name="teams_set_captain",
         citation="api-surface.md §2.17 line 380",
         action_cell="`PUT /teams/{id}/captain`",
-        line=380,
+        line=381,
         route=Route(
             "PUT",
             lambda ctx: (f"/teams/{ctx.team_id}/captain", {"captain_user_id": str(ctx.user_id)}),
@@ -373,7 +375,7 @@ MATRIX: list[MatrixRow] = [
         name="auth_otp_issue",
         citation="api-surface.md §2.17 line 381",
         action_cell="`POST /auth/otp`",
-        line=381,
+        line=382,
         route=Route("POST", lambda ctx: ("/auth/otp", {"user_id": str(ctx.user_id)})),
         roles=(Role.player, Role.admin, Role.gameadmin),
         scope=ObjectScope.OWN_TEAM,
@@ -385,7 +387,7 @@ MATRIX: list[MatrixRow] = [
         name="me_language",
         citation="api-surface.md §2.17 line 382",
         action_cell="`PUT /me/language`",
-        line=382,
+        line=383,
         route=Route("PUT", lambda ctx: ("/me/language", {"preferred_language": "de"})),
         roles=(Role.player, Role.admin, Role.gameadmin),
         scope=ObjectScope.SELF,
@@ -397,7 +399,7 @@ MATRIX: list[MatrixRow] = [
         name="challenges_start",
         citation="api-surface.md §2.17 line 387",
         action_cell="`POST /challenges/{id}/start`",
-        line=387,
+        line=388,
         route=Route("POST", lambda ctx: (f"/challenges/{ctx.challenge_id}/start", None)),
         roles=(Role.player,),
         scope=ObjectScope.OWN_TEAM,
@@ -415,7 +417,7 @@ MATRIX: list[MatrixRow] = [
         name="users_export",
         citation="api-surface.md §2.17 line 390",
         action_cell="`GET /users/{id}/export`, `DELETE /users/{id}`",
-        line=390,
+        line=391,
         route=Route("GET", lambda ctx: (f"/users/{ctx.user_id}/export", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -427,7 +429,7 @@ MATRIX: list[MatrixRow] = [
         name="users_erase",
         citation="api-surface.md §2.17 line 390",
         action_cell="`GET /users/{id}/export`, `DELETE /users/{id}`",
-        line=390,
+        line=391,
         route=Route("DELETE", lambda ctx: (f"/users/{ctx.user_id}", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -439,7 +441,7 @@ MATRIX: list[MatrixRow] = [
         name="security_blocked_addresses_list",
         citation="api-surface.md §2.17 line 391",
         action_cell="`GET /security/blocked-addresses`, `DELETE /security/blocked-addresses/{id}`",
-        line=391,
+        line=392,
         route=Route("GET", lambda ctx: ("/security/blocked-addresses", None)),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -453,7 +455,7 @@ MATRIX: list[MatrixRow] = [
         name="security_blocked_addresses_release",
         citation="api-surface.md §2.17 line 391",
         action_cell="`GET /security/blocked-addresses`, `DELETE /security/blocked-addresses/{id}`",
-        line=391,
+        line=392,
         route=Route("DELETE", lambda ctx: (f"/security/blocked-addresses/{ctx.blocked_id}", None)),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -462,10 +464,39 @@ MATRIX: list[MatrixRow] = [
         audited=True,
     ),
     MatrixRow(
+        name="jobs_list",
+        citation="api-surface.md §2.17 line 393",
+        action_cell="`GET /jobs`, `POST /jobs/{id}/retry` (§2.8)",
+        line=393,
+        route=Route("GET", lambda ctx: ("/jobs", None)),
+        roles=(Role.admin, Role.gameadmin),
+        scope=ObjectScope.ANY,
+        scoped_id_field=None,
+        lifecycle=None,
+        # §2.17's audit column reads "✅ (the retry, `installation` scope ...)" —
+        # the list read is deliberately not audited; only the retry below is.
+        audited=False,
+    ),
+    MatrixRow(
+        name="jobs_retry",
+        citation="api-surface.md §2.17 line 393",
+        action_cell="`GET /jobs`, `POST /jobs/{id}/retry` (§2.8)",
+        line=393,
+        route=Route("POST", lambda ctx: (f"/jobs/{ctx.job_id}/retry", None)),
+        roles=(Role.admin, Role.gameadmin),
+        # "any — a job belongs to no run (data-model.md §3.24)": the only
+        # negative case is an id that does not exist, as for the blocked
+        # addresses' release.
+        scope=ObjectScope.ANY,
+        scoped_id_field="job_id",
+        lifecycle=None,
+        audited=True,
+    ),
+    MatrixRow(
         name="runs_preflight",
         citation="api-surface.md §2.17 line 394",
         action_cell="Run preflight (§2.6)",
-        line=394,
+        line=396,
         route=Route("POST", lambda ctx: (f"/runs/{ctx.run_id}/preflight", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -484,7 +515,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_list",
         citation="api-surface.md §2.6 (Definitions table)",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route("GET", lambda ctx: ("/event-definitions", None)),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -496,7 +527,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_create",
         citation="api-surface.md §2.6 (Definitions table)",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route("POST", lambda ctx: ("/event-definitions", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -508,7 +539,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_read",
         citation="api-surface.md §2.6 (Definitions table)",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route("GET", lambda ctx: (f"/event-definitions/{ctx.definition_id}", None)),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -520,7 +551,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_patch",
         citation="api-surface.md §2.6 + assistant ruling, Task 18",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route(
             "PATCH", lambda ctx: (f"/event-definitions/{ctx.definition_id}", {"story": {"en": "x"}})
         ),
@@ -534,7 +565,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_publish",
         citation="api-surface.md §2.6 line 19",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route("POST", lambda ctx: (f"/event-definitions/{ctx.definition_id}/publish", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -546,7 +577,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_unpublish",
         citation="api-surface.md §2.6 line 19",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route(
             "POST", lambda ctx: (f"/event-definitions/{ctx.definition_id}/unpublish", None)
         ),
@@ -560,7 +591,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_archive",
         citation="api-surface.md §2.6 line 19",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route("POST", lambda ctx: (f"/event-definitions/{ctx.definition_id}/archive", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -572,7 +603,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_unarchive",
         citation="api-surface.md §2.6 line 20",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route(
             "POST", lambda ctx: (f"/event-definitions/{ctx.definition_id}/unarchive", None)
         ),
@@ -586,7 +617,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_clone",
         citation="api-surface.md §2.6 (Definitions table)",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route("POST", lambda ctx: (f"/event-definitions/{ctx.definition_id}/clone", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -598,7 +629,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_dry_run",
         citation="api-surface.md §2.6 line 23",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route("POST", lambda ctx: (f"/event-definitions/{ctx.definition_id}/dry-run", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -614,7 +645,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_import",
         citation="api-surface.md §2.6 (Definitions table)",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         # Never called — see `generatable` below. Shape is the real
         # `{"url": ...}` body `POST /event-definitions/import` accepts,
         # for documentation only.
@@ -649,7 +680,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_start",
         citation="api-surface.md §2.6 line 32",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route("POST", lambda ctx: (f"/runs/{ctx.run_id}/transition", {"action": "start"})),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -661,7 +692,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_pause",
         citation="api-surface.md §2.6 line 32",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route("POST", lambda ctx: (f"/runs/{ctx.run_id}/transition", {"action": "pause"})),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -673,7 +704,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_resume",
         citation="api-surface.md §2.6 line 32",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route("POST", lambda ctx: (f"/runs/{ctx.run_id}/transition", {"action": "resume"})),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -685,7 +716,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_finish",
         citation="api-surface.md §2.6 line 32",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route("POST", lambda ctx: (f"/runs/{ctx.run_id}/transition", {"action": "finish"})),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -697,7 +728,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_patch",
         citation="api-surface.md §2.17 line 397",
         action_cell="`PATCH /runs/{id}` (run-operational whitelist, §2.6)",
-        line=397,
+        line=399,
         route=Route("PATCH", lambda ctx: (f"/runs/{ctx.run_id}", {"otp_lifetime_minutes": 10})),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -719,7 +750,7 @@ MATRIX: list[MatrixRow] = [
         name="event_read",
         citation="api-surface.md §2.17 line 398 (§2.6)",
         action_cell="`GET /leaderboard`, `GET /event`, `GET /challenges*`",
-        line=398,
+        line=400,
         route=Route("GET", lambda ctx: ("/event", None)),
         roles=(Role.admin, Role.gameadmin, Role.player),
         scope=ObjectScope.OWN_RUN,
@@ -731,7 +762,7 @@ MATRIX: list[MatrixRow] = [
         name="challenges_list",
         citation="api-surface.md §2.17 line 398 (§2.7)",
         action_cell="`GET /leaderboard`, `GET /event`, `GET /challenges*`",
-        line=398,
+        line=400,
         route=Route("GET", lambda ctx: ("/challenges", None)),
         roles=(Role.admin, Role.gameadmin, Role.player),
         scope=ObjectScope.OWN_RUN,
@@ -743,7 +774,7 @@ MATRIX: list[MatrixRow] = [
         name="challenges_read",
         citation="api-surface.md §2.17 line 398 (§2.7)",
         action_cell="`GET /leaderboard`, `GET /event`, `GET /challenges*`",
-        line=398,
+        line=400,
         route=Route("GET", lambda ctx: (f"/challenges/{ctx.challenge_id}", None)),
         roles=(Role.admin, Role.gameadmin, Role.player),
         scope=ObjectScope.OWN_RUN,
@@ -762,7 +793,7 @@ MATRIX: list[MatrixRow] = [
         name="rewards_read",
         citation="api-surface.md §2.17 line 386 (§2.7)",
         action_cell="`GET /me/team/rewards` (§2.7)",
-        line=386,
+        line=387,
         route=Route("GET", lambda ctx: ("/me/team/rewards", None)),
         roles=(Role.player,),
         scope=ObjectScope.OWN_TEAM,
@@ -775,7 +806,7 @@ MATRIX: list[MatrixRow] = [
         name="challenges_flag",
         citation="api-surface.md §2.17 line 388 (§2.7)",
         action_cell="`POST /challenges/{id}/flag`",
-        line=388,
+        line=389,
         route=Route(
             "POST", lambda ctx: (f"/challenges/{ctx.challenge_id}/flag", {"flag": "placeholder"})
         ),
@@ -790,7 +821,7 @@ MATRIX: list[MatrixRow] = [
         name="tickets_list",
         citation="api-surface.md §2.17 line 383 (§2.10)",
         action_cell="`GET/POST /tickets`, `GET/POST /tickets/{id}/messages`",
-        line=383,
+        line=384,
         route=Route("GET", lambda ctx: ("/tickets", None)),
         roles=(Role.player, Role.admin, Role.gameadmin),
         scope=ObjectScope.OWN_TEAM,
@@ -803,7 +834,7 @@ MATRIX: list[MatrixRow] = [
         name="tickets_create",
         citation="api-surface.md §2.17 line 383 (§2.10)",
         action_cell="`GET/POST /tickets`, `GET/POST /tickets/{id}/messages`",
-        line=383,
+        line=384,
         route=Route("POST", lambda ctx: ("/tickets", {"subject": "Help", "body": "..."})),
         roles=(Role.player,),
         scope=ObjectScope.OWN_TEAM,
@@ -816,7 +847,7 @@ MATRIX: list[MatrixRow] = [
         name="tickets_messages_list",
         citation="api-surface.md §2.17 line 383 (§2.10)",
         action_cell="`GET/POST /tickets`, `GET/POST /tickets/{id}/messages`",
-        line=383,
+        line=384,
         route=Route("GET", lambda ctx: (f"/tickets/{ctx.team_id}/messages", None)),
         roles=(Role.player, Role.admin, Role.gameadmin),
         scope=ObjectScope.OWN_TEAM,
@@ -829,7 +860,7 @@ MATRIX: list[MatrixRow] = [
         name="tickets_messages_post",
         citation="api-surface.md §2.17 line 383 (§2.10)",
         action_cell="`GET/POST /tickets`, `GET/POST /tickets/{id}/messages`",
-        line=383,
+        line=384,
         route=Route("POST", lambda ctx: (f"/tickets/{ctx.team_id}/messages", {"body": "reply"})),
         roles=(Role.player, Role.admin, Role.gameadmin),
         scope=ObjectScope.OWN_TEAM,
@@ -842,7 +873,7 @@ MATRIX: list[MatrixRow] = [
         name="chat_messages",
         citation="api-surface.md §2.17 line 384 (§2.10)",
         action_cell="`GET /chat/messages`, chat over `/ws`",
-        line=384,
+        line=385,
         route=Route("GET", lambda ctx: ("/chat/messages", None)),
         roles=(Role.player,),
         scope=ObjectScope.OWN_TEAM,
@@ -860,7 +891,7 @@ MATRIX: list[MatrixRow] = [
         name="gamemaster_threads_read",
         citation="api-surface.md §2.17 line 385 (§2.11)",
         action_cell="`GET /gamemaster/threads/{challenge_id}` + messages",
-        line=385,
+        line=386,
         route=Route("GET", lambda ctx: (f"/gamemaster/threads/{ctx.challenge_id}", None)),
         roles=(Role.player,),
         scope=ObjectScope.OWN_TEAM,
@@ -877,7 +908,7 @@ MATRIX: list[MatrixRow] = [
         name="gamemaster_threads_send",
         citation="api-surface.md §2.17 line 385 (§2.11)",
         action_cell="`GET /gamemaster/threads/{challenge_id}` + messages",
-        line=385,
+        line=386,
         route=Route(
             "POST",
             lambda ctx: (f"/gamemaster/threads/{ctx.challenge_id}/messages", {"body": "hint?"}),
@@ -893,7 +924,7 @@ MATRIX: list[MatrixRow] = [
         name="ratings_submit",
         citation="api-surface.md §2.17 line 389 (§2.13)",
         action_cell="`POST /ratings` (§2.13)",
-        line=389,
+        line=390,
         route=Route("POST", lambda ctx: ("/ratings", {"minigame_id": "demo", "stars": 5})),
         roles=(Role.player,),
         scope=ObjectScope.OWN_TEAM,
@@ -906,7 +937,7 @@ MATRIX: list[MatrixRow] = [
         name="challenges_force_solve",
         citation="api-surface.md §2.17 line 392 (§2.7)",
         action_cell="Force-solve / cancel / score adjustments (§2.7, §2.12)",
-        line=392,
+        line=394,
         route=Route(
             "POST",
             lambda ctx: (
@@ -925,7 +956,7 @@ MATRIX: list[MatrixRow] = [
         name="challenges_cancel",
         citation="api-surface.md §2.17 line 392 (§2.7)",
         action_cell="Force-solve / cancel / score adjustments (§2.7, §2.12)",
-        line=392,
+        line=394,
         route=Route(
             "POST",
             lambda ctx: (
@@ -944,7 +975,7 @@ MATRIX: list[MatrixRow] = [
         name="score_adjustments_create",
         citation="api-surface.md §2.17 line 392 (§2.12)",
         action_cell="Force-solve / cancel / score adjustments (§2.7, §2.12)",
-        line=392,
+        line=394,
         route=Route(
             "POST",
             lambda ctx: (
@@ -963,7 +994,7 @@ MATRIX: list[MatrixRow] = [
         name="score_adjustments_list",
         citation="api-surface.md §2.17 line 392 (§2.12)",
         action_cell="Force-solve / cancel / score adjustments (§2.7, §2.12)",
-        line=392,
+        line=394,
         route=Route("GET", lambda ctx: (f"/teams/{ctx.team_id}/score-adjustments", None)),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -976,7 +1007,7 @@ MATRIX: list[MatrixRow] = [
         name="minigames_port_override",
         citation="api-surface.md §2.17 line 393 (§2.8)",
         action_cell="Port and resources overrides (§2.8)",
-        line=393,
+        line=395,
         route=Route(
             "POST",
             lambda ctx: (
@@ -995,7 +1026,7 @@ MATRIX: list[MatrixRow] = [
         name="minigames_resources_override",
         citation="api-surface.md §2.17 line 393 (§2.8)",
         action_cell="Port and resources overrides (§2.8)",
-        line=393,
+        line=395,
         route=Route(
             "POST",
             lambda ctx: (
@@ -1022,7 +1053,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_keep",
         citation="api-surface.md §2.17 line 396 (§2.6)",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route("POST", lambda ctx: (f"/runs/{ctx.run_id}/keep", None)),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -1035,7 +1066,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_legal_hold",
         citation="api-surface.md §2.17 line 396 (§2.6)",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route(
             "POST", lambda ctx: (f"/runs/{ctx.run_id}/legal-hold", {"reason": "pending inquiry"})
         ),
@@ -1050,7 +1081,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_destroy",
         citation="api-surface.md §2.17 line 396 (§2.6)",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route("POST", lambda ctx: (f"/runs/{ctx.run_id}/destroy", {"export": True})),
         roles=(Role.admin,),
         scope=ObjectScope.ANY,
@@ -1063,7 +1094,7 @@ MATRIX: list[MatrixRow] = [
         name="runs_export",
         citation="api-surface.md §2.6 line 37",
         action_cell="Run lifecycle, keep, legal hold, destroy (§2.6)",
-        line=396,
+        line=398,
         route=Route("GET", lambda ctx: (f"/runs/{ctx.run_id}/export", None)),
         roles=(Role.admin, Role.gameadmin),
         scope=ObjectScope.ANY,
@@ -1080,7 +1111,7 @@ MATRIX: list[MatrixRow] = [
         name="definitions_export_yaml",
         citation="api-surface.md §2.6 (Definitions table)",
         action_cell="Definition authoring (§2.6)",
-        line=395,
+        line=397,
         route=Route(
             "GET", lambda ctx: (f"/event-definitions/{ctx.definition_id}/export-yaml", None)
         ),
@@ -1096,7 +1127,7 @@ MATRIX: list[MatrixRow] = [
         name="leaderboard_read",
         citation="api-surface.md §2.17 line 398 (§2.12)",
         action_cell="`GET /leaderboard`, `GET /event`, `GET /challenges*`",
-        line=398,
+        line=400,
         route=Route("GET", lambda ctx: ("/leaderboard", None)),
         roles=(Role.admin, Role.gameadmin, Role.player),
         scope=ObjectScope.OWN_RUN,

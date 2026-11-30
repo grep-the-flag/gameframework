@@ -28,7 +28,7 @@ def _decode_cursor(cursor: str) -> str:
     return base64.urlsafe_b64decode(cursor.encode()).decode()
 
 
-def paginate[T](db: Session, query: Select[tuple[T]], *, cursor: str | None, limit: int) -> Page[T]:
+def paginate[T](db: Session, query: Select[T], *, cursor: str | None, limit: int) -> Page[T]:
     entity = query.column_descriptions[0]["entity"]
     pk_column = entity.id
     stmt = query.order_by(pk_column)

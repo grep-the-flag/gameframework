@@ -37,6 +37,7 @@ from gameframework.config import get_settings
 from gameframework.db.models.authoring import DefinitionStatus, EventDefinition
 from gameframework.db.models.feedback import AuditLog
 from gameframework.db.models.identity import Role, User
+from gameframework.db.models.infrastructure import JobState
 from gameframework.db.models.play import TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus
 from gameframework.services.challenges import NoParticipationError, start_challenge
@@ -49,6 +50,7 @@ from ..conftest import (
     make_event_definition,
     make_event_run,
     make_installed_artifact,
+    make_job,
     make_participation,
     make_team,
     make_team_challenge,
@@ -370,6 +372,27 @@ def _scenario_security_blocked_addresses_release(db: Session) -> RowScenario:
     )
 
 
+def _scenario_jobs_list(db: Session) -> RowScenario:
+    make_job(db, state=JobState.dead)
+    admin, admin_pw = _make_actor(db, Role.admin)
+    gameadmin, gameadmin_pw = _make_actor(db, Role.gameadmin)
+    return RowScenario(
+        context=RouteContext(),
+        allowed={Role.admin: (admin, admin_pw), Role.gameadmin: (gameadmin, gameadmin_pw)},
+    )
+
+
+def _scenario_jobs_retry(db: Session) -> RowScenario:
+    dead = make_job(db, state=JobState.dead)
+    admin, admin_pw = _make_actor(db, Role.admin)
+    gameadmin, gameadmin_pw = _make_actor(db, Role.gameadmin)
+    return RowScenario(
+        context=RouteContext(job_id=dead.id),
+        allowed={Role.admin: (admin, admin_pw), Role.gameadmin: (gameadmin, gameadmin_pw)},
+        scope_violation=(admin, admin_pw, RouteContext(job_id=uuid.uuid4())),
+    )
+
+
 def _scenario_runs_preflight(db: Session) -> RowScenario:
     run = make_event_run(db, status=RunStatus.created)
     admin, admin_pw = _make_actor(db, Role.admin)
@@ -626,6 +649,8 @@ SCENARIOS = {
     "users_erase": _scenario_users_erase,
     "security_blocked_addresses_list": _scenario_security_blocked_addresses_list,
     "security_blocked_addresses_release": _scenario_security_blocked_addresses_release,
+    "jobs_list": _scenario_jobs_list,
+    "jobs_retry": _scenario_jobs_retry,
     "runs_preflight": _scenario_runs_preflight,
     "definitions_list": _scenario_definitions_list,
     "definitions_create": _scenario_definitions_create,

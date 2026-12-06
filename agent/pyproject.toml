@@ -1,0 +1,50 @@
+[project]
+name = "gameframework-agent"
+version = "0.1.0"
+description = "Gameframework orchestrator agent"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.165.2",
+    "uvicorn>=0.55.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gfagent"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+# src stays strict; tests relax the unknown-type rules because Starlette's
+# TestClient is only partially typed — strict would fail on its unknowns,
+# not on our code.
+executionEnvironments = [
+    { root = "tests", reportUnknownMemberType = false, reportUnknownVariableType = false, reportUnknownArgumentType = false },
+]
+
+[tool.pytest.ini_options]
+addopts = "--cov=gfagent --cov-report=term-missing --cov-fail-under=97"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["src/gfagent"]

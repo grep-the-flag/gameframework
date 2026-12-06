@@ -63,7 +63,7 @@ pythonVersion = "3.12"
 # TestClient is only partially typed — strict would fail on its unknowns,
 # not on our code.
 executionEnvironments = [
-    { root = "tests", reportUnknownMemberType = false, reportUnknownVariableType = false, reportUnknownArgumentType = false },
+    { root = "tests", extraPaths = ["src", "../agent/src"], reportUnknownMemberType = false, reportUnknownVariableType = false, reportUnknownArgumentType = false },
 ]
 
 [tool.pytest.ini_options]

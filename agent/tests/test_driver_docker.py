@@ -1720,11 +1720,13 @@ def test_the_two_proxy_attachments_of_a_pair_are_told_different_ranges(
     deployment = deployed["pair_both"]
     told = {}
     for role in ("main", "companion"):
-        _, output = _exec(
+        code, output = _exec(
             _get_container(docker_client, deployment.handle(role)),
             "cat",
             f"{CREDENTIAL_DIR}/proxy-subnets",
         )
+        # Read, and not refused: an error message is no range, and differs from one just the same.
+        assert code == 0, output
         told[role] = output
     assert told["main"] and told["companion"]
     assert told["main"] != told["companion"]

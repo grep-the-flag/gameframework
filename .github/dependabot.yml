@@ -3,6 +3,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /backend
+      - /agent
       - /frontend
     target-branch: develop
     schedule:
@@ -33,6 +34,22 @@ updates:
 
   - package-ecosystem: uv
     directory: /backend
+    target-branch: develop
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      uv-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: uv
+    directory: /agent
     target-branch: develop
     schedule:
       interval: weekly

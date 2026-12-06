@@ -39,6 +39,10 @@ def create_app(
     app.state.commands = COMMANDS if commands is None else commands
     # Contract §11: the proxy's own ports, which `apply_proxy_entrypoints` may not name.
     app.state.reserved_ports = frozenset(settings.proxy_static_ports)
+    # Contract §1: each command's own deadline, from the setting named for it.
+    app.state.deadlines = {
+        command: getattr(settings, f"{command}_deadline_seconds") for command in COMMANDS
+    }
     # The last one added is the outermost: the request id is set before authentication runs,
     # so that a refusal carries it.
     app.add_middleware(AuthMiddleware, secret=settings.secret, auditor=auditor)

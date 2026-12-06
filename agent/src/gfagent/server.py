@@ -30,5 +30,6 @@ def main() -> None:
             proxy=settings.peer_proxy,
         ),
         settle_seconds=settings.settle_seconds,
+        stop_grace_seconds=settings.stop_grace_seconds,
     )
     uvicorn.run(create_app(settings, driver=driver), host=settings.listen_host, proxy_headers=False)

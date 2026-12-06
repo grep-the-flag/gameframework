@@ -2031,7 +2031,11 @@ def test_stop_stops_the_companion_before_the_main_container_and_removes_nothing(
     assert stopped[_handle(body, "companion")]["die"] < stopped[_handle(body, "main")]["die"]
     after = _snapshot(docker_client, body)
     # The same containers on the same networks with the same members: stopped, not removed.
-    assert after["networks"] == before["networks"]
+    # The networks are the same networks. Their members are not compared: the daemon lists only
+    # running containers as members, so a stopped one drops out of the list and stays attached.
+    assert {k: v[0] for k, v in after["networks"].items()} == {
+        k: v[0] for k, v in before["networks"].items()
+    }
     assert {r: c[:2] for r, c in after["containers"].items()} == {
         r: c[:2] for r, c in before["containers"].items()
     }
@@ -2100,7 +2104,9 @@ def test_start_resumes_the_main_container_before_the_companion_and_creates_nothi
     assert {r: c[0] for r, c in after["containers"].items()} == {
         r: c[0] for r, c in stopped["containers"].items()
     }
-    assert after["networks"] == stopped["networks"]
+    assert {k: v[0] for k, v in after["networks"].items()} == {
+        k: v[0] for k, v in stopped["networks"].items()
+    }
     # With the files written at deploy, which a start does not rewrite.
     code, output = _exec(
         _get_container(docker_client, _handle(body, "main")),

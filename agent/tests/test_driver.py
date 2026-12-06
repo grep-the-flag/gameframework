@@ -4,12 +4,13 @@ from collections.abc import Callable
 import docker
 import pytest
 from docker import DockerClient
+from docker.errors import APIError, NotFound
 from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS, DeployInstanceRequest
 from gfagent.driver import DryDriver
-from gfagent.driver_docker import DockerDriver, Peers
+from gfagent.driver_docker import DockerDriver, Peers, _pull_problem  # pyright: ignore[reportPrivateUsage]
 from gfagent.main import create_app
 
 from .conftest import (
@@ -102,3 +103,28 @@ def test_an_absent_daemon_is_runtime_unavailable_not_a_crash(
     with pytest.raises(ProblemError) as excinfo:
         asyncio.run(driver.execute("deploy_instance", request))
     assert (excinfo.value.status, excinfo.value.code) == (503, "runtime_unavailable")
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "code"),
+    [
+        (NotFound("manifest unknown"), 404, "image_not_found"),
+        (NotFound("pull access denied for x, repository does not exist"), 403, "registry_refused"),
+        (APIError("unauthorized: authentication required"), 403, "registry_refused"),
+        (
+            APIError("failed to do request: Head https://r: dial tcp: i/o timeout"),
+            502,
+            "registry_unreachable",
+        ),
+        (APIError("lookup r: no such host"), 502, "registry_unreachable"),
+        (APIError("something the agent has never seen"), 500, "internal_error"),
+    ],
+)
+def test_a_failed_pull_is_classed_by_what_the_daemon_says_and_never_left_unclassed(
+    error: APIError, status: int, code: str
+) -> None:
+    # The classes the live tests could not all provoke, and the fallback: anything unrecognised is
+    # `internal_error`, the contract's class for what the agent did not classify (§7).
+    problem = _pull_problem("r/x@sha256:" + "a" * 64, error)
+    assert (problem.status, problem.code) == (status, code)
+    assert "r/x@sha256:" in (problem.detail or "")

@@ -45,7 +45,18 @@ class Settings(BaseSettings):
     # Contract §5.1 step 8: how long a started container is watched before the deploy counts it
     # as started. The contract's default; `nan` and `inf` would never settle or never watch.
     settle_seconds: float = Field(default=3.0, ge=0, allow_inf_nan=False)
-    stop_grace_seconds: float = 10.0  # RED SCAFFOLDING: not yet validated
+    # Contract §5.2-§5.3: how long a container is given to stop before it is killed. The grace is
+    # a stop's own, which is why a removal and a stop use it and a deploy's rollback does not.
+    stop_grace_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
+    # Contract §1: the agent bounds every runtime operation, and these are its defaults. An
+    # expired one is `504 deadline_exceeded`. A caller's own timeout exceeds the agent's.
+    query_observed_state_deadline_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    deploy_instance_deadline_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+    remove_instance_deadline_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    stop_instance_deadline_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    start_instance_deadline_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    apply_proxy_entrypoints_deadline_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
+    preload_image_deadline_seconds: float = Field(default=600.0, gt=0, allow_inf_nan=False)
 
     @field_validator("secret")
     @classmethod

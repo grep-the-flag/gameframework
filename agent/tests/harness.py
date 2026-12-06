@@ -37,6 +37,7 @@ class FixtureImages:
     pair_companion: str
     exits_at_start: str
     wont_start: str
+    exits_late: str
 
 
 def ensure_present(client: DockerClient, reference: str) -> None:
@@ -107,4 +108,5 @@ def build_fixtures(client: DockerClient, endpoint: str) -> FixtureImages:
         pair_companion=built("pair-web-companion", "pair-web/companion"),
         exits_at_start=built("exits-at-start", "exits-at-start"),
         wont_start=built("wont-start", "wont-start"),
+        exits_late=built("exits-late", "exits-late"),
     )

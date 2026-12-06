@@ -985,6 +985,18 @@ def _lifecycle(client: DockerClient, since: float, names: set[str]) -> dict[str,
     return seen
 
 
+def _volume_lifecycle(client: DockerClient, since: float) -> dict[str, list[str]]:
+    """What the event log says happened to each volume since a moment: anonymous volumes carry
+    no label, so they are found by when they appeared."""
+    seen: dict[str, list[str]] = {}
+    events = client.events(
+        since=since, until=int(time.time()) + 1, decode=True, filters={"type": ["volume"]}
+    )
+    for event in events:
+        seen.setdefault(event["Actor"]["ID"], []).append(event["Action"])
+    return seen
+
+
 @pytest.mark.parametrize("failing", ["companion", "main"])
 @pytest.mark.parametrize(("fixture", "code"), FAILURES)
 def test_a_two_container_deploy_where_one_container_cannot_start_leaves_nothing(
@@ -1024,9 +1036,52 @@ def test_a_two_container_deploy_where_one_container_cannot_start_leaves_nothing(
     for name, actions in history.items():
         assert "create" in actions, f"{name} was never created: {actions}"
         assert "destroy" in actions, f"{name} was never destroyed: {actions}"
+    # The failing fixture declares an anonymous volume. It was made with its container, and it
+    # went with it.
+    volumes = _volume_lifecycle(docker_client, started)
+    assert volumes, "no volume was created, so none could be left behind"
+    for volume, actions in volumes.items():
+        assert "destroy" in actions, f"volume {volume} was left behind: {actions}"
     label: Filters = {"label": f"gf.instance={instance_id}"}
     assert docker_client.containers.list(all=True, filters=label) == []
     assert docker_client.networks.list(filters=label) == []
+
+
+def _exits_late_body(images: FixtureImages) -> dict[str, Any]:
+    return _body(
+        callback=None,
+        main=_container(
+            images.exits_late, alias=None, publishes=False, cpu="0.5", memory="64M", pids=64
+        ),
+    )
+
+
+def test_a_container_that_exits_after_the_settle_period_is_a_started_deploy(
+    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    # The condition's negative case: the settle check does not fire on a container that is
+    # still running when the period ends, whatever becomes of it afterwards.
+    body = _exits_late_body(fixture_images)
+    made.append(body["instance_id"])
+    deployment = _deploy(DockerDriver(lambda: docker_client, settle_seconds=0.5), body)
+    assert [(c.role, c.state) for c in deployment.response.containers] == [("main", "running")]
+
+
+def test_a_container_that_exits_within_a_longer_settle_period_is_a_failed_deploy(
+    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    # The same container, a settle period that outlasts it: the period is the configured one.
+    body = _exits_late_body(fixture_images)
+    made.append(body["instance_id"])
+    request = DeployInstanceRequest.model_validate(body, context={"reserved_ports": frozenset()})
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(
+            DockerDriver(lambda: docker_client, settle_seconds=4.0).execute(
+                "deploy_instance", request
+            )
+        )
+    assert (refused.value.status, refused.value.code) == (422, "container_exited_at_start")
+    assert "exit code 3" in (refused.value.detail or "")
 
 
 def test_a_rollback_that_cannot_finish_says_so_and_names_what_is_left(

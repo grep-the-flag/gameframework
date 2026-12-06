@@ -25,7 +25,8 @@ RUN groupadd --gid 10001 appuser \
     && chown -R appuser:appuser /app
 ENV PATH="/app/.venv/bin:${PATH}"
 USER appuser
-# No --host: the agent listens on the control-plane interface only, never on all of
-# them (orchestrator agent contract §1), so the default stays uvicorn's loopback and
-# the deployment sets UVICORN_HOST to the control-plane address.
-CMD ["uvicorn", "gfagent.main:app"]
+# The entrypoint reads GF_AGENT_SECRET and GF_AGENT_LISTEN_HOST and refuses to start without
+# a secret. The listen host defaults to loopback and refuses the wildcard addresses: the agent
+# listens on the control-plane interface only (orchestrator agent contract §1), and the
+# deployment names it.
+CMD ["python", "-m", "gfagent"]

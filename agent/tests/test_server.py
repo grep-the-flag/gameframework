@@ -1,0 +1,85 @@
+import runpy
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+
+from .conftest import SECRET
+
+
+class UvicornSpy:
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def __call__(self, app: Any, **kwargs: Any) -> None:
+        self.calls.append((app, kwargs))
+
+
+@pytest.fixture
+def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> UvicornSpy:
+    spy = UvicornSpy()
+    monkeypatch.setattr("uvicorn.run", spy)
+    monkeypatch.delenv("GF_AGENT_SECRET", raising=False)
+    monkeypatch.delenv("GF_AGENT_LISTEN_HOST", raising=False)
+    return spy
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+def test_an_absent_secret_is_a_refusal_to_start(
+    uvicorn_run: UvicornSpy,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    blank: str | None,
+) -> None:
+    from gfagent.server import main
+
+    if blank is not None:
+        monkeypatch.setenv("GF_AGENT_SECRET", blank)
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+    assert excinfo.value.code not in (0, None)
+    assert uvicorn_run.calls == []
+    assert "GF_AGENT_SECRET" in capsys.readouterr().err
+
+
+def test_a_refusal_to_start_does_not_print_the_secret(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_LISTEN_HOST", "0.0.0.0")
+    with pytest.raises(SystemExit):
+        main()
+    captured = capsys.readouterr()
+    assert "GF_AGENT_LISTEN_HOST" in captured.err
+    assert SECRET not in captured.out + captured.err
+    assert uvicorn_run.calls == []
+
+
+@pytest.mark.parametrize("host", ["10.0.0.5", "gf-agent"])
+def test_the_server_listens_on_the_configured_host(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_LISTEN_HOST", host)
+    main()
+    [(app, kwargs)] = uvicorn_run.calls
+    assert isinstance(app, FastAPI)
+    # Exactly these: the host, and no forwarded-address trust, so that the audited peer is the
+    # socket peer (contract §8).
+    assert kwargs == {"host": host, "proxy_headers": False}
+
+
+def test_python_dash_m_starts_the_server_and_refuses_without_a_secret(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The image's command is `python -m gfagent`.
+    with pytest.raises(SystemExit):
+        runpy.run_module("gfagent", run_name="__main__")
+    assert uvicorn_run.calls == []
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    runpy.run_module("gfagent", run_name="__main__")
+    assert len(uvicorn_run.calls) == 1

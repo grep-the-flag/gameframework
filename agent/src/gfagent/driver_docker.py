@@ -9,12 +9,13 @@ answers as the dry driver does until its own step builds it.
 import asyncio
 import io
 import tarfile
+import time
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any
 
 from docker import DockerClient
-from docker.errors import DockerException, NotFound
+from docker.errors import APIError, DockerException, NotFound
 from docker.models.containers import Container
 from docker.models.networks import Network
 from pydantic import BaseModel
@@ -38,6 +39,7 @@ CAPABILITIES_ADDED = ["CHOWN", "SETUID", "SETGID"]
 # it makes a lookup wait out a timeout and, on a network that is not internal, sends the query.
 RESOLVER_BOLT = "127.0.0.1"
 
+Filters = dict[str, str | list[str] | bool]
 CREDENTIAL_DIRECTORY = "run/gameframework"
 SECRET_FILE_MODE = 0o400
 
@@ -127,11 +129,20 @@ def _archive(files: list[tuple[str, str]]) -> bytes:
     return buffer.getvalue()
 
 
+def _try(removal: Callable[[], object]) -> None:
+    """One removal that may be refused; the listing after it is what says whether it was."""
+    try:
+        removal()
+    except APIError:
+        pass
+
+
 class DockerDriver:
     def __init__(
         self, client_factory: Callable[[], DockerClient], *, settle_seconds: float = 3.0
     ) -> None:
-        # RED SCAFFOLDING: accepted and not yet used.
+        # Contract §5.1 step 8: how long a started container is watched for before the deploy
+        # counts it as started. Agent configuration; the contract's default is 3 s.
         self._settle_seconds = settle_seconds
         # A factory, not a client: `docker.from_env()` asks the daemon at construction, and an
         # agent that is up before its daemon answers `runtime_unavailable` (contract §7) rather
@@ -177,6 +188,20 @@ class DockerDriver:
         # never pulled (`containers.create` would pull it).
         for spec in specs.values():
             self._require_image(client, spec.image)
+        # Step 3 onward: from the first object on, a failure takes back everything the deploy made
+        # (§5.1). Whatever the failure was: a refused start, an exit, or anything unclassified.
+        try:
+            return self._create(client, request, specs)
+        except Exception:
+            self._roll_back(client, request.instance_id)
+            raise
+
+    def _create(
+        self,
+        client: DockerClient,
+        request: DeployInstanceRequest,
+        specs: Mapping[str, ContainerRequest],
+    ) -> DeployInstanceResponse:
         networks = {
             kind: self._create_network(client, request, kind) for kind in _network_kinds(request)
         }
@@ -189,10 +214,28 @@ class DockerDriver:
             container.put_archive(  # pyright: ignore[reportUnknownMemberType]
                 "/", _archive(_credential_files(request, role))
             )
-        for container in containers.values():
-            container.start()
-        for container in containers.values():
+        for role, container in containers.items():
+            try:
+                container.start()
+            except APIError:
+                raise ProblemError(
+                    422,
+                    "container_start_failed",
+                    f"the runtime could not start {_handle(request.instance_id, role)}",
+                ) from None
+        # Step 8: a container that exits at start is a failed deploy, not a started one. The
+        # agent does not wait for the game to be healthy: that wait is the job's (§5.1).
+        time.sleep(self._settle_seconds)
+        for role, container in containers.items():
             container.reload()
+            if container.status != "running":
+                code = container.attrs["State"]["ExitCode"]
+                raise ProblemError(
+                    422,
+                    "container_exited_at_start",
+                    f"{_handle(request.instance_id, role)} was {container.status} after "
+                    f"{self._settle_seconds:g} s (exit code {code})",
+                )
         return DeployInstanceResponse(
             instance_id=request.instance_id,
             already_deployed=False,
@@ -211,6 +254,22 @@ class DockerDriver:
                 NetworkRef.model_validate({"kind": k, "name": n.name}) for k, n in networks.items()
             ],
         )
+
+    @staticmethod
+    def _roll_back(client: DockerClient, instance_id: str) -> None:
+        """Remove every object carrying the instance's label, containers and their anonymous
+        volumes first and then the networks, and ask the daemon what is left (§5.1). A removal
+        that fails is not the answer: the listing is, so a failure is swallowed here and the
+        object it concerned shows up in it."""
+        label: Filters = {"label": f"gf.instance={instance_id}"}
+        for container in client.containers.list(all=True, filters=label):
+            _try(lambda container=container: container.remove(force=True, v=True))
+        for network in client.networks.list(filters=label):  # pyright: ignore[reportUnknownMemberType]
+            _try(network.remove)
+        left = [str(c.name) for c in client.containers.list(all=True, filters=label)]
+        left += [str(n.name) for n in client.networks.list(filters=label)]  # pyright: ignore[reportUnknownMemberType]
+        if left:
+            raise ProblemError(503, "cleanup_incomplete", "left behind: " + ", ".join(sorted(left)))
 
     @staticmethod
     def _require_image(client: DockerClient, reference: str) -> None:

@@ -128,7 +128,11 @@ def _archive(files: list[tuple[str, str]]) -> bytes:
 
 
 class DockerDriver:
-    def __init__(self, client_factory: Callable[[], DockerClient]) -> None:
+    def __init__(
+        self, client_factory: Callable[[], DockerClient], *, settle_seconds: float = 3.0
+    ) -> None:
+        # RED SCAFFOLDING: accepted and not yet used.
+        self._settle_seconds = settle_seconds
         # A factory, not a client: `docker.from_env()` asks the daemon at construction, and an
         # agent that is up before its daemon answers `runtime_unavailable` (contract §7) rather
         # than failing to start.

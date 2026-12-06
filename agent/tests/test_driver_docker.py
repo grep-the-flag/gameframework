@@ -15,6 +15,7 @@ claim about it.
 import asyncio
 import json
 import secrets
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -33,6 +34,8 @@ from gfagent.api.errors import ProblemError
 from gfagent.commands import DeployInstanceRequest
 from gfagent.driver_docker import DockerDriver
 from gfagent.responses import DeployInstanceResponse
+
+from .harness import PYTHON_IMAGE, FixtureImages, build_fixtures, ensure_present, start_registry
 
 pytestmark = pytest.mark.integration
 
@@ -206,7 +209,7 @@ def deployed(docker_client: DockerClient) -> Iterator[dict[str, Deployed]]:
             docker_client.images.get(image)
         except NotFound:
             docker_client.images.pull(image)
-    driver = DockerDriver(lambda: docker_client)
+    driver = DockerDriver(lambda: docker_client, settle_seconds=0.5)
     made: dict[str, Deployed] = {}
     try:
         for name, body in BODIES.items():
@@ -771,3 +774,302 @@ def test_an_image_the_daemon_does_not_hold_by_digest_is_refused_before_anything_
     label: Filters = {"label": f"gf.instance={body['instance_id']}"}
     assert docker_client.containers.list(all=True, filters=label) == []
     assert docker_client.networks.list(filters=label) == []
+
+
+# --- Step 3 and 3a: fixtures built by the harness, a game with no network, all or nothing -------
+
+
+@pytest.fixture(scope="session")
+def fixture_images() -> Iterator[FixtureImages]:
+    client = docker.from_env()
+    registry, endpoint = start_registry(client)
+    try:
+        yield build_fixtures(client, endpoint)
+    finally:
+        registry.remove(force=True, v=True)
+
+
+@pytest.fixture
+def made(docker_client: DockerClient) -> Iterator[list[str]]:
+    """Instance ids a test deployed, removed at its end however it went."""
+    ids: list[str] = []
+    yield ids
+    for instance_id in ids:
+        _remove_everything_of(docker_client, instance_id)
+
+
+PROBE = """
+import sys, urllib.error, urllib.request
+method, url, token, body = sys.argv[1:5]
+request = urllib.request.Request(url, data=body.encode() or None, method=method)
+if token:
+    request.add_header("Authorization", "Bearer " + token)
+try:
+    response = urllib.request.urlopen(request, timeout=3)
+    print(response.status, response.read().decode())
+except urllib.error.HTTPError as error:
+    print(error.code, error.read().decode())
+except Exception as error:
+    print("unreachable", type(error).__name__)
+    sys.exit(1)
+"""
+
+
+def _http(
+    client: DockerClient, network: Network, method: str, url: str, token: str = "", body: str = ""
+) -> tuple[int, str] | None:
+    """One request, made from a throwaway container on the given network: the position the job
+    worker holds on the management network, and an outsider's on the game network. None when
+    nothing answered."""
+    ensure_present(client, PYTHON_IMAGE)
+    # Detached and removed by hand: `remove=True` discards the output the answer is read from.
+    probe = client.containers.run(
+        PYTHON_IMAGE,
+        ["python", "-c", PROBE, method, url, token, body],
+        network=network.name,
+        detach=True,
+    )
+    try:
+        exit_code = probe.wait()["StatusCode"]
+        output = probe.logs().decode()
+    finally:
+        probe.remove(force=True, v=True)
+    if exit_code != 0:
+        return None
+    status, _, text = output.partition(" ")
+    return int(status), text.strip()
+
+
+def _healthy_within(client: DockerClient, deployment: Deployed, seconds: float) -> bool:
+    """Whether the main container's `/internal/health` answers over the management network, which
+    is how the job's health wait asks it (the wait and its timeout are Task 10's)."""
+    management = _held(_instance_networks(client, deployment.instance_id), "mgmt")
+    url = f"http://{deployment.handle('main')}:8080/internal/health"
+    deadline = time.monotonic() + seconds
+    while True:
+        answer = _http(client, management, "GET", url)
+        if answer is not None and answer[0] == 200:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+def _pair_body(images: FixtureImages, *, main: str | None = None, companion: str | None = None):
+    return _body(
+        callback=CALLBACK_HOST,
+        main=_container(
+            main or images.pair_main,
+            alias="main",
+            publishes=False,
+            cpu="0.5",
+            memory="128M",
+            pids=128,
+        ),
+        companion=_container(
+            companion or images.pair_companion,
+            alias="companion",
+            publishes=True,
+            cpu="0.5",
+            memory="128M",
+            pids=128,
+        ),
+    )
+
+
+def test_the_pair_web_fixture_provisions_a_marker_in_its_companion_over_the_game_network(
+    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    # The positive control of everything below, and the first live use of both credentials: the
+    # main container opens a call with the management token and sets the marker in its companion
+    # with the peer token, under an alias only the game network answers.
+    body = _pair_body(fixture_images)
+    made.append(body["instance_id"])
+    driver = DockerDriver(lambda: docker_client, settle_seconds=0.5)
+    deployment = _deploy(driver, body)
+    assert _healthy_within(docker_client, deployment, 20)
+    held = _instance_networks(docker_client, deployment.instance_id)
+    provision = f"http://{deployment.handle('main')}:8080/internal/provision"
+    team = '{"team_id": "red"}'
+    management = _held(held, "mgmt")
+    token = _token(body, "management_token") or ""
+    assert _http(docker_client, management, "POST", provision, token, team) == (
+        200,
+        '{"team_id": "red"}',
+    )
+    marker = _http(docker_client, _held(held, "game"), "GET", "http://companion:8080/marker/red")
+    assert marker == (200, "marked:red")
+    # Each credential opens only its own door.
+    peer = _token(body, "peer_token") or ""
+    assert _http(docker_client, management, "POST", provision, peer, team) == (401, "{}")
+    assert _http(docker_client, management, "POST", provision, "", team) == (401, "{}")
+
+
+def test_a_game_that_reaches_for_the_network_at_start_up_stays_running_and_never_becomes_healthy(
+    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    # SDK contract §4.1: such a game does not exit, it hangs. So the deploy succeeds, the
+    # container is running, and the health the job waits for never comes.
+    body = _body(
+        callback=None,
+        main=_container(
+            fixture_images.startup_fetcher,
+            alias=None,
+            publishes=False,
+            cpu="0.5",
+            memory="128M",
+            pids=128,
+        ),
+    )
+    made.append(body["instance_id"])
+    deployment = _deploy(DockerDriver(lambda: docker_client, settle_seconds=0.5), body)
+    assert [(c.role, c.state) for c in deployment.response.containers] == [("main", "running")]
+    assert not _healthy_within(docker_client, deployment, 8)
+    container = _get_container(docker_client, deployment.handle("main"))
+    container.reload()
+    assert container.attrs["State"]["Running"] is True
+    # The fixture did reach for the network, by name and by address, and what it met was the
+    # absence of one: the unhealthiness is the missing network and nothing else.
+    code, log = _exec(container, "cat", "/tmp/fetch.log")
+    assert code == 0, log
+    lines = log.splitlines()
+    assert any(line.startswith("http://example.com/") for line in lines)
+    assert any(line.startswith("http://1.1.1.1/") for line in lines)
+    assert all("URLError" in line for line in lines)
+
+
+def test_the_same_game_is_healthy_when_it_does_have_a_network(
+    docker_client: DockerClient, fixture_images: FixtureImages
+) -> None:
+    # The control for the test above: the fixture serves its health as soon as a fetch succeeds,
+    # so that the unhealthiness there is the driver's no-network and not a broken fixture.
+    container = docker_client.containers.run(fixture_images.startup_fetcher, detach=True)
+    try:
+        deadline = time.monotonic() + 30
+        probe = (
+            "import urllib.request as u; "
+            "print(u.urlopen('http://127.0.0.1:8080/internal/health').status)"
+        )
+        while True:
+            code, output = _exec(container, "python", "-c", probe)
+            if code == 0 and output.strip() == "200":
+                break
+            assert time.monotonic() < deadline, f"never healthy with a network: {output}"
+            time.sleep(0.5)
+    finally:
+        container.remove(force=True, v=True)
+
+
+# All or nothing (contract §5.1): any failure once the first object exists removes what the
+# deploy created, and the daemon is asked, not the command's own account of it.
+
+FAILURES = [
+    ("exits_at_start", "container_exited_at_start"),
+    ("wont_start", "container_start_failed"),
+]
+
+
+def _lifecycle(client: DockerClient, since: float, names: set[str]) -> dict[str, list[str]]:
+    """What the daemon's event log says happened to each named container or network."""
+    seen: dict[str, list[str]] = {name: [] for name in names}
+    events = client.events(
+        since=since,
+        until=int(time.time()) + 1,
+        decode=True,
+        filters={"type": ["container", "network"]},
+    )
+    for event in events:
+        name = event["Actor"]["Attributes"].get("name")
+        if name in seen:
+            seen[name].append(event["Action"])
+    return seen
+
+
+@pytest.mark.parametrize("failing", ["companion", "main"])
+@pytest.mark.parametrize(("fixture", "code"), FAILURES)
+def test_a_two_container_deploy_where_one_container_cannot_start_leaves_nothing(
+    docker_client: DockerClient,
+    fixture_images: FixtureImages,
+    made: list[str],
+    fixture: str,
+    code: str,
+    failing: str,
+) -> None:
+    bad = getattr(fixture_images, fixture)
+    body = _pair_body(
+        fixture_images,
+        main=bad if failing == "main" else None,
+        companion=bad if failing == "companion" else None,
+    )
+    instance_id = body["instance_id"]
+    made.append(instance_id)
+    hex_id = instance_id.replace("-", "")
+    handles = {f"gf-{hex_id}-main", f"gf-{hex_id}-companion"}
+    networks = {f"gf-{kind}-{hex_id}" for kind in ("mgmt", "callback", "proxy-companion", "game")}
+    started = time.time() - 1
+    driver = DockerDriver(lambda: docker_client, settle_seconds=1.0)
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(
+            driver.execute(
+                "deploy_instance",
+                DeployInstanceRequest.model_validate(body, context={"reserved_ports": frozenset()}),
+            )
+        )
+    # The class the contract names for what happened, and the container that failed.
+    assert (refused.value.status, refused.value.code) == (422, code)
+    assert f"gf-{hex_id}-{failing}" in (refused.value.detail or "")
+    # Everything was created, and then everything was destroyed: the absence below is a removal
+    # and not a deploy that never got going.
+    history = _lifecycle(docker_client, started, handles | networks)
+    for name, actions in history.items():
+        assert "create" in actions, f"{name} was never created: {actions}"
+        assert "destroy" in actions, f"{name} was never destroyed: {actions}"
+    label: Filters = {"label": f"gf.instance={instance_id}"}
+    assert docker_client.containers.list(all=True, filters=label) == []
+    assert docker_client.networks.list(filters=label) == []
+
+
+def test_a_rollback_that_cannot_finish_says_so_and_names_what_is_left(
+    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    body = _pair_body(fixture_images, companion=fixture_images.exits_at_start)
+    instance_id = body["instance_id"]
+    made.append(instance_id)
+    ensure_present(docker_client, PYTHON_IMAGE)
+    # A container that is not the agent's joins the management network while the deploy runs, as
+    # a worker would: the daemon then refuses to remove that network, and the rollback cannot
+    # finish. It is the one thing the deploy cannot take back.
+    stranger = docker_client.containers.run(PYTHON_IMAGE, ["sleep", "120"], detach=True)
+    label: Filters = {"label": f"gf.instance={instance_id}"}
+
+    def join_management() -> None:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            for network in docker_client.networks.list(filters=label):
+                if network.attrs["Labels"].get("gf.kind") == "mgmt":
+                    network.connect(stranger)
+                    return
+            time.sleep(0.05)
+
+    joiner = threading.Thread(target=join_management)
+    joiner.start()
+    try:
+        driver = DockerDriver(lambda: docker_client, settle_seconds=1.0)
+        with pytest.raises(ProblemError) as refused:
+            asyncio.run(
+                driver.execute(
+                    "deploy_instance",
+                    DeployInstanceRequest.model_validate(
+                        body, context={"reserved_ports": frozenset()}
+                    ),
+                )
+            )
+    finally:
+        joiner.join()
+        stranger.remove(force=True, v=True)
+    # Transient, and what remains is in the answer: the one network, and nothing else.
+    assert (refused.value.status, refused.value.code) == (503, "cleanup_incomplete")
+    hex_id = instance_id.replace("-", "")
+    assert f"gf-mgmt-{hex_id}" in (refused.value.detail or "")
+    assert f"gf-game-{hex_id}" not in (refused.value.detail or "")
+    assert docker_client.containers.list(all=True, filters=label) == []

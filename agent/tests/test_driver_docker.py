@@ -15,6 +15,7 @@ claim about it.
 import asyncio
 import json
 import secrets
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -637,7 +638,27 @@ def test_a_player_cannot_read_a_credential_file(
     container = _get_container(docker_client, deployed[name].handle(role))
     code, output = _exec(container, "cat", f"{CREDENTIAL_DIR}/{filename}", user="65534:65534")
     assert code != 0
+    # Refused for the mode, not for a file that is not there: a missing file fails `cat` too.
+    assert "Permission denied" in output
     assert token not in output
+
+
+@pytest.mark.parametrize(("name", "role"), CONTAINERS)
+def test_the_credential_files_are_in_a_container_before_it_starts(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
+) -> None:
+    # Nothing in the container's state says when a file arrived, but the daemon's own event log
+    # does: the copy into the created container is an `extract-to-dir` event, and it has to
+    # precede the `start` of the same container (contract §4: no window in which a started
+    # container lacks its files). The fixture images cannot observe their own start-up.
+    container = _get_container(docker_client, deployed[name].handle(role))
+    events = docker_client.events(
+        since=0, until=int(time.time()) + 1, decode=True, filters={"container": str(container.id)}
+    )
+    at = {event["Action"]: event["timeNano"] for event in events}
+    assert "extract-to-dir" in at
+    assert "start" in at
+    assert at["extract-to-dir"] < at["start"]
 
 
 @pytest.mark.parametrize(("name", "role", "filename", "token"), ABSENT_CREDENTIALS)

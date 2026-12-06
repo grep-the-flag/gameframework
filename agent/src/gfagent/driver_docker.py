@@ -63,6 +63,12 @@ CAPABILITIES_ADDED = ["CHOWN", "SETUID", "SETGID"]
 # it makes a lookup wait out a timeout and, on a network that is not internal, sends the query.
 RESOLVER_BOLT = "127.0.0.1"
 
+# Part of the bolt. A container inherits the search domain of the host its daemon runs on; the
+# embedded resolver then answers SERVFAIL for `<alias>.<search domain>` and musl stops there rather
+# than asking for the bare alias, so no peer's name resolved on a runner with one. `.` is the
+# domain Docker documents as none.
+NO_SEARCH_DOMAIN = "."
+
 Filters = dict[str, str | list[str] | bool]
 CREDENTIAL_DIRECTORY = "run/gameframework"
 SECRET_FILE_MODE = 0o400
@@ -898,6 +904,7 @@ class DockerDriver:
                 cap_add=CAPABILITIES_ADDED,
                 network_mode=next(iter(endpoints)),
                 dns=[RESOLVER_BOLT],
+                dns_search=[NO_SEARCH_DOMAIN],
                 nano_cpus=_nano_cpus(spec.resources.cpu),
                 mem_limit=_memory_bytes(spec.resources.memory),
                 pids_limit=spec.resources.pids,

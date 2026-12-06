@@ -11,6 +11,10 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GF_AGENT_SECRET", raising=False)
     monkeypatch.delenv("GF_AGENT_LISTEN_HOST", raising=False)
     monkeypatch.setenv("GF_AGENT_PROXY_STATIC_PORTS", "80,443")
+    monkeypatch.setenv("GF_AGENT_PEER_WORKER", "gf-worker")
+    monkeypatch.setenv("GF_AGENT_PEER_INGRESS", "gf-callback-ingress")
+    monkeypatch.setenv("GF_AGENT_PEER_PROXY", "gf-proxy")
+    monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
 
 
 def test_the_secret_has_no_default() -> None:
@@ -167,3 +171,66 @@ def test_the_whitespace_rule_applies_to_the_environment_variable(
     with pytest.raises(ValidationError) as excinfo:
         Settings()  # type: ignore[call-arg]
     assert [error["loc"] for error in excinfo.value.errors()] == [("secret",)]
+
+
+PEERS = {
+    "peer_worker": "GF_AGENT_PEER_WORKER",
+    "peer_ingress": "GF_AGENT_PEER_INGRESS",
+    "peer_proxy": "GF_AGENT_PEER_PROXY",
+}
+
+
+@pytest.mark.parametrize(("field", "variable"), PEERS.items())
+def test_a_peer_has_no_default(monkeypatch: pytest.MonkeyPatch, field: str, variable: str) -> None:
+    # Contract §11: the identity of the three long-lived peers is deployment configuration. A
+    # default would be a container name the stack may not have, found at the first deploy.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.delenv(variable)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [(field,)]
+
+
+@pytest.mark.parametrize(("field", "variable"), PEERS.items())
+@pytest.mark.parametrize("value", ["", "  ", "x", "has space", "-leading", "a/b", "gf-worker\n"])
+def test_a_peer_must_be_a_container_name(
+    monkeypatch: pytest.MonkeyPatch, field: str, variable: str, value: str
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [(field,)]
+
+
+@pytest.mark.parametrize(("field", "variable"), PEERS.items())
+@pytest.mark.parametrize("value", ["gf-stack_worker.1", "ab", "Proxy9"])
+def test_a_peer_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, field: str, variable: str, value: str
+) -> None:
+    # Three different source values per peer: a constant would satisfy one row of each.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv(variable, value)
+    assert getattr(Settings(), field) == value  # type: ignore[call-arg]
+
+
+def test_the_settle_period_defaults_to_the_contracts_three_seconds() -> None:
+    assert make_settings().settle_seconds == 3.0
+
+
+@pytest.mark.parametrize(("value", "seconds"), [("0.5", 0.5), ("7", 7.0), ("0", 0.0)])
+def test_the_settle_period_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str, seconds: float
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_SETTLE_SECONDS", value)
+    assert Settings().settle_seconds == seconds  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "-1", "soon", "nan", "inf"])
+def test_a_malformed_settle_period_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_SETTLE_SECONDS", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("settle_seconds",)]

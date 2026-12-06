@@ -5,7 +5,7 @@ import uvicorn
 from pydantic import ValidationError
 
 from gfagent.config import Settings
-from gfagent.driver_docker import DockerDriver
+from gfagent.driver_docker import DockerDriver, Peers
 from gfagent.main import create_app
 
 
@@ -22,5 +22,5 @@ def main() -> None:
     # `proxy_headers=False`: the audited peer is the socket peer, never a forwarded address.
     # The daemon is reached through the environment's `DOCKER_HOST`, or the default socket, and
     # not before a command needs it: the agent starts without it (contract §7).
-    driver = DockerDriver(docker.from_env)
+    driver = DockerDriver(docker.from_env, peers=Peers("", "", ""))  # RED SCAFFOLDING
     uvicorn.run(create_app(settings, driver=driver), host=settings.listen_host, proxy_headers=False)

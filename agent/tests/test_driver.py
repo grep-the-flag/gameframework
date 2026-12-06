@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS, DeployInstanceRequest
 from gfagent.driver import DryDriver
-from gfagent.driver_docker import DockerDriver
+from gfagent.driver_docker import DockerDriver, Peers
 from gfagent.main import create_app
 
 from .conftest import (
@@ -55,6 +55,7 @@ def test_the_default_app_runs_the_dry_driver_and_its_answer_is_audited(
 
 # The commands the Docker driver builds in later steps of Task 4, and the four that no task of
 # Part A names yet. Until a command is built its answer is the dry driver's: never a success.
+PEERS = Peers(worker="gf-worker", ingress="gf-callback-ingress", proxy="gf-proxy")
 NOT_BUILT_YET = [command for command in CONTRACT_COMMANDS if command != "deploy_instance"]
 
 
@@ -79,7 +80,7 @@ def test_a_command_the_docker_driver_does_not_build_yet_is_503_and_asks_no_daemo
         BODIES[command], context={"reserved_ports": frozenset(PROXY_STATIC_PORTS)}
     )
     with pytest.raises(ProblemError) as excinfo:
-        asyncio.run(DockerDriver(never_asked).execute(command, request))
+        asyncio.run(DockerDriver(never_asked, peers=PEERS).execute(command, request))
     assert (excinfo.value.status, excinfo.value.code) == (503, "runtime_unavailable")
 
 
@@ -93,7 +94,7 @@ def test_an_absent_daemon_is_runtime_unavailable_not_a_crash(
 ) -> None:
     # Transient (§7): the agent can be up before its daemon, and a daemon that goes away is
     # one that comes back.
-    driver = DockerDriver(factory)
+    driver = DockerDriver(factory, peers=PEERS)
     request = DeployInstanceRequest.model_validate(
         BODIES["deploy_instance"], context={"reserved_ports": frozenset(PROXY_STATIC_PORTS)}
     )

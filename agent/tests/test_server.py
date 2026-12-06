@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 
-from gfagent.driver_docker import DockerDriver
+from gfagent.driver_docker import DockerDriver, Peers
 
 from .conftest import SECRET
 
@@ -24,6 +24,10 @@ def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> UvicornSpy:
     monkeypatch.delenv("GF_AGENT_SECRET", raising=False)
     monkeypatch.delenv("GF_AGENT_LISTEN_HOST", raising=False)
     monkeypatch.setenv("GF_AGENT_PROXY_STATIC_PORTS", "80,443")
+    monkeypatch.setenv("GF_AGENT_PEER_WORKER", "gf-worker")
+    monkeypatch.setenv("GF_AGENT_PEER_INGRESS", "gf-callback-ingress")
+    monkeypatch.setenv("GF_AGENT_PEER_PROXY", "gf-proxy")
+    monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
     return spy
 
 
@@ -128,3 +132,28 @@ def test_the_server_runs_the_docker_driver_and_starts_without_a_daemon(
     main()
     [(app, _)] = uvicorn_run.calls
     assert isinstance(app.state.driver, DockerDriver)
+
+
+@pytest.mark.parametrize(
+    ("worker", "ingress", "proxy", "settle"),
+    [("w-1", "i-1", "p-1", "7.5"), ("worker-two", "ingress-two", "proxy-two", "0.25")],
+)
+def test_the_server_hands_the_driver_its_peers_and_its_settle_period(
+    uvicorn_run: UvicornSpy,
+    monkeypatch: pytest.MonkeyPatch,
+    worker: str,
+    ingress: str,
+    proxy: str,
+    settle: str,
+) -> None:
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PEER_WORKER", worker)
+    monkeypatch.setenv("GF_AGENT_PEER_INGRESS", ingress)
+    monkeypatch.setenv("GF_AGENT_PEER_PROXY", proxy)
+    monkeypatch.setenv("GF_AGENT_SETTLE_SECONDS", settle)
+    main()
+    [(app, _)] = uvicorn_run.calls
+    assert app.state.driver.peers == Peers(worker=worker, ingress=ingress, proxy=proxy)
+    assert app.state.driver.settle_seconds == float(settle)

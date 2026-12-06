@@ -25,11 +25,21 @@ class ProblemError(Exception):
     status code carries the class (contract §1) and `code` is the identifier of §7; `detail`
     names the field or the object and never carries a secret or a request body."""
 
-    def __init__(self, status: int, code: str, detail: str | None = None) -> None:
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        detail: str | None = None,
+        *,
+        extensions: Mapping[str, object] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
         super().__init__(detail or code)
         self.status = status
         self.code = code
         self.detail = detail
+        self.extensions = extensions
+        self.headers = headers
 
 
 def problem_response(
@@ -38,6 +48,7 @@ def problem_response(
     code: str,
     detail: str | None = None,
     headers: Mapping[str, str] | None = None,
+    extensions: Mapping[str, object] | None = None,
 ) -> JSONResponse:
     body: dict[str, object] = {
         "type": "about:blank",

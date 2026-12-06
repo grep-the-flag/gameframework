@@ -31,6 +31,12 @@ class Settings(BaseSettings):
         list[Annotated[int, Field(ge=1, le=65535)]], NoDecode, Field(min_length=1)
     ]
 
+    # RED SCAFFOLDING: present, not yet validated.
+    peer_worker: str
+    peer_ingress: str
+    peer_proxy: str
+    settle_seconds: float = 3.0
+
     @field_validator("secret")
     @classmethod
     def _secret_is_long_printable_ascii(cls, value: SecretStr) -> SecretStr:

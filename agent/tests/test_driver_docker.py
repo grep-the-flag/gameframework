@@ -13,7 +13,9 @@ claim about it.
 """
 
 import asyncio
+import hashlib
 import json
+import logging
 import secrets
 import threading
 import time
@@ -26,15 +28,18 @@ from typing import Any
 import docker
 import pytest
 from docker import DockerClient
-from docker.errors import NotFound
+from docker.errors import APIError, NotFound
 from docker.models.containers import Container
 from docker.models.networks import Network
+from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import DeployInstanceRequest
-from gfagent.driver_docker import DockerDriver
+from gfagent.driver_docker import DockerDriver, Peers
+from gfagent.main import create_app
 from gfagent.responses import DeployInstanceResponse
 
+from .conftest import AUTH, ListAuditSink, make_settings
 from .harness import PYTHON_IMAGE, FixtureImages, build_fixtures, ensure_present, start_registry
 
 pytestmark = pytest.mark.integration
@@ -138,6 +143,13 @@ NETWORKS: dict[str, dict[str, set[str]]] = {
         "game": {"main", "companion"},
     },
 }
+# The configured peer each kind of network is joined by (contract §3.3).
+PEER_OF = {
+    "mgmt": "worker",
+    "callback": "ingress",
+    "proxy-main": "proxy",
+    "proxy-companion": "proxy",
+}
 KINDS = ["mgmt", "callback", "proxy-main", "proxy-companion", "game"]
 
 NAMES = list(BODIES)
@@ -191,6 +203,12 @@ def _remove_everything_of(client: DockerClient, instance_id: str) -> None:
     for container in client.containers.list(all=True, filters=label):
         container.remove(force=True, v=True)
     for network in client.networks.list(filters=label):
+        network.reload()
+        for member in network.attrs.get("Containers") or {}:
+            try:
+                network.disconnect(member, force=True)
+            except APIError:
+                pass
         network.remove()
 
 
@@ -202,14 +220,55 @@ def docker_client() -> DockerClient:
     return client
 
 
+@dataclass(frozen=True)
+class StandIns:
+    """The three long-lived peers the driver joins to a network (contract §3.3): real running
+    containers that stand where the worker, the callback ingress and the edge proxy will stand,
+    named in the driver's configuration as those are."""
+
+    peers: Peers
+    containers: dict[str, Container]
+
+    def name(self, peer: str) -> str:
+        return str(getattr(self.peers, peer))
+
+
 @pytest.fixture(scope="module")
-def deployed(docker_client: DockerClient) -> Iterator[dict[str, Deployed]]:
+def stand_ins(docker_client: DockerClient) -> Iterator[StandIns]:
+    ensure_present(docker_client, PYTHON_IMAGE)
+    suffix = uuid.uuid4().hex[:8]
+    containers = {
+        peer: docker_client.containers.run(
+            PYTHON_IMAGE, ["sleep", "3600"], name=f"gf-test-{peer}-{suffix}", detach=True
+        )
+        for peer in ("worker", "ingress", "proxy")
+    }
+    try:
+        yield StandIns(
+            Peers(
+                worker=f"gf-test-worker-{suffix}",
+                ingress=f"gf-test-ingress-{suffix}",
+                proxy=f"gf-test-proxy-{suffix}",
+            ),
+            containers,
+        )
+    finally:
+        for container in containers.values():
+            container.remove(force=True, v=True)
+
+
+def _driver(client: DockerClient, stand_ins: StandIns, settle_seconds: float = 0.5) -> DockerDriver:
+    return DockerDriver(lambda: client, peers=stand_ins.peers, settle_seconds=settle_seconds)
+
+
+@pytest.fixture(scope="module")
+def deployed(docker_client: DockerClient, stand_ins: StandIns) -> Iterator[dict[str, Deployed]]:
     for image in IMAGE_DIGESTS:
         try:
             docker_client.images.get(image)
         except NotFound:
             docker_client.images.pull(image)
-    driver = DockerDriver(lambda: docker_client, settle_seconds=0.5)
+    driver = _driver(docker_client, stand_ins, 0.5)
     made: dict[str, Deployed] = {}
     try:
         for name, body in BODIES.items():
@@ -481,11 +540,17 @@ def test_every_network_is_internal(
 
 @pytest.mark.parametrize(("name", "kind"), NETWORK_CASES)
 def test_a_network_holds_exactly_its_members_and_the_agent_is_on_none(
-    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, kind: str
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    deployed: dict[str, Deployed],
+    name: str,
+    kind: str,
 ) -> None:
-    # Exactly: a member beyond the instance's own containers is the agent, or anyone else.
+    # Exactly: the instance's own containers and the one configured peer the kind of network
+    # names (contract §3.3). A member beyond those is the agent, or anyone else.
     network = _held(_instance_networks(docker_client, deployed[name].instance_id), kind)
-    assert _members(network) == {_handle(BODIES[name], role) for role in NETWORKS[name][kind]}
+    expected = {_handle(BODIES[name], role) for role in NETWORKS[name][kind]}
+    assert _members(network) == expected | {stand_ins.name(PEER_OF[kind])}
 
 
 @pytest.mark.parametrize(("name", "role"), CONTAINERS)
@@ -594,6 +659,10 @@ CREDENTIAL_CASES: list[tuple[str, str, str, str | None]] = [
     for role in ROLES[name]
     for filename in ("management-token", "peer-token")
 ]
+WITH_PROXY = [
+    (name, role) for name, role in CONTAINERS if role in NETWORKS[name].get(f"proxy-{role}", set())
+]
+WITHOUT_PROXY = [case for case in CONTAINERS if case not in WITH_PROXY]
 PRESENT_CREDENTIALS = [case for case in CREDENTIAL_CASES if case[3] is not None]
 ABSENT_CREDENTIALS = [case for case in CREDENTIAL_CASES if case[3] is None]
 
@@ -696,6 +765,8 @@ def test_the_credential_directory_holds_only_the_files_of_the_contract(
     docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
 ) -> None:
     expected = {filename for (n, r, filename, _) in PRESENT_CREDENTIALS if (n, r) == (name, role)}
+    if (name, role) in WITH_PROXY:
+        expected.add("proxy-subnets")
     code, output = _exec(
         _get_container(docker_client, deployed[name].handle(role)), "ls", "-A", CREDENTIAL_DIR
     )
@@ -753,7 +824,7 @@ def test_no_credential_is_on_the_containers_command_line_or_labels(
 
 
 def test_an_image_the_daemon_does_not_hold_by_digest_is_refused_before_anything_is_created(
-    docker_client: DockerClient, deployed: dict[str, Deployed]
+    docker_client: DockerClient, stand_ins: StandIns, deployed: dict[str, Deployed]
 ) -> None:
     body = _body(
         callback=None,
@@ -768,7 +839,7 @@ def test_an_image_the_daemon_does_not_hold_by_digest_is_refused_before_anything_
     )
     request = DeployInstanceRequest.model_validate(body, context={"reserved_ports": frozenset()})
     with pytest.raises(ProblemError) as refused:
-        asyncio.run(DockerDriver(lambda: docker_client).execute("deploy_instance", request))
+        asyncio.run(_driver(docker_client, stand_ins).execute("deploy_instance", request))
     assert (refused.value.status, refused.value.code) == (422, "image_not_present")
     # Nothing was created, and nothing was pulled in its place.
     label: Filters = {"label": f"gf.instance={body['instance_id']}"}
@@ -878,14 +949,14 @@ def _pair_body(images: FixtureImages, *, main: str | None = None, companion: str
 
 
 def test_the_pair_web_fixture_provisions_a_marker_in_its_companion_over_the_game_network(
-    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
 ) -> None:
     # The positive control of everything below, and the first live use of both credentials: the
     # main container opens a call with the management token and sets the marker in its companion
     # with the peer token, under an alias only the game network answers.
     body = _pair_body(fixture_images)
     made.append(body["instance_id"])
-    driver = DockerDriver(lambda: docker_client, settle_seconds=0.5)
+    driver = _driver(docker_client, stand_ins, 0.5)
     deployment = _deploy(driver, body)
     assert _healthy_within(docker_client, deployment, 20)
     held = _instance_networks(docker_client, deployment.instance_id)
@@ -906,7 +977,7 @@ def test_the_pair_web_fixture_provisions_a_marker_in_its_companion_over_the_game
 
 
 def test_a_game_that_reaches_for_the_network_at_start_up_stays_running_and_never_becomes_healthy(
-    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
 ) -> None:
     # SDK contract §4.1: such a game does not exit, it hangs. So the deploy succeeds, the
     # container is running, and the health the job waits for never comes.
@@ -922,7 +993,7 @@ def test_a_game_that_reaches_for_the_network_at_start_up_stays_running_and_never
         ),
     )
     made.append(body["instance_id"])
-    deployment = _deploy(DockerDriver(lambda: docker_client, settle_seconds=0.5), body)
+    deployment = _deploy(_driver(docker_client, stand_ins, 0.5), body)
     assert [(c.role, c.state) for c in deployment.response.containers] == [("main", "running")]
     assert not _healthy_within(docker_client, deployment, 8)
     container = _get_container(docker_client, deployment.handle("main"))
@@ -1001,6 +1072,7 @@ def _volume_lifecycle(client: DockerClient, since: float) -> dict[str, list[str]
 @pytest.mark.parametrize(("fixture", "code"), FAILURES)
 def test_a_two_container_deploy_where_one_container_cannot_start_leaves_nothing(
     docker_client: DockerClient,
+    stand_ins: StandIns,
     fixture_images: FixtureImages,
     made: list[str],
     fixture: str,
@@ -1019,7 +1091,7 @@ def test_a_two_container_deploy_where_one_container_cannot_start_leaves_nothing(
     handles = {f"gf-{hex_id}-main", f"gf-{hex_id}-companion"}
     networks = {f"gf-{kind}-{hex_id}" for kind in ("mgmt", "callback", "proxy-companion", "game")}
     started = time.time() - 1
-    driver = DockerDriver(lambda: docker_client, settle_seconds=1.0)
+    driver = _driver(docker_client, stand_ins, 1.0)
     with pytest.raises(ProblemError) as refused:
         asyncio.run(
             driver.execute(
@@ -1057,35 +1129,31 @@ def _exits_late_body(images: FixtureImages) -> dict[str, Any]:
 
 
 def test_a_container_that_exits_after_the_settle_period_is_a_started_deploy(
-    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
 ) -> None:
     # The condition's negative case: the settle check does not fire on a container that is
     # still running when the period ends, whatever becomes of it afterwards.
     body = _exits_late_body(fixture_images)
     made.append(body["instance_id"])
-    deployment = _deploy(DockerDriver(lambda: docker_client, settle_seconds=0.5), body)
+    deployment = _deploy(_driver(docker_client, stand_ins, 0.5), body)
     assert [(c.role, c.state) for c in deployment.response.containers] == [("main", "running")]
 
 
 def test_a_container_that_exits_within_a_longer_settle_period_is_a_failed_deploy(
-    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
 ) -> None:
     # The same container, a settle period that outlasts it: the period is the configured one.
     body = _exits_late_body(fixture_images)
     made.append(body["instance_id"])
     request = DeployInstanceRequest.model_validate(body, context={"reserved_ports": frozenset()})
     with pytest.raises(ProblemError) as refused:
-        asyncio.run(
-            DockerDriver(lambda: docker_client, settle_seconds=4.0).execute(
-                "deploy_instance", request
-            )
-        )
+        asyncio.run(_driver(docker_client, stand_ins, 4.0).execute("deploy_instance", request))
     assert (refused.value.status, refused.value.code) == (422, "container_exited_at_start")
     assert "exit code 3" in (refused.value.detail or "")
 
 
 def test_a_rollback_that_cannot_finish_says_so_and_names_what_is_left(
-    docker_client: DockerClient, fixture_images: FixtureImages, made: list[str]
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
 ) -> None:
     body = _pair_body(fixture_images, companion=fixture_images.exits_at_start)
     instance_id = body["instance_id"]
@@ -1109,7 +1177,7 @@ def test_a_rollback_that_cannot_finish_says_so_and_names_what_is_left(
     joiner = threading.Thread(target=join_management)
     joiner.start()
     try:
-        driver = DockerDriver(lambda: docker_client, settle_seconds=1.0)
+        driver = _driver(docker_client, stand_ins, 1.0)
         with pytest.raises(ProblemError) as refused:
             asyncio.run(
                 driver.execute(
@@ -1122,9 +1190,540 @@ def test_a_rollback_that_cannot_finish_says_so_and_names_what_is_left(
     finally:
         joiner.join()
         stranger.remove(force=True, v=True)
-    # Transient, and what remains is in the answer: the one network, and nothing else.
+    # Transient, and what remains is in the answer: the one network, and nothing else. The
+    # configured peers were taken off the instance's networks first, so they are not in the way.
     assert (refused.value.status, refused.value.code) == (503, "cleanup_incomplete")
     hex_id = instance_id.replace("-", "")
-    assert f"gf-mgmt-{hex_id}" in (refused.value.detail or "")
-    assert f"gf-game-{hex_id}" not in (refused.value.detail or "")
+    assert refused.value.extensions == {"leftovers": [f"gf-mgmt-{hex_id}"]}
     assert docker_client.containers.list(all=True, filters=label) == []
+
+
+# --- Step 3b: the peers, the repeat rules, serialization, the proxy range ---------------------
+
+ZERO_TIME = "0001-01-01T00:00:00Z"
+
+
+class AgentDied(BaseException):
+    """Not an `Exception`: what a killed process is to the code that was running."""
+
+
+def _agent_dies_at_start(patched: pytest.MonkeyPatch, *, only: str | None) -> None:
+    """Make the process die at the start of a container (of the one whose name ends so, or the
+    first): every call before it is the real daemon's, and the deploy stops where a crash would."""
+    original = Container.start
+
+    def start(self: Container, **kwargs: Any) -> None:
+        if only is None or str(self.name).endswith(only):
+            raise AgentDied
+        original(self, **kwargs)
+
+    patched.setattr(Container, "start", start)
+
+
+def _attachment_history(
+    client: DockerClient, since: float, container: Container, network_name: str
+) -> list[str]:
+    """What the event log says happened to one container's attachment to one network."""
+    events = client.events(
+        since=since, until=int(time.time()) + 1, decode=True, filters={"type": ["network"]}
+    )
+    return [
+        event["Action"]
+        for event in events
+        if event["Actor"]["Attributes"].get("name") == network_name
+        and event["Actor"]["Attributes"].get("container") == container.id
+    ]
+
+
+def _request(body: dict[str, Any]) -> DeployInstanceRequest:
+    return DeployInstanceRequest.model_validate(body, context={"reserved_ports": frozenset()})
+
+
+def _snapshot(client: DockerClient, body: dict[str, Any]) -> dict[str, Any]:
+    """Everything a repeat must leave alone: which containers, when each started and what it is
+    doing, which networks and who is on them."""
+    containers: dict[str, tuple[str | None, str, str]] = {}
+    for role in ("main", "companion"):
+        if body[role] is None:
+            continue
+        container = _get_container(client, _handle(body, role))
+        container.reload()
+        state = container.attrs["State"]
+        containers[role] = (container.id, state["StartedAt"], state["Status"])
+    networks = {
+        kind: (network.id, sorted(_members(network)))
+        for kind, network in _instance_networks(client, body["instance_id"]).items()
+    }
+    return {"containers": containers, "networks": networks}
+
+
+def _spec_hash(body: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        _request(body).model_dump_json(exclude={"credentials"}).encode()
+    ).hexdigest()
+
+
+# -- the peers
+
+
+@pytest.mark.parametrize("name", [n for n in NAMES if BODIES[n]["callback"]])
+def test_the_ingress_is_on_the_callback_network_under_the_callback_host(
+    docker_client: DockerClient, stand_ins: StandIns, deployed: dict[str, Deployed], name: str
+) -> None:
+    deployment = deployed[name]
+    callback = _held(_instance_networks(docker_client, deployment.instance_id), "callback")
+    ingress = stand_ins.containers["ingress"]
+    ingress.reload()
+    attachment = ingress.attrs["NetworkSettings"]["Networks"][callback.name]
+    assert CALLBACK_HOST in attachment["Aliases"]
+    # And the game's own network answers that name even under the bolt, which is what makes
+    # the callback host one the game can resolve (§3.3).
+    address = callback.attrs["Containers"][str(ingress.id)]["IPv4Address"].split("/")[0]
+    code, output = _exec(
+        _get_container(docker_client, deployment.handle("main")), "nslookup", CALLBACK_HOST
+    )
+    assert code == 0, output
+    assert address in output
+
+
+@pytest.mark.parametrize("peer", ["worker", "ingress", "proxy"])
+def test_a_peer_that_is_not_running_is_peer_unavailable_and_leaves_nothing(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    peer: str,
+) -> None:
+    # A pair that needs all three: management, a callback, and a proxy attachment.
+    body = _pair_body(fixture_images)
+    instance_id = body["instance_id"]
+    made.append(instance_id)
+    hex_id = instance_id.replace("-", "")
+    names = {f"gf-{hex_id}-main", f"gf-{hex_id}-companion"} | {
+        f"gf-{kind}-{hex_id}" for kind in ("mgmt", "callback", "proxy-companion", "game")
+    }
+    down = stand_ins.containers[peer]
+    down.stop(timeout=1)
+    started = time.time() - 1
+    try:
+        with pytest.raises(ProblemError) as refused:
+            asyncio.run(
+                _driver(docker_client, stand_ins).execute("deploy_instance", _request(body))
+            )
+    finally:
+        down.start()
+    assert (refused.value.status, refused.value.code) == (503, "peer_unavailable")
+    assert stand_ins.name(peer) in (refused.value.detail or "")
+    # The deploy got as far as the joins, and took all of it back.
+    for name, actions in _lifecycle(docker_client, started, names).items():
+        assert "create" in actions, name
+        assert "destroy" in actions, name
+    label: Filters = {"label": f"gf.instance={instance_id}"}
+    assert docker_client.containers.list(all=True, filters=label) == []
+    assert docker_client.networks.list(filters=label) == []
+
+
+@pytest.mark.parametrize(
+    ("peer", "body_kwargs"),
+    [("ingress", {"callback": None}), ("proxy", {"callback": None})],
+    ids=["ingress-without-a-callback", "proxy-without-a-proxy-attachment"],
+)
+def test_a_peer_an_instance_does_not_join_may_be_down(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    peer: str,
+    body_kwargs: dict[str, Any],
+) -> None:
+    # The negative case of the one above: no callback means no ingress is needed, and no
+    # publishing container means no proxy is.
+    body = _body(
+        callback=None,
+        main=_container(
+            fixture_images.pair_main, alias=None, publishes=False, cpu="0.5", memory="64M", pids=64
+        ),
+    )
+    made.append(body["instance_id"])
+    down = stand_ins.containers[peer]
+    down.stop(timeout=1)
+    try:
+        deployment = _deploy(_driver(docker_client, stand_ins), body)
+    finally:
+        down.start()
+    assert [c.state for c in deployment.response.containers] == ["running"]
+    # Peers are joined at all (the worker always is), so that "not needed" is not "never joined".
+    management = _held(_instance_networks(docker_client, deployment.instance_id), "mgmt")
+    assert stand_ins.name("worker") in _members(management)
+
+
+@pytest.mark.parametrize("failing", ["companion", "main"])
+def test_a_rollback_takes_the_peers_off_the_networks_and_leaves_them_running(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    failing: str,
+) -> None:
+    bad = fixture_images.exits_at_start
+    body = _pair_body(
+        fixture_images,
+        main=bad if failing == "main" else None,
+        companion=bad if failing == "companion" else None,
+    )
+    made.append(body["instance_id"])
+    started = time.time() - 1
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(_driver(docker_client, stand_ins).execute("deploy_instance", _request(body)))
+    assert refused.value.code == "container_exited_at_start"
+    hex_id = body["instance_id"].replace("-", "")
+    # The worker was on the management network during the deploy, and was taken off it: the
+    # absence below is a disconnect and not a join that never happened.
+    history = _attachment_history(
+        docker_client, started, stand_ins.containers["worker"], f"gf-mgmt-{hex_id}"
+    )
+    assert "connect" in history
+    assert "disconnect" in history
+    for container in stand_ins.containers.values():
+        container.reload()
+        assert container.status == "running"
+        assert [n for n in container.attrs["NetworkSettings"]["Networks"] if hex_id in n] == []
+
+
+# -- the repeat rules (contract §5.1)
+
+
+def _driver_and_body(
+    client: DockerClient, stand_ins: StandIns, images: FixtureImages, made: list[str]
+) -> tuple[DockerDriver, dict[str, Any]]:
+    body = _pair_body(images)
+    made.append(body["instance_id"])
+    return _driver(client, stand_ins), body
+
+
+def test_the_containers_carry_one_spec_hash_of_the_request_without_its_credentials(
+    docker_client: DockerClient, deployed: dict[str, Deployed]
+) -> None:
+    for name, deployment in deployed.items():
+        for role in ROLES[name]:
+            labels = _get_container(docker_client, deployment.handle(role)).attrs["Config"][
+                "Labels"
+            ]
+            assert labels["gf.spec"] == _spec_hash(BODIES[name])
+
+
+def test_a_repeated_deploy_of_a_complete_instance_changes_nothing(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    first = _deploy(driver, body)
+    before = _snapshot(docker_client, body)
+    again = _deploy(driver, body)
+    assert first.response.already_deployed is False
+    assert again.response.already_deployed is True
+    assert again.response.model_dump(exclude={"already_deployed"}) == first.response.model_dump(
+        exclude={"already_deployed"}
+    )
+    assert _snapshot(docker_client, body) == before
+
+
+def test_a_repeat_with_other_credentials_never_rewrites_a_credential_file(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    # The credentials are not part of what a repeat is compared on, and a container that has
+    # started keeps the files it started with: a fresh value would be one no container holds.
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    other = {
+        **body,
+        "credentials": {
+            "management_token": secrets.token_urlsafe(32),
+            "peer_token": secrets.token_urlsafe(32),
+        },
+    }
+    assert _deploy(driver, other).response.already_deployed is True
+    for role, filename, key in [
+        ("main", "management-token", "management_token"),
+        ("main", "peer-token", "peer_token"),
+        ("companion", "peer-token", "peer_token"),
+    ]:
+        container = _get_container(docker_client, _handle(body, role))
+        code, output = _exec(container, "cat", f"{CREDENTIAL_DIR}/{filename}", user="root")
+        assert code == 0, output
+        assert output == body["credentials"][key]
+
+
+@pytest.mark.parametrize(
+    ("peer", "kind"), [("worker", "mgmt"), ("ingress", "callback"), ("proxy", "proxy-companion")]
+)
+def test_a_repeat_joins_a_peer_that_lost_its_attachment_and_touches_nothing_else(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    peer: str,
+    kind: str,
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    before = _snapshot(docker_client, body)
+    network = _held(_instance_networks(docker_client, body["instance_id"]), kind)
+    network.disconnect(stand_ins.containers[peer])
+    assert stand_ins.name(peer) not in _members(
+        _held(_instance_networks(docker_client, body["instance_id"]), kind)
+    )
+    assert _deploy(driver, body).response.already_deployed is True
+    assert _snapshot(docker_client, body) == before
+    if kind == "callback":
+        ingress = stand_ins.containers["ingress"]
+        ingress.reload()
+        assert (
+            CALLBACK_HOST in ingress.attrs["NetworkSettings"]["Networks"][network.name]["Aliases"]
+        )
+
+
+def test_a_deploy_interrupted_between_the_two_starts_is_finished_by_the_repeat(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    with monkeypatch.context() as patched:
+        _agent_dies_at_start(patched, only="-companion")
+        with pytest.raises(AgentDied):
+            _deploy(driver, body)
+    interrupted = _snapshot(docker_client, body)
+    # The state a crash leaves: the main container has run, the companion was never started.
+    assert interrupted["containers"]["main"][1] != ZERO_TIME
+    assert interrupted["containers"]["companion"][1:] == (ZERO_TIME, "created")
+    again = _deploy(driver, body)
+    assert again.response.already_deployed is True
+    assert [(c.role, c.state) for c in again.response.containers] == [
+        ("main", "running"),
+        ("companion", "running"),
+    ]
+    after = _snapshot(docker_client, body)
+    # The running main container was not touched: same container, same start.
+    assert after["containers"]["main"] == interrupted["containers"]["main"]
+    assert after["containers"]["companion"][0] == interrupted["containers"]["companion"][0]
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same-request", "different-request"])
+def test_the_leftovers_of_a_deploy_that_never_started_are_removed_and_redone(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    changed: bool,
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    with monkeypatch.context() as patched:
+        _agent_dies_at_start(patched, only=None)
+        with pytest.raises(AgentDied):
+            _deploy(driver, body)
+    interrupted = _snapshot(docker_client, body)
+    assert [state[1] for state in interrupted["containers"].values()] == [ZERO_TIME, ZERO_TIME]
+    redone_body = (
+        {
+            **body,
+            "main": {**body["main"], "resources": {**body["main"]["resources"], "cpu": "0.75"}},
+        }
+        if changed
+        else body
+    )
+    again = _deploy(driver, redone_body)
+    assert again.response.already_deployed is False
+    after = _snapshot(docker_client, body)
+    # All of it is new: nothing of the leftovers survived, containers or networks.
+    for role, (container_id, _, _) in interrupted["containers"].items():
+        assert after["containers"][role][0] != container_id
+        assert after["containers"][role][2] == "running"
+    for kind, (network_id, _) in interrupted["networks"].items():
+        assert after["networks"][kind][0] != network_id
+    expected = int(Decimal(redone_body["main"]["resources"]["cpu"]) * 10**9)
+    main = _get_container(docker_client, _handle(body, "main"))
+    assert main.attrs["HostConfig"]["NanoCpus"] == expected
+    assert main.attrs["Config"]["Labels"]["gf.spec"] == _spec_hash(redone_body)
+
+
+def test_a_different_request_for_an_instance_that_has_run_is_a_conflict(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    before = _snapshot(docker_client, body)
+    different = {
+        **body,
+        "companion": {
+            **body["companion"],
+            "resources": {**body["companion"]["resources"], "pids": 99},
+        },
+    }
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(driver.execute("deploy_instance", _request(different)))
+    assert (refused.value.status, refused.value.code) == (409, "instance_conflict")
+    assert body["instance_id"] in (refused.value.detail or "")
+    assert _snapshot(docker_client, body) == before
+
+
+def test_an_instance_that_has_run_and_lost_a_container_is_a_conflict(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    # The same request, but the set is no longer the request's: the agent recreates nothing.
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    _get_container(docker_client, _handle(body, "companion")).remove(force=True, v=True)
+    before = _snapshot(docker_client, {**body, "companion": None})
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(driver.execute("deploy_instance", _request(body)))
+    assert (refused.value.status, refused.value.code) == (409, "instance_conflict")
+    assert (
+        _snapshot(docker_client, {**body, "companion": None})["containers"] == before["containers"]
+    )
+    with pytest.raises(NotFound):
+        docker_client.containers.get(_handle(body, "companion"))
+
+
+def test_a_repeat_never_restarts_a_container_that_has_exited(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    _get_container(docker_client, _handle(body, "main")).stop(timeout=1)
+    before = _snapshot(docker_client, body)
+    assert before["containers"]["main"][2] == "exited"
+    again = _deploy(driver, body)
+    assert again.response.already_deployed is True
+    assert [(c.role, c.state) for c in again.response.containers] == [
+        ("main", "exited"),
+        ("companion", "running"),
+    ]
+    assert _snapshot(docker_client, body) == before
+
+
+# -- serialization (contract §1)
+
+
+def test_a_second_command_for_an_instance_that_is_being_deployed_is_busy(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    body = _pair_body(fixture_images)
+    made.append(body["instance_id"])
+    driver = _driver(docker_client, stand_ins, 3.0)
+    label: Filters = {"label": f"gf.instance={body['instance_id']}"}
+    outcome: dict[str, Deployed] = {}
+    first = threading.Thread(target=lambda: outcome.update(first=_deploy(driver, body)))
+    first.start()
+    try:
+        deadline = time.monotonic() + 30
+        while len(docker_client.containers.list(all=True, filters=label)) < 2:
+            assert time.monotonic() < deadline, "the first deploy never created its containers"
+            time.sleep(0.05)
+        # The instance is mid-deploy: refused at once, with when to come back, and untouched.
+        with pytest.raises(ProblemError) as busy:
+            asyncio.run(driver.execute("deploy_instance", _request(body)))
+        assert (busy.value.status, busy.value.code) == (503, "instance_busy")
+        assert busy.value.headers == {"Retry-After": "1"}
+        # Another instance is not held up by it.
+        other = _pair_body(fixture_images)
+        made.append(other["instance_id"])
+        assert _deploy(driver, other).response.already_deployed is False
+    finally:
+        first.join()
+    assert outcome["first"].response.already_deployed is False
+    # Released when the first finished: the next call is a repeat, not a refusal.
+    assert _deploy(driver, body).response.already_deployed is True
+
+
+def test_an_instance_is_not_busy_after_a_deploy_that_failed(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    body = _pair_body(fixture_images, companion=fixture_images.exits_at_start)
+    made.append(body["instance_id"])
+    driver = _driver(docker_client, stand_ins)
+    for _ in range(2):
+        with pytest.raises(ProblemError) as refused:
+            asyncio.run(driver.execute("deploy_instance", _request(body)))
+        assert refused.value.code == "container_exited_at_start"
+
+
+# -- the proxy range (contract §4)
+
+
+@pytest.mark.parametrize(("name", "role"), WITH_PROXY)
+def test_a_container_with_a_proxy_attachment_is_told_that_attachments_range(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
+) -> None:
+    deployment = deployed[name]
+    network = _held(_instance_networks(docker_client, deployment.instance_id), f"proxy-{role}")
+    ranges = [entry["Subnet"] for entry in network.attrs["IPAM"]["Config"]]
+    assert ranges
+    container = _get_container(docker_client, deployment.handle(role))
+    code, output = _exec(container, "cat", f"{CREDENTIAL_DIR}/proxy-subnets")
+    assert code == 0, output
+    # One CIDR per line, each newline-terminated; and this attachment's own range, not another's.
+    assert output == "".join(f"{cidr}\n" for cidr in ranges)
+
+
+@pytest.mark.parametrize(("name", "role"), WITH_PROXY)
+def test_the_proxy_range_is_root_owned_and_world_readable_but_not_writable(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
+) -> None:
+    container = _get_container(docker_client, deployed[name].handle(role))
+    code, output = _exec(container, "stat", "-c", "%u:%g %a", f"{CREDENTIAL_DIR}/proxy-subnets")
+    assert code == 0, output
+    assert output.strip() == "0:0 444"
+
+
+@pytest.mark.parametrize(("name", "role"), WITHOUT_PROXY)
+def test_a_container_without_a_proxy_attachment_is_told_no_range(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
+) -> None:
+    container = _get_container(docker_client, deployed[name].handle(role))
+    code, output = _exec(container, "test", "!", "-e", f"{CREDENTIAL_DIR}/proxy-subnets")
+    assert code == 0, output
+
+
+def test_the_two_proxy_attachments_of_a_pair_are_told_different_ranges(
+    docker_client: DockerClient, deployed: dict[str, Deployed]
+) -> None:
+    deployment = deployed["pair_both"]
+    told = {}
+    for role in ("main", "companion"):
+        _, output = _exec(
+            _get_container(docker_client, deployment.handle(role)),
+            "cat",
+            f"{CREDENTIAL_DIR}/proxy-subnets",
+        )
+        told[role] = output
+    assert told["main"] and told["companion"]
+    assert told["main"] != told["companion"]
+
+
+# -- what the answer and the log carry
+
+
+def test_a_refused_start_names_the_container_and_the_daemons_explanation_goes_to_the_log_only(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    body = _pair_body(fixture_images, companion=fixture_images.wont_start)
+    made.append(body["instance_id"])
+    audit = ListAuditSink()
+    app = create_app(make_settings(), driver=_driver(docker_client, stand_ins), audit=audit)
+    client = TestClient(app, raise_server_exceptions=False, client=("127.0.0.1", 50000))
+    with caplog.at_level(logging.ERROR, logger="gfagent.driver_docker"):
+        response = client.post("/v1/commands/deploy_instance", headers=AUTH, json=body)
+    assert (response.status_code, response.json()["code"]) == (422, "container_start_failed")
+    assert _handle(body, "companion") in response.json()["detail"]
+    # The runtime's own words name a path inside the image. They are for whoever reads the
+    # agent's log, and neither the answer nor the audit record carries them.
+    assert "does-not-exist" not in response.text
+    assert "does-not-exist" in caplog.text
+    assert "does-not-exist" not in audit.dumped()

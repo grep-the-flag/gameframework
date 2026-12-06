@@ -11,6 +11,7 @@ import io
 import tarfile
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -137,10 +138,25 @@ def _try(removal: Callable[[], object]) -> None:
         pass
 
 
+@dataclass(frozen=True)
+class Peers:
+    """RED SCAFFOLDING: the identities of the three long-lived peers, not yet used."""
+
+    worker: str
+    ingress: str
+    proxy: str
+
+
 class DockerDriver:
     def __init__(
-        self, client_factory: Callable[[], DockerClient], *, settle_seconds: float = 3.0
+        self,
+        client_factory: Callable[[], DockerClient],
+        *,
+        peers: Peers,
+        settle_seconds: float = 3.0,
     ) -> None:
+        self.peers = peers
+        self.settle_seconds = settle_seconds
         # Contract §5.1 step 8: how long a started container is watched for before the deploy
         # counts it as started. Agent configuration; the contract's default is 3 s.
         self._settle_seconds = settle_seconds

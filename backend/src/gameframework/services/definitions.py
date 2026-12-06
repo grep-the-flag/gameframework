@@ -132,6 +132,27 @@ def _load_challenges(db: Session, definition_id: uuid.UUID) -> list[Challenge]:
     )
 
 
+def _effective_host_label(minigame_ref: dict[str, Any]) -> str:
+    """sdk-contract-v1.md §3.2: `host_label` is optional and defaults to the
+    minigame's `id`, so a reference that omits it and one that spells out the
+    id name the same label."""
+    return minigame_ref.get("host_label") or minigame_ref["id"]
+
+
+def _minigame_ref(challenge: Challenge) -> dict[str, Any]:
+    """The `challenges[].minigame` entry in `event.yaml` shape. The stored
+    label is the *effective* one (`_persist_challenges` writes the id when
+    none was authored), so it is emitted only when it differs from the id —
+    the default is left implicit, as in an authored document. Spelling it out
+    would hand SDK check 14 an explicit label for a minigame declaring
+    `http.player_facing: false`, which refuses one.
+    """
+    ref: dict[str, Any] = {"id": challenge.minigame_id, "version": challenge.minigame_version_range}
+    if challenge.minigame_host_label != challenge.minigame_id:
+        ref["host_label"] = challenge.minigame_host_label
+    return ref
+
+
 def existing_challenges_document(db: Session, definition: EventDefinition) -> list[dict[str, Any]]:
     """The definition's currently-persisted challenges, in `event.yaml`
     shape — what a whitelist `PATCH` diffs against and re-validates, and
@@ -194,11 +215,7 @@ def existing_challenges_document(db: Session, definition: EventDefinition) -> li
             "order": c.order_num,
             "title": c.title,
             "text": c.text,
-            "minigame": {
-                "id": c.minigame_id,
-                "version": c.minigame_version_range,
-                "host_label": c.minigame_host_label,
-            },
+            "minigame": _minigame_ref(c),
             "points": c.points,
             "hint_cost": c.hint_cost,
             "hint_cap": c.hint_cap,
@@ -338,7 +355,7 @@ def _persist_challenges(
             minigame_version_range=ref["version"],
             minigame_version=version,
             minigame_image_digest=image_digest,
-            minigame_host_label=ref.get("host_label") or ref["id"],
+            minigame_host_label=_effective_host_label(ref),
             points=entry["points"],
             # hint_cost has no event.yaml default (sdk-contract-v1.md §3.2
             # leaves it optional with none stated); 0 is the "no charge
@@ -506,11 +523,11 @@ def _apply_whitelist_document_fields(
             if incoming["order"] != existing["order"]:
                 raise StructuralChangeRejectedError(f"challenges/{cid}/order")
             incoming_minigame = incoming["minigame"]
-            effective_host_label = incoming_minigame.get("host_label") or incoming_minigame["id"]
             if (
                 incoming_minigame["id"] != existing["minigame"]["id"]
                 or incoming_minigame["version"] != existing["minigame"]["version"]
-                or effective_host_label != existing["minigame"]["host_label"]
+                or _effective_host_label(incoming_minigame)
+                != _effective_host_label(existing["minigame"])
             ):
                 raise StructuralChangeRejectedError(f"challenges/{cid}/minigame")
             if sorted(incoming.get("depends_on", [])) != sorted(existing["depends_on"]):

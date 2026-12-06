@@ -1949,6 +1949,32 @@ def test_remove_of_an_instance_with_nothing_left_is_a_success(
     )
 
 
+@pytest.mark.parametrize("grace", [2.0, 4.0])
+def test_remove_waits_the_configured_grace_before_it_kills(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    grace: float,
+) -> None:
+    # As for a stop: a container whose PID 1 does not act on SIGTERM is waited on for the grace and
+    # then killed, so the removal takes the grace, and one that kills at once would not.
+    body = _body(
+        callback=None,
+        main=_container(
+            fixture_images.pair_main, alias=None, publishes=False, cpu="0.5", memory="64M", pids=64
+        ),
+    )
+    made.append(body["instance_id"])
+    driver = _driver(docker_client, stand_ins, stop_grace_seconds=grace)
+    _deploy(driver, body)
+    started = time.monotonic()
+    _command(driver, "remove_instance", _on(body["instance_id"]))
+    elapsed = time.monotonic() - started
+    assert grace - 0.5 <= elapsed <= grace + 3
+    assert _held_by(docker_client, body["instance_id"]) == ([], [])
+
+
 def test_remove_stops_the_companion_before_the_main_container(
     docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
 ) -> None:

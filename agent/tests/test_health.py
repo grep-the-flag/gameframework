@@ -1,14 +1,13 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from gfagent.config import Settings
 from gfagent.main import create_app
 
-from .conftest import AUTH, SECRET
+from .conftest import AUTH, make_settings
 
 
 def _app():
-    return create_app(Settings(secret=SECRET))  # type: ignore[call-arg]
+    return create_app(make_settings())
 
 
 def test_health_returns_ok_and_nothing_else() -> None:

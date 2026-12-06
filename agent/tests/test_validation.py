@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Any
 
@@ -19,6 +20,7 @@ from .conftest import (
     MakeClient,
     RecordingDriver,
     body_with,
+    make_settings,
 )
 
 GONE: Any = ...
@@ -192,8 +194,9 @@ def test_a_body_that_is_not_a_json_object_is_invalid_request(
 
 
 def _preload_body_of(size: int) -> bytes:
-    head, tail = b'{"image_ref": "', b'"}'
-    return head + b"x" * (size - len(head) - len(tail)) + tail
+    # A body of exactly `size` bytes that is a valid request: the repository is the padding.
+    head, tail = b'{"image_ref": "', b"@sha256:" + b"a" * 64 + b'"}'
+    return head + b"r" * (size - len(head) - len(tail)) + tail
 
 
 def test_the_body_limit_is_64_kib_and_exactly_64_kib_is_accepted(
@@ -285,3 +288,241 @@ def test_the_errors_that_leave_the_route_carry_no_input(
     [exc] = caught
     assert exc.errors()
     assert leaked not in repr(exc) + str(exc.errors())
+
+
+def _problem(response: Any) -> tuple[int, str, str]:
+    body = response.json()
+    return response.status_code, body["code"], body["detail"]
+
+
+TAG = "ghcr.io/grep-the-flag/minigame-demo:latest"
+NO_TAG = "ghcr.io/grep-the-flag/minigame-demo"
+OTHER_ALGORITHM = "ghcr.io/grep-the-flag/minigame-demo@sha512:" + "a" * 128
+
+
+@pytest.mark.parametrize(
+    ("command", "body", "field"),
+    [
+        ("deploy_instance", body_with(DEPLOY_ONE, "main.image", TAG), "main.image"),
+        ("deploy_instance", body_with(DEPLOY_ONE, "main.image", NO_TAG), "main.image"),
+        ("deploy_instance", body_with(DEPLOY_ONE, "main.image", OTHER_ALGORITHM), "main.image"),
+        (
+            "deploy_instance",
+            body_with(DEPLOY_TWO, "companion.image", TAG),
+            "companion.image",
+        ),
+        ("preload_image", {"image_ref": TAG}, "image_ref"),
+        ("preload_image", {"image_ref": ""}, "image_ref"),
+        (
+            "query_observed_state",
+            {"instance_ids": None, "image_refs": [MAIN_REF, TAG]},
+            "image_refs.1",
+        ),
+    ],
+)
+def test_a_tag_reference_is_400_reference_not_pinned(
+    client: TestClient,
+    driver: RecordingDriver,
+    audit: ListAuditSink,
+    command: str,
+    body: dict[str, Any],
+    field: str,
+) -> None:
+    response = client.post(f"/v1/commands/{command}", headers=AUTH, json=body)
+    status, code, detail = _problem(response)
+    assert (status, code) == (400, "reference_not_pinned")
+    assert detail.startswith(f"{field}: ")
+    assert response.headers["content-type"] == "application/problem+json"
+    assert driver.calls == []
+    # the refusal is audited under the same code
+    [record] = audit.records
+    assert (record.phase, record.outcome, record.status, record.code) == (
+        "refused",
+        "refused",
+        400,
+        "reference_not_pinned",
+    )
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "ghcr.io/x/y@sha256:abc",
+        "ghcr.io/x/y@sha256:" + "A" * 64,
+        "ghcr.io/x/y@sha256:" + "a" * 63,
+        "ghcr.io/x/y@sha256:" + "a" * 65,
+        "@sha256:" + "a" * 64,
+        "ghcr.io/x y@sha256:" + "a" * 64,
+    ],
+    ids=["short", "uppercase", "63", "65", "no-repository", "whitespace"],
+)
+def test_a_pinned_looking_reference_that_is_malformed_is_invalid_request(
+    client: TestClient, image: str
+) -> None:
+    # The contract's `reference_not_pinned` is "a reference without @sha256:"; one that has
+    # it and is malformed is an ordinary invalid field.
+    response = client.post("/v1/commands/preload_image", headers=AUTH, json={"image_ref": image})
+    status, code, detail = _problem(response)
+    assert (status, code) == (400, "invalid_request")
+    assert detail.startswith("image_ref: ")
+
+
+def test_a_pinned_reference_is_accepted_and_a_registry_port_is_not_a_tag(
+    client: TestClient, driver: RecordingDriver
+) -> None:
+    ref = "registry.example.com:5000/grep/minigame@sha256:" + "c" * 64
+    assert (
+        client.post("/v1/commands/preload_image", headers=AUTH, json={"image_ref": ref}).status_code
+        == 200
+    )
+    assert len(driver.calls) == 1
+
+
+def _resources(**values: Any) -> dict[str, Any]:
+    body = body_with(DEPLOY_ONE, "main.resources", {**DEPLOY_ONE["main"]["resources"], **values})
+    return body
+
+
+@pytest.mark.parametrize(
+    ("field", "values"),
+    [
+        ("cpu", {"cpu": "0"}),
+        ("cpu", {"cpu": "0.0"}),
+        ("cpu", {"cpu": "-1"}),
+        ("cpu", {"cpu": "abc"}),
+        ("cpu", {"cpu": "1e2"}),
+        ("cpu", {"cpu": ""}),
+        ("cpu", {"cpu": " 0.5"}),
+        ("cpu", {"cpu": ".5"}),
+        ("memory", {"memory": "0"}),
+        ("memory", {"memory": "0M"}),
+        ("memory", {"memory": ""}),
+        ("memory", {"memory": "M"}),
+        ("memory", {"memory": "1.5G"}),
+        ("memory", {"memory": "256MB"}),
+        ("memory", {"memory": "-1"}),
+        ("memory", {"memory": "256m"}),
+        ("pids", {"pids": 0}),
+        ("pids", {"pids": -1}),
+    ],
+)
+def test_a_limit_the_profile_cannot_apply_is_400_invalid_resources(
+    client: TestClient,
+    driver: RecordingDriver,
+    audit: ListAuditSink,
+    field: str,
+    values: dict[str, Any],
+) -> None:
+    response = client.post("/v1/commands/deploy_instance", headers=AUTH, json=_resources(**values))
+    status, code, detail = _problem(response)
+    assert (status, code) == (400, "invalid_resources")
+    assert detail.startswith(f"main.resources.{field}: ")
+    assert driver.calls == []
+    assert [(r.phase, r.code) for r in audit.records] == [("refused", "invalid_resources")]
+
+
+def test_a_limit_on_the_companion_is_checked_too(client: TestClient) -> None:
+    body = body_with(DEPLOY_TWO, "companion.resources.pids", 0)
+    status, code, detail = _problem(
+        client.post("/v1/commands/deploy_instance", headers=AUTH, json=body)
+    )
+    assert (status, code) == (400, "invalid_resources")
+    assert detail.startswith("companion.resources.pids: ")
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"cpu": "0.5", "memory": "256M", "pids": 256},
+        {"cpu": "1", "memory": "268435456", "pids": 1},
+        {"cpu": "2.25", "memory": "1G", "pids": 4096},
+        {"cpu": "0.001", "memory": "512K", "pids": 64},
+        {"cpu": "10", "memory": "1", "pids": 2},
+    ],
+)
+def test_limits_the_profile_can_apply_are_accepted(
+    client: TestClient, driver: RecordingDriver, values: dict[str, Any]
+) -> None:
+    assert (
+        client.post(
+            "/v1/commands/deploy_instance", headers=AUTH, json=_resources(**values)
+        ).status_code
+        == 200
+    )
+    assert len(driver.calls) == 1
+
+
+def test_a_wrong_type_for_a_limit_stays_invalid_request(client: TestClient) -> None:
+    # `invalid_resources` is a value the profile cannot apply; a value of the wrong type is
+    # not a value at all.
+    for path, value in (("main.resources.cpu", 0.5), ("main.resources.pids", "256")):
+        body = body_with(DEPLOY_ONE, path, value)
+        status, code, _ = _problem(
+            client.post("/v1/commands/deploy_instance", headers=AUTH, json=body)
+        )
+        assert (status, code) == (400, "invalid_request")
+
+
+@pytest.mark.parametrize("port", [80, 443, 8080])
+def test_a_proxy_static_port_is_400_port_reserved(
+    client: TestClient, driver: RecordingDriver, audit: ListAuditSink, port: int
+) -> None:
+    body = {"run_id": DEPLOY_ONE["run_id"], "ports": [20001, port]}
+    response = client.post("/v1/commands/apply_proxy_entrypoints", headers=AUTH, json=body)
+    status, code, detail = _problem(response)
+    assert (status, code) == (400, "port_reserved")
+    assert detail.startswith("ports.1: ")
+    assert driver.calls == []
+    assert [(r.phase, r.code) for r in audit.records] == [("refused", "port_reserved")]
+
+
+def test_the_reserved_ports_are_the_configured_ones(make_client: MakeClient) -> None:
+    # A second source value: 80 is reserved under one configuration and free under another.
+    body = {"run_id": DEPLOY_ONE["run_id"], "ports": [80]}
+    default = make_client()
+    other = make_client(settings=make_settings(proxy_static_ports=[9000]))
+    assert (
+        default.post("/v1/commands/apply_proxy_entrypoints", headers=AUTH, json=body).json()["code"]
+        == "port_reserved"
+    )
+    assert (
+        other.post("/v1/commands/apply_proxy_entrypoints", headers=AUTH, json=body).status_code
+        == 200
+    )
+    reserved = {"run_id": DEPLOY_ONE["run_id"], "ports": [9000]}
+    assert (
+        other.post("/v1/commands/apply_proxy_entrypoints", headers=AUTH, json=reserved).json()[
+            "code"
+        ]
+        == "port_reserved"
+    )
+
+
+def test_the_first_error_decides_the_code(client: TestClient) -> None:
+    # A request with several faults answers with the code of the first, in field order.
+    body = body_with(body_with(DEPLOY_ONE, "instance_id", "nope"), "main.image", TAG)
+    assert (
+        _problem(client.post("/v1/commands/deploy_instance", headers=AUTH, json=body))[1]
+        == "invalid_request"
+    )
+    body = body_with(body_with(DEPLOY_ONE, "run_id", "nope"), "main.resources.pids", 0)
+    assert (
+        _problem(client.post("/v1/commands/deploy_instance", headers=AUTH, json=body))[1]
+        == "invalid_request"
+    )
+    body = body_with(body_with(DEPLOY_ONE, "main.image", TAG), "main.resources.pids", 0)
+    assert (
+        _problem(client.post("/v1/commands/deploy_instance", headers=AUTH, json=body))[1]
+        == "reference_not_pinned"
+    )
+
+
+def test_validating_ports_without_the_reserved_set_fails_loudly_and_never_as_an_empty_one() -> None:
+    # No context would otherwise read as "nothing is reserved": a configuration gap that
+    # accepts every port. It is a programming error, not a validation error.
+    from gfagent.commands import ApplyProxyEntrypointsRequest
+
+    with pytest.raises(RuntimeError):
+        ApplyProxyEntrypointsRequest.model_validate_json(
+            json.dumps({"run_id": DEPLOY_ONE["run_id"], "ports": [80]})
+        )

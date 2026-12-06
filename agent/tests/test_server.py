@@ -21,6 +21,7 @@ def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> UvicornSpy:
     monkeypatch.setattr("uvicorn.run", spy)
     monkeypatch.delenv("GF_AGENT_SECRET", raising=False)
     monkeypatch.delenv("GF_AGENT_LISTEN_HOST", raising=False)
+    monkeypatch.setenv("GF_AGENT_PROXY_STATIC_PORTS", "80,443")
     return spy
 
 
@@ -83,3 +84,32 @@ def test_python_dash_m_starts_the_server_and_refuses_without_a_secret(
     monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
     runpy.run_module("gfagent", run_name="__main__")
     assert len(uvicorn_run.calls) == 1
+
+
+def test_a_refused_secret_is_not_printed_by_the_refusal(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The failing input is the secret itself: this is what the refusal must not print.
+    short = "short-secret-in-the-refusal-xyz"
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", short)
+    with pytest.raises(SystemExit):
+        main()
+    captured = capsys.readouterr()
+    assert "GF_AGENT_SECRET" in captured.err
+    assert short not in captured.out + captured.err
+    assert uvicorn_run.calls == []
+
+
+def test_absent_proxy_static_ports_are_a_refusal_to_start(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.delenv("GF_AGENT_PROXY_STATIC_PORTS")
+    with pytest.raises(SystemExit):
+        main()
+    assert "GF_AGENT_PROXY_STATIC_PORTS" in capsys.readouterr().err
+    assert uvicorn_run.calls == []

@@ -11,6 +11,7 @@ import re
 from abc import abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Annotated, LiteralString, NoReturn
 
 from pydantic import (
@@ -21,17 +22,22 @@ from pydantic import (
     SecretStr,
     StringConstraints,
     ValidationError,
+    ValidationInfo,
     model_validator,
 )
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from gfagent.audit import AuditSubject
+from gfagent.responses import (
+    ApplyProxyEntrypointsResponse,
+    DeployInstanceResponse,
+    InstanceContainersResponse,
+    ObservedState,
+    PreloadImageResponse,
+    RemoveInstanceResponse,
+)
+from gfagent.types import UuidStr
 
-# Identifiers are lowercase UUIDs (contract §1).
-UuidStr = Annotated[
-    str,
-    StringConstraints(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"),
-]
 Alias = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,62}$")]
 # A DNS name: dot-separated labels of lowercase letters, digits and hyphens.
 DnsName = Annotated[
@@ -41,7 +47,6 @@ DnsName = Annotated[
         pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$",
     ),
 ]
-Port = Annotated[int, Field(ge=1, le=65535)]
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,128}")
 
@@ -51,6 +56,60 @@ def _token(value: SecretStr) -> SecretStr:
     if not _TOKEN_RE.fullmatch(value.get_secret_value()):
         raise ValueError("must match ^[A-Za-z0-9_-]{32,128}$")
     return value
+
+
+_PINNED_RE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
+_CPU_RE = re.compile(r"[0-9]+(\.[0-9]+)?")
+_MEMORY_RE = re.compile(r"[0-9]+[KMG]?")
+
+
+def _pinned(reference: str) -> str:
+    # Contract §3.5 and §7: a reference without `@sha256:` is `reference_not_pinned`. One that
+    # has it and is not `<repository>@sha256:<64 lowercase hex digits>` is an ordinary invalid
+    # field. The messages are fixed: a rejected value is not echoed.
+    if "@sha256:" not in reference:
+        raise PydanticCustomError(
+            "reference_not_pinned",
+            "must be a digest-pinned reference, <repository>@sha256:<64 hex digits>",
+        )
+    if not _PINNED_RE.fullmatch(reference):
+        raise ValueError("must match <repository>@sha256:<64 lowercase hex digits>")
+    return reference
+
+
+def _cpu(value: str) -> str:
+    if not _CPU_RE.fullmatch(value) or Decimal(value) <= 0:
+        raise PydanticCustomError("invalid_resources", "must be a positive decimal, such as 0.5")
+    return value
+
+
+def _memory(value: str) -> str:
+    if not _MEMORY_RE.fullmatch(value) or int(value.rstrip("KMG")) <= 0:
+        raise PydanticCustomError(
+            "invalid_resources", "must be a positive integer of bytes with an optional K, M or G"
+        )
+    return value
+
+
+def _pids(value: int) -> int:
+    # The one thing a request sets is the size of a limit, never whether there is one (§0).
+    if value < 1:
+        raise PydanticCustomError("invalid_resources", "must be at least 1")
+    return value
+
+
+def _not_reserved(port: int, info: ValidationInfo) -> int:
+    # The proxy's own ports are agent configuration (§11), handed in as validation context. No
+    # context is a programming error and fails loudly, never as an empty reservation.
+    if info.context is None:
+        raise RuntimeError("the proxy's static ports were not handed to the validation")
+    if port in info.context["reserved_ports"]:
+        raise PydanticCustomError("port_reserved", "is one of the proxy's own ports")
+    return port
+
+
+ImageRef = Annotated[str, AfterValidator(_pinned)]
+Port = Annotated[int, Field(ge=1, le=65535), AfterValidator(_not_reserved)]
 
 
 def _unique_ports(ports: list[int]) -> list[int]:
@@ -79,13 +138,13 @@ class Callback(_Strict):
 
 
 class Resources(_Strict):
-    cpu: str
-    memory: str
-    pids: int
+    cpu: Annotated[str, AfterValidator(_cpu)]
+    memory: Annotated[str, AfterValidator(_memory)]
+    pids: Annotated[int, AfterValidator(_pids)]
 
 
 class Container(_Strict):
-    image: str
+    image: ImageRef
     alias: Alias | None
     publishes: bool
     resources: Resources
@@ -166,7 +225,7 @@ class InstanceRequest(CommandRequest):
 
 class QueryObservedStateRequest(CommandRequest):
     instance_ids: list[UuidStr] | None
-    image_refs: Annotated[list[str], Field(max_length=256)]
+    image_refs: Annotated[list[ImageRef], Field(max_length=256)]
 
     def subject(self) -> AuditSubject:
         return AuditSubject(image_refs=list(self.image_refs))
@@ -181,7 +240,7 @@ class ApplyProxyEntrypointsRequest(CommandRequest):
 
 
 class PreloadImageRequest(CommandRequest):
-    image_ref: str
+    image_ref: ImageRef
 
     def subject(self) -> AuditSubject:
         return AuditSubject(image_refs=[self.image_ref])
@@ -190,17 +249,21 @@ class PreloadImageRequest(CommandRequest):
 @dataclass(frozen=True)
 class CommandSpec:
     request_model: type[CommandRequest]
+    # What a driver's answer must be: checked before it is served.
+    response_model: type[BaseModel]
     # A command that changes something writes two audit records, accepted and finished; a
     # read writes one (contract §8).
     mutating: bool
 
 
 COMMANDS: Mapping[str, CommandSpec] = {
-    "deploy_instance": CommandSpec(DeployInstanceRequest, mutating=True),
-    "remove_instance": CommandSpec(InstanceRequest, mutating=True),
-    "stop_instance": CommandSpec(InstanceRequest, mutating=True),
-    "start_instance": CommandSpec(InstanceRequest, mutating=True),
-    "query_observed_state": CommandSpec(QueryObservedStateRequest, mutating=False),
-    "apply_proxy_entrypoints": CommandSpec(ApplyProxyEntrypointsRequest, mutating=True),
-    "preload_image": CommandSpec(PreloadImageRequest, mutating=True),
+    "deploy_instance": CommandSpec(DeployInstanceRequest, DeployInstanceResponse, mutating=True),
+    "remove_instance": CommandSpec(InstanceRequest, RemoveInstanceResponse, mutating=True),
+    "stop_instance": CommandSpec(InstanceRequest, InstanceContainersResponse, mutating=True),
+    "start_instance": CommandSpec(InstanceRequest, InstanceContainersResponse, mutating=True),
+    "query_observed_state": CommandSpec(QueryObservedStateRequest, ObservedState, mutating=False),
+    "apply_proxy_entrypoints": CommandSpec(
+        ApplyProxyEntrypointsRequest, ApplyProxyEntrypointsResponse, mutating=True
+    ),
+    "preload_image": CommandSpec(PreloadImageRequest, PreloadImageResponse, mutating=True),
 }

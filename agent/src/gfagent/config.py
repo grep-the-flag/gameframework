@@ -1,26 +1,51 @@
 import ipaddress
+import re
+from typing import Annotated, Any
 
-from pydantic import SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+# Printable ASCII, at least 32 characters. One encoding on both sides of the comparison
+# (auth.py) is only well-defined because the secret is ASCII.
+_SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="GF_AGENT_")
+    # `hide_input_in_errors`: a secret refused for its length or its characters is the failing
+    # input, and without this the ValidationError prints it.
+    model_config = SettingsConfigDict(env_prefix="GF_AGENT_", hide_input_in_errors=True)
 
     # Contract §2.1: the shared secret, from the deployment's secret mechanism. No default,
     # and a blank value is an absent one (an empty variable arrives as ""): an agent
-    # without a secret refuses to start rather than answering anyone.
+    # without a secret refuses to start rather than answering anyone. A secret shorter than
+    # 32 characters, or outside printable ASCII, is refused the same way.
     secret: SecretStr
     # Contract §1 and §11: the control-plane address the agent listens on. Defaults to
     # loopback, which is reachable by nothing outside the container: a deployment that does
     # not name its control-plane address gets an agent that fails closed.
     listen_host: str = "127.0.0.1"
+    # Contract §11: the proxy's static ports, so that `port_reserved` is decidable. No default:
+    # an empty default would make the check pass everything. `NoDecode` for the reason the
+    # backend gives its own list settings: `GF_AGENT_PROXY_STATIC_PORTS=80,443` is not JSON.
+    proxy_static_ports: Annotated[
+        list[Annotated[int, Field(ge=1, le=65535)]], NoDecode, Field(min_length=1)
+    ]
 
     @field_validator("secret")
     @classmethod
-    def _secret_is_not_blank(cls, value: SecretStr) -> SecretStr:
-        if not value.get_secret_value().strip():
-            raise ValueError("must not be blank")
+    def _secret_is_long_printable_ascii(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value()
+        # A blank value is an absent one, whatever its length: 40 spaces are printable ASCII.
+        if not secret.strip() or not _SECRET_RE.fullmatch(secret):
+            # The rule, never the value.
+            raise ValueError("must be at least 32 printable ASCII characters, and not blank")
+        return value
+
+    @field_validator("proxy_static_ports", mode="before")
+    @classmethod
+    def _parse_proxy_static_ports(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [int(part) for part in value.split(",") if part.strip()]
         return value
 
     @field_validator("listen_host")

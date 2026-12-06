@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from gfagent.api.errors import ProblemError
+from gfagent.api.errors import ProblemError, problem_code
 from gfagent.audit import Auditor, Outcome, Phase
 from gfagent.commands import CommandRequest, CommandSpec
 from gfagent.driver import Driver
@@ -33,13 +33,19 @@ async def _read_body(request: Request) -> bytes:
     async for chunk in request.stream():
         body.extend(chunk)
         if len(body) > MAX_BODY_BYTES:
-            raise _Invalid([{"loc": ("body",), "msg": "request body exceeds 64 KiB"}])
+            raise _Invalid(
+                [{"type": "body_too_large", "loc": ("body",), "msg": "request body exceeds 64 KiB"}]
+            )
     return bytes(body)
 
 
-async def _parse(request: Request, spec: CommandSpec) -> CommandRequest:
+async def _parse(
+    request: Request, spec: CommandSpec, reserved_ports: frozenset[int]
+) -> CommandRequest:
     try:
-        return spec.request_model.model_validate_json(await _read_body(request))
+        return spec.request_model.model_validate_json(
+            await _read_body(request), context={"reserved_ports": reserved_ports}
+        )
     except ValidationError as exc:
         raise _Invalid(
             exc.errors(include_input=False, include_url=False, include_context=False)
@@ -67,7 +73,7 @@ async def run_command(command: str, request: Request) -> JSONResponse:
         raise ProblemError(403, "command_not_allowed")
 
     try:
-        parsed = await _parse(request, spec)
+        parsed = await _parse(request, spec, request.app.state.reserved_ports)
     except _Invalid as invalid:
         auditor.write(
             scope,
@@ -75,7 +81,7 @@ async def run_command(command: str, request: Request) -> JSONResponse:
             outcome="refused",
             authenticated=True,
             status=400,
-            code="invalid_request",
+            code=problem_code(invalid.errors),
             command=command,
         )
         raise RequestValidationError(invalid.errors) from None
@@ -103,6 +109,9 @@ async def run_command(command: str, request: Request) -> JSONResponse:
         write("accepted", "ok")
     try:
         result = await driver.execute(command, parsed)
+        if not isinstance(result, spec.response_model):
+            # A driver's answer is the contract's or it is the agent's bug, never served.
+            raise TypeError(f"{command}: the driver answered with {type(result).__name__}")
     except ProblemError as exc:
         write("finished", "error", exc.status, exc.code)
         raise

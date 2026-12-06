@@ -45,6 +45,7 @@ def test_health_needs_no_secret(client: TestClient) -> None:
         {"Authorization": SECRET},
         {"Authorization": f"Basic {SECRET}"},
         {"X-Api-Key": SECRET},
+        {"Authorization": b"Bearer caf\xe9" + b"x" * 30},
     ],
     ids=[
         "absent",
@@ -58,10 +59,11 @@ def test_health_needs_no_secret(client: TestClient) -> None:
         "no-scheme",
         "wrong-scheme",
         "other-header",
+        "non-ascii-token",
     ],
 )
 def test_a_wrong_or_absent_secret_is_answered_401_with_no_detail(
-    client: TestClient, driver: RecordingDriver, headers: dict[str, str]
+    client: TestClient, driver: RecordingDriver, headers: dict[str, str | bytes]
 ) -> None:
     response = client.post(
         "/v1/commands/deploy_instance", headers=headers, json=BODIES["deploy_instance"]
@@ -69,6 +71,8 @@ def test_a_wrong_or_absent_secret_is_answered_401_with_no_detail(
     assert response.status_code == 401
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json() == UNAUTHENTICATED
+    # RFC 9110: the challenge, bare. No realm and no parameter: nothing is said about why.
+    assert response.headers["www-authenticate"] == "Bearer"
     assert driver.calls == []
 
 
@@ -146,3 +150,13 @@ def test_the_secret_never_appears_in_any_log_record(
     everything = audit.dumped() + caplog.text + "".join(capsys.readouterr())
     assert SECRET not in everything
     assert WRONG_SECRET not in everything
+
+
+def test_only_a_401_carries_the_challenge(client: TestClient) -> None:
+    for response in (
+        client.get("/v1/health"),
+        client.get("/v1/nothing", headers=AUTH),
+        client.post("/v1/commands/not_a_command", headers=AUTH),
+    ):
+        assert response.status_code != 401
+        assert "www-authenticate" not in response.headers

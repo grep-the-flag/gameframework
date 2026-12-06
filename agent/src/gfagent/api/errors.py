@@ -3,7 +3,7 @@ the agent's own refusals and the framework's: the same four the backend installs
 agent's codes."""
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from typing import Any
 
@@ -64,35 +64,47 @@ def _field(location: tuple[Any, ...]) -> str:
     return ".".join(str(part) for part in location) or "body"
 
 
-async def request_validation_handler(request: Request, exc: Exception) -> JSONResponse:
-    """A request that is not what the contract says (§1): `400 invalid_request`, never
-    FastAPI's default `422`. Only the location and the message are served: a rejected value
-    can be a credential, and pydantic's `input` would echo it."""
-    assert isinstance(exc, RequestValidationError)
-    detail = "; ".join(f"{_field(tuple(e['loc']))}: {e['msg']}" for e in exc.errors())
-    return problem_response(status=400, code="invalid_request", detail=detail)
-
-
 ROUTING_CODES = {404: "route_not_found", 405: "method_not_allowed"}
+_SPECIFIC_CODES = frozenset({"reference_not_pinned", "invalid_resources", "port_reserved"})
 
 
-async def routing_error_handler(request: Request, exc: Exception) -> Response:
-    """`404`/`405` come from routing, and are the only `HTTPException`s the agent has: no route
-    raises one. Only an authenticated request reaches routing (the authentication gate is
-    outside it), and contract §8 audits every request but health, so the refusal is audited
-    here."""
+def problem_code(errors: Sequence[Any]) -> str:
+    """The code of a request refused on validation: the first error's own when it is one of the
+    contract's specific codes (§7), `invalid_request` otherwise."""
+    first = errors[0]["type"]
+    return first if first in _SPECIFIC_CODES else "invalid_request"
+
+
+async def request_validation_handler(request: Request, exc: Exception) -> JSONResponse:
+    """A request that is not what the contract says (§1): `400`, never FastAPI's default
+    `422`. Only the location and the message are served: a rejected value can be a credential,
+    and pydantic's `input` would echo it."""
+    assert isinstance(exc, RequestValidationError)
+    errors = exc.errors()
+    detail = "; ".join(f"{_field(tuple(e['loc']))}: {e['msg']}" for e in errors)
+    return problem_response(status=400, code=problem_code(errors), detail=detail)
+
+
+async def http_error_handler(request: Request, exc: Exception) -> Response:
+    """Every `HTTPException`, so that every status answers Problem Details. `404`/`405` come
+    from routing; no route of the agent raises another, but the framework can. Only an
+    authenticated request gets here (the authentication gate is outside routing), and contract
+    §8 audits every request but health, so the answer is audited. A `4xx` is a refusal, a `5xx`
+    an error; the code is `invalid_request` or `internal_error` unless routing names it. The
+    exception's own text is never served."""
     assert isinstance(exc, StarletteHTTPException)
-    code = ROUTING_CODES[exc.status_code]
+    status = exc.status_code
+    code = ROUTING_CODES.get(status) or ("invalid_request" if status < 500 else "internal_error")
     auditor: Auditor = request.app.state.auditor
     auditor.write(
         request.scope,
-        phase="refused",
-        outcome="refused",
+        phase="refused" if status < 500 else "finished",
+        outcome="refused" if status < 500 else "error",
         authenticated=True,
-        status=exc.status_code,
+        status=status,
         code=code,
     )
-    return problem_response(status=exc.status_code, code=code, headers=exc.headers)
+    return problem_response(status=status, code=code, headers=exc.headers)
 
 
 async def internal_error_handler(request: Request, exc: Exception) -> JSONResponse:

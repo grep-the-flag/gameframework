@@ -7,7 +7,6 @@ from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
 from gfagent.audit import AuditRecord, StdoutAuditSink
-from gfagent.config import Settings
 from gfagent.main import create_app
 
 from .conftest import (
@@ -19,10 +18,10 @@ from .conftest import (
     INSTANCE_ID,
     MAIN_REF,
     RUN_ID,
-    SECRET,
     ListAuditSink,
     MakeClient,
     RecordingDriver,
+    make_settings,
 )
 
 # Contract §8, the field table.
@@ -261,7 +260,7 @@ def test_the_stdout_sink_writes_one_json_object_per_line(
 
 def test_the_default_audit_log_is_standard_output(capsys: pytest.CaptureFixture[str]) -> None:
     # Contract §8: the agent's structured output, one JSON object per line.
-    app = create_app(Settings(secret=SECRET))  # type: ignore[call-arg]
+    app = create_app(make_settings())
     client = TestClient(app, raise_server_exceptions=False)
     client.post("/v1/commands/not_a_command", headers=AUTH)
     client.get("/v1/nothing")

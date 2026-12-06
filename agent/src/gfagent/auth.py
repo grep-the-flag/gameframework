@@ -21,7 +21,10 @@ class AuthMiddleware:
 
     def __init__(self, app: ASGIApp, *, secret: SecretStr, auditor: Auditor) -> None:
         self.app = app
-        self._secret = secret.get_secret_value().encode("utf-8")
+        # One encoding on both sides: Starlette decodes a header value as latin-1, so the presented
+        # token is encoded back with it, and the secret (printable ASCII, by `Settings`) with the
+        # same.
+        self._secret = secret.get_secret_value().encode("latin-1")
         self._auditor = auditor
 
     def _authenticated(self, scope: Scope) -> bool:
@@ -47,6 +50,10 @@ class AuthMiddleware:
                 status=401,
                 code="unauthenticated",
             )
-            await problem_response(status=401, code="unauthenticated")(scope, receive, send)
+            # RFC 9110: a 401 carries the challenge. Bare: no realm, no parameter says why.
+            response = problem_response(
+                status=401, code="unauthenticated", headers={"WWW-Authenticate": "Bearer"}
+            )
+            await response(scope, receive, send)
             return
         await self.app(scope, receive, send)

@@ -1,4 +1,5 @@
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from .conftest import AUTH, BODIES, ListAuditSink, RecordingDriver
@@ -79,3 +80,41 @@ def test_a_problem_the_driver_raises_keeps_its_status_code_and_detail(
         "code": "instance_busy",
         "detail": "instance 3f1a is busy",
     }
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "phase", "outcome"),
+    [
+        (400, "invalid_request", "refused", "refused"),
+        (401, "invalid_request", "refused", "refused"),
+        (413, "invalid_request", "refused", "refused"),
+        (418, "invalid_request", "refused", "refused"),
+        (500, "internal_error", "finished", "error"),
+        (502, "internal_error", "finished", "error"),
+        (503, "internal_error", "finished", "error"),
+    ],
+)
+def test_every_http_exception_answers_problem_details_and_is_audited(
+    client: TestClient, audit: ListAuditSink, status: int, code: str, phase: str, outcome: str
+) -> None:
+    # No route of the agent raises one; the framework can, and its default body is not Problem
+    # Details. The route is added here to stand in for whatever raises it.
+    def raiser() -> None:
+        raise HTTPException(status_code=status, detail="framework-detail", headers={"X-Kept": "1"})
+
+    client.app.add_api_route("/v1/raises", raiser)  # type: ignore[attr-defined]
+    response = client.get("/v1/raises", headers=AUTH)
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json()["code"] == code
+    assert response.json()["status"] == status
+    assert "framework-detail" not in response.text
+    assert response.headers["x-kept"] == "1"
+    [record] = audit.records
+    assert (record.phase, record.outcome, record.status, record.code) == (
+        phase,
+        outcome,
+        status,
+        code,
+    )
+    assert (record.command, record.authenticated) == (None, True)

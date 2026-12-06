@@ -39,7 +39,7 @@ DEPLOY_ONE: dict[str, Any] = {
     "run_id": RUN_ID,
     "minigame_id": "slide-puzzle",
     "callback": {"host": "callback.event.example.com"},
-    "main": {"image": MAIN_REF, "alias": None, "publishes": True, "resources": _RESOURCES},
+    "main": {"image": MAIN_REF, "alias": None, "publishes": True, "resources": dict(_RESOURCES)},
     "companion": None,
     "credentials": {"management_token": MANAGEMENT_TOKEN, "peer_token": None},
 }
@@ -47,12 +47,12 @@ DEPLOY_ONE: dict[str, Any] = {
 DEPLOY_TWO: dict[str, Any] = {
     **DEPLOY_ONE,
     "minigame_id": "command-injection",
-    "main": {"image": MAIN_REF, "alias": "main", "publishes": False, "resources": _RESOURCES},
+    "main": {"image": MAIN_REF, "alias": "main", "publishes": False, "resources": dict(_RESOURCES)},
     "companion": {
         "image": COMPANION_REF,
         "alias": "companion",
         "publishes": True,
-        "resources": _RESOURCES,
+        "resources": dict(_RESOURCES),
     },
     "credentials": {"management_token": MANAGEMENT_TOKEN, "peer_token": PEER_TOKEN},
 }
@@ -69,6 +69,117 @@ BODIES: dict[str, dict[str, Any]] = {
 }
 
 AUTH = {"Authorization": f"Bearer {SECRET}"}
+
+# Contract §11: the proxy's static ports, so that `port_reserved` is decidable.
+PROXY_STATIC_PORTS = [80, 443, 8080]
+
+
+def make_settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {"secret": SECRET, "proxy_static_ports": PROXY_STATIC_PORTS}
+    return Settings(**{**values, **overrides})  # type: ignore[arg-type]
+
+
+HANDLE = "gf-" + INSTANCE_ID.replace("-", "") + "-main"
+COMPANION_HANDLE = "gf-" + INSTANCE_ID.replace("-", "") + "-companion"
+DIGEST = "sha256:" + "a" * 64
+
+OBSERVED_STATE: dict[str, Any] = {
+    "contract_version": 1,
+    "observed_at": "2026-12-06T13:32:08.299592Z",
+    "runtime": {"driver": "compose", "security_options": ["name=seccomp,profile=builtin"]},
+    "instances": [
+        {
+            "instance_id": INSTANCE_ID,
+            "run_id": RUN_ID,
+            "minigame_id": "command-injection",
+            "containers": [
+                {
+                    "role": "main",
+                    "handle": HANDLE,
+                    "state": "running",
+                    "health": "none",
+                    "image_digest": DIGEST,
+                    "started_at": "2026-12-06T13:30:00Z",
+                    "finished_at": None,
+                    "exit_code": None,
+                    "oom_killed": False,
+                    "restart_count": 0,
+                },
+                {
+                    "role": "companion",
+                    "handle": COMPANION_HANDLE,
+                    "state": "missing",
+                    "health": "none",
+                    "image_digest": None,
+                    "started_at": None,
+                    "finished_at": None,
+                    "exit_code": None,
+                    "oom_killed": False,
+                    "restart_count": 0,
+                },
+            ],
+            "networks": [
+                {
+                    "kind": "mgmt",
+                    "name": "gf-mgmt-" + INSTANCE_ID.replace("-", ""),
+                    "members": [HANDLE, "gf-worker"],
+                }
+            ],
+        }
+    ],
+    "images": [{"image_ref": MAIN_REF, "present": True, "digest": DIGEST}],
+    "services": {
+        "proxy": {
+            "handle": "gf-proxy",
+            "state": "running",
+            "health": "healthy",
+            "configured_entrypoints": [20001, 20002],
+        },
+        "callback_ingress": {
+            "handle": "gf-callback-ingress",
+            "state": "running",
+            "health": "healthy",
+        },
+    },
+}
+
+# One valid response body per command, transcribed from contract §5 and §6.
+RESPONSES: dict[str, dict[str, Any]] = {
+    "deploy_instance": {
+        "instance_id": INSTANCE_ID,
+        "already_deployed": False,
+        "containers": [
+            {"role": "main", "handle": HANDLE, "image_digest": DIGEST, "state": "running"}
+        ],
+        "networks": [{"kind": "mgmt", "name": "gf-mgmt-" + INSTANCE_ID.replace("-", "")}],
+    },
+    "remove_instance": {
+        "instance_id": INSTANCE_ID,
+        "already_absent": False,
+        "removed": {
+            "containers": [HANDLE],
+            "networks": ["gf-mgmt-" + INSTANCE_ID.replace("-", "")],
+        },
+    },
+    "stop_instance": {
+        "instance_id": INSTANCE_ID,
+        "containers": [{"role": "main", "handle": HANDLE, "state": "exited"}],
+    },
+    "start_instance": {
+        "instance_id": INSTANCE_ID,
+        "containers": [{"role": "main", "handle": HANDLE, "state": "running"}],
+    },
+    "query_observed_state": OBSERVED_STATE,
+    "apply_proxy_entrypoints": {
+        "run_id": RUN_ID,
+        "recreated": True,
+        "proxy": {"handle": "gf-proxy", "state": "running", "healthy": True},
+        "configured": [20001, 20002],
+        "bound": [20001, 20002],
+        "missing": [],
+    },
+    "preload_image": {"image_ref": MAIN_REF, "digest": DIGEST, "pulled": True, "size_bytes": 1234},
+}
 
 
 def body_with(base: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
@@ -97,13 +208,10 @@ class ListAuditSink:
         return "\n".join(record.model_dump_json() for record in self.records)
 
 
-class Echo(BaseModel):
-    command: str
-
-
 class RecordingDriver:
-    """A driver double that records what it is asked and answers with an `Echo`; `on_call`
-    runs inside `execute`, so a test can look at the world while the driver is being called."""
+    """A driver double that records what it is asked and answers with the contract's example
+    response for the command; `on_call` runs inside `execute`, so a test can look at the world
+    while the driver is being called."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, CommandRequest]] = []
@@ -116,12 +224,12 @@ class RecordingDriver:
             self.on_call()
         if self.raises is not None:
             raise self.raises
-        return Echo(command=command)
+        return COMMANDS[command].response_model.model_validate(RESPONSES[command])
 
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(secret=SECRET)  # type: ignore[call-arg]
+    return make_settings()
 
 
 @pytest.fixture
@@ -143,6 +251,7 @@ def make_client(settings: Settings, audit: ListAuditSink, driver: RecordingDrive
         *,
         commands: dict[str, CommandSpec] | None = None,
         peer: tuple[str, int] = ("127.0.0.1", 50000),
+        settings: Settings = settings,
     ) -> TestClient:
         app = create_app(settings, driver=driver, audit=audit, commands=commands)
         # A server-side failure is the response under test, not a test error; and the peer is

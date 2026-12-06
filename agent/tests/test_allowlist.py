@@ -9,6 +9,7 @@ from .conftest import (
     CONTRACT_COMMANDS,
     INSTANCE_ID,
     MAIN_REF,
+    RESPONSES,
     RUN_ID,
     ListAuditSink,
     MakeClient,
@@ -45,7 +46,7 @@ def test_an_allowlisted_command_with_the_secret_is_dispatched_to_the_driver(
 ) -> None:
     response = client.post(f"/v1/commands/{command}", headers=AUTH, json=BODIES[command])
     assert response.status_code == 200
-    assert response.json() == {"command": command}
+    assert response.json() == RESPONSES[command]
     [(called, request)] = driver.calls
     assert called == command
     field, value = PROBES[command]

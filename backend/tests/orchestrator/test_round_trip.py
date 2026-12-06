@@ -79,9 +79,18 @@ def fake() -> FakeAgent:
     return agent
 
 
+# The three peers the agent's settings require and these tests never use: the real agent is built
+# here with a fake driver, and a Settings without them does not construct.
+AGENT_PEERS = {
+    "peer_worker": "gf-worker",
+    "peer_ingress": "gf-callback-ingress",
+    "peer_proxy": "gf-proxy",
+}
+
+
 @pytest.fixture
 def orchestrator(fake: FakeAgent) -> Iterator[HttpOrchestrator]:
-    settings = AgentSettings(secret=SECRET, proxy_static_ports=[80, 443])  # type: ignore[arg-type]
+    settings = AgentSettings(secret=SECRET, proxy_static_ports=[80, 443], **AGENT_PEERS)  # type: ignore[arg-type]
     app = create_app(settings, driver=FakeAgentDriver(fake))
     http = TestClient(app, base_url="http://agent.test", raise_server_exceptions=False)
     yield HttpOrchestrator(http, SecretStr(SECRET))
@@ -153,7 +162,7 @@ def test_the_seven_commands_go_through_the_real_agent(
 
 def test_a_wrong_secret_is_a_permanent_401_from_the_agent(fake: FakeAgent) -> None:
     app = create_app(
-        AgentSettings(secret=SECRET, proxy_static_ports=[80]),  # type: ignore[arg-type]
+        AgentSettings(secret=SECRET, proxy_static_ports=[80], **AGENT_PEERS),  # type: ignore[arg-type]
         driver=FakeAgentDriver(fake),
     )
     http = TestClient(app, base_url="http://agent.test", raise_server_exceptions=False)

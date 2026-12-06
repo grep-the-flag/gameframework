@@ -2,12 +2,17 @@ import ipaddress
 import re
 from typing import Annotated, Any
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, StringConstraints, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Printable ASCII, at least 32 characters. One encoding on both sides of the comparison
 # (auth.py) is only well-defined because the secret is ASCII.
 _SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
+
+
+# What Docker accepts as a container name: the two ends of an identity the stack gives, so
+# a blank value, a path or a name with a space is no container.
+ContainerName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")]
 
 
 class Settings(BaseSettings):
@@ -30,6 +35,28 @@ class Settings(BaseSettings):
     proxy_static_ports: Annotated[
         list[Annotated[int, Field(ge=1, le=65535)]], NoDecode, Field(min_length=1)
     ]
+
+    # Contract §11: the identity of the three long-lived peers the agent joins to per-instance
+    # networks and reports on, as the names of their containers. No default: a default is a
+    # name the stack may not have, found out at the first deploy. A blank value is a refusal.
+    peer_worker: ContainerName
+    peer_ingress: ContainerName
+    peer_proxy: ContainerName
+    # Contract §5.1 step 8: how long a started container is watched before the deploy counts it
+    # as started. The contract's default; `nan` and `inf` would never settle or never watch.
+    settle_seconds: float = Field(default=3.0, ge=0, allow_inf_nan=False)
+    # Contract §5.2-§5.3: how long a container is given to stop before it is killed. The grace is
+    # a stop's own, which is why a removal and a stop use it and a deploy's rollback does not.
+    stop_grace_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
+    # Contract §1: the agent bounds every runtime operation, and these are its defaults. An
+    # expired one is `504 deadline_exceeded`. A caller's own timeout exceeds the agent's.
+    query_observed_state_deadline_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    deploy_instance_deadline_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+    remove_instance_deadline_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    stop_instance_deadline_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    start_instance_deadline_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    apply_proxy_entrypoints_deadline_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
+    preload_image_deadline_seconds: float = Field(default=600.0, gt=0, allow_inf_nan=False)
 
     @field_validator("secret")
     @classmethod

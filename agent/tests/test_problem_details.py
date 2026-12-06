@@ -2,6 +2,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from gfagent.api.errors import ProblemError, problem_response
+
 from .conftest import AUTH, BODIES, ListAuditSink, RecordingDriver
 
 
@@ -118,3 +120,45 @@ def test_every_http_exception_answers_problem_details_and_is_audited(
         code,
     )
     assert (record.command, record.authenticated) == (None, True)
+
+
+def test_a_problem_carries_its_extension_members_beside_the_standard_ones(
+    client: TestClient, driver: RecordingDriver
+) -> None:
+    driver.raises = ProblemError(
+        503,
+        "cleanup_incomplete",
+        "a rollback could not finish",
+        extensions={"leftovers": ["gf-mgmt-a", "gf-game-a"]},
+    )
+    response = client.post(
+        "/v1/commands/remove_instance", headers=AUTH, json=BODIES["remove_instance"]
+    )
+    assert response.status_code == 503
+    assert response.json() == {
+        "type": "about:blank",
+        "title": "Service Unavailable",
+        "status": 503,
+        "code": "cleanup_incomplete",
+        "detail": "a rollback could not finish",
+        "leftovers": ["gf-mgmt-a", "gf-game-a"],
+    }
+
+
+@pytest.mark.parametrize("reserved", ["type", "title", "status", "code", "detail"])
+def test_an_extension_member_may_not_take_the_name_of_a_standard_one(reserved: str) -> None:
+    # The reserved names are defended where the members merge, with a raise: a caller's key that
+    # replaced `status` would serve 409 as "paused" with no error anywhere.
+    with pytest.raises(ValueError, match=reserved):
+        problem_response(status=503, code="x", detail="d", extensions={reserved: "other"})
+
+
+def test_a_problem_carries_the_headers_it_names(
+    client: TestClient, driver: RecordingDriver
+) -> None:
+    driver.raises = ProblemError(503, "instance_busy", headers={"Retry-After": "1"})
+    response = client.post(
+        "/v1/commands/remove_instance", headers=AUTH, json=BODIES["remove_instance"]
+    )
+    assert (response.status_code, response.json()["code"]) == (503, "instance_busy")
+    assert response.headers["retry-after"] == "1"

@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -107,8 +108,21 @@ async def run_command(command: str, request: Request) -> JSONResponse:
 
     if spec.mutating:
         write("accepted", "ok")
+    deadline: float = request.app.state.deadlines[command]
+    timeout = asyncio.timeout(deadline)
     try:
-        result = await driver.execute(command, parsed)
+        try:
+            async with timeout:
+                result = await driver.execute(command, parsed)
+        except TimeoutError:
+            # Only the agent's own deadline is `deadline_exceeded`: a TimeoutError the driver
+            # raised itself is an unclassified failure. The work the driver started is not
+            # cancelled, since a thread cannot be; it keeps the instance busy until it ends.
+            if not timeout.expired():
+                raise
+            raise ProblemError(
+                504, "deadline_exceeded", f"{command} exceeded its {deadline:g} s deadline"
+            ) from None
         if not isinstance(result, spec.response_model):
             # A driver's answer is the contract's or it is the agent's bug, never served.
             raise TypeError(f"{command}: the driver answered with {type(result).__name__}")

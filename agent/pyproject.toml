@@ -4,8 +4,10 @@ version = "0.1.0"
 description = "Gameframework orchestrator agent"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "docker>=7.2.0",
     "fastapi>=0.165.2",
     "pydantic-settings>=2.16.4",
+    "requests>=2.34.2",
     "uvicorn>=0.55.0",
 ]
 
@@ -46,6 +48,9 @@ executionEnvironments = [
 [tool.pytest.ini_options]
 addopts = "--cov=gfagent --cov-report=term-missing --cov-fail-under=97"
 testpaths = ["tests"]
+markers = [
+    "integration: needs a real Docker daemon. Never skipped: a missing daemon fails the test.",
+]
 
 [tool.coverage.run]
 source = ["src/gfagent"]

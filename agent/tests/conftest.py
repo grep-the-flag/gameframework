@@ -75,7 +75,13 @@ PROXY_STATIC_PORTS = [80, 443, 8080]
 
 
 def make_settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {"secret": SECRET, "proxy_static_ports": PROXY_STATIC_PORTS}
+    values: dict[str, Any] = {
+        "secret": SECRET,
+        "proxy_static_ports": PROXY_STATIC_PORTS,
+        "peer_worker": "gf-worker",
+        "peer_ingress": "gf-callback-ingress",
+        "peer_proxy": "gf-proxy",
+    }
     return Settings(**{**values, **overrides})  # type: ignore[arg-type]
 
 

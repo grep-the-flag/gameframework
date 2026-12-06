@@ -8,11 +8,11 @@ does not add (see the Step 2 report).
 """
 
 import uuid
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, NotRequired, TypedDict, cast
 
 import yaml
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 from starlette.datastructures import UploadFile
@@ -91,10 +91,31 @@ class _DocumentOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class MinigameRefOut(_DocumentOut):
+class MinigameRefBody(TypedDict):
+    """The serialized shape of `MinigameRefOut`, declared as the serializer's
+    return type so the published schema keeps its fields (a bare `Any` would
+    flatten it to `{}`) and says `host_label` may be absent."""
+
     id: str
     version: str
-    host_label: str
+    host_label: NotRequired[str]
+
+
+class MinigameRefOut(_DocumentOut):
+    """`challenges[].minigame` in `event.yaml` shape: `host_label` is optional
+    there and defaults to the minigame id (sdk-contract-v1.md §3.2), so it is
+    absent from the body — not `null` — when it is the default."""
+
+    id: str
+    version: str
+    host_label: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_host_label(self, handler: SerializerFunctionWrapHandler) -> MinigameRefBody:
+        data = handler(self)
+        if data.get("host_label") is None:
+            data.pop("host_label", None)
+        return cast(MinigameRefBody, data)
 
 
 class RewardProduceOut(_DocumentOut):

@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from gameframework.config import Settings
 
@@ -49,3 +50,28 @@ def test_the_agent_secret_is_not_rendered(monkeypatch: pytest.MonkeyPatch) -> No
     settings = Settings()  # type: ignore[call-arg]
     assert SECRET not in repr(settings)
     assert SECRET not in str(settings)
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [" " + SECRET, SECRET + " ", "  " + SECRET + "  ", "\t" + SECRET, SECRET + "\n"],
+    ids=["leading", "trailing", "both", "leading-tab", "trailing-newline"],
+)
+def test_an_agent_secret_with_leading_or_trailing_whitespace_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    # HTTP trims the whitespace around a header value, so the agent could never be sent such a
+    # secret as configured. Refused here, as the agent refuses it at its own startup.
+    monkeypatch.setenv("GF_AGENT_SECRET", secret)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("agent_secret",)]
+    assert SECRET not in str(excinfo.value)
+
+
+def test_whitespace_inside_an_agent_secret_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    inner = SECRET[:10] + " " + SECRET[10:]
+    monkeypatch.setenv("GF_AGENT_SECRET", inner)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.agent_secret is not None
+    assert settings.agent_secret.get_secret_value() == inner

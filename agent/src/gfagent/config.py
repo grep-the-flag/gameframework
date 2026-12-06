@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     # Contract §2.1: the shared secret, from the deployment's secret mechanism. No default,
     # and a blank value is an absent one (an empty variable arrives as ""): an agent
     # without a secret refuses to start rather than answering anyone. A secret shorter than
-    # 32 characters, or outside printable ASCII, is refused the same way.
+    # 32 characters, outside printable ASCII, or padded with whitespace is refused the same way.
     secret: SecretStr
     # Contract §1 and §11: the control-plane address the agent listens on. Defaults to
     # loopback, which is reachable by nothing outside the container: a deployment that does
@@ -35,10 +35,15 @@ class Settings(BaseSettings):
     @classmethod
     def _secret_is_long_printable_ascii(cls, value: SecretStr) -> SecretStr:
         secret = value.get_secret_value()
-        # A blank value is an absent one, whatever its length: 40 spaces are printable ASCII.
-        if not secret.strip() or not _SECRET_RE.fullmatch(secret):
+        # HTTP trims the whitespace around a header value, so a secret that starts or ends with
+        # one could never be presented as configured: the agent would start and authenticate no
+        # one. This also refuses a blank value, whatever its length: 40 spaces are printable.
+        if secret != secret.strip() or not _SECRET_RE.fullmatch(secret):
             # The rule, never the value.
-            raise ValueError("must be at least 32 printable ASCII characters, and not blank")
+            raise ValueError(
+                "must be at least 32 printable ASCII characters, "
+                "with no leading or trailing whitespace"
+            )
         return value
 
     @field_validator("proxy_static_ports", mode="before")

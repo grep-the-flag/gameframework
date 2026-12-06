@@ -143,7 +143,7 @@ class Settings(BaseSettings):
     # `vault_key` and for the same reason: an installation whose stack does not run the agent
     # yet is not a misconfigured one. A blank value is an absent one. The agent is the authority
     # on what a valid secret is (printable ASCII, 32 characters at least) and refuses to start
-    # on any other; this side holds whatever it is given.
+    # on any other; this side refuses only what HTTP header trimming would make unusable.
     agent_url: str | None = None
     agent_secret: SecretStr | None = None
 
@@ -152,6 +152,16 @@ class Settings(BaseSettings):
     def _blank_agent_setting_is_absent(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("agent_secret")
+    @classmethod
+    def _agent_secret_survives_header_trimming(cls, value: SecretStr | None) -> SecretStr | None:
+        # HTTP trims the whitespace around a header value, so a secret that starts or ends with
+        # one could never be sent to the agent as configured. The agent refuses it at its own
+        # startup; refusing it here says so on this side too. The rule, never the value.
+        if value is not None and value.get_secret_value() != value.get_secret_value().strip():
+            raise ValueError("must not start or end with whitespace")
         return value
 
     @field_validator("vault_key", mode="before")

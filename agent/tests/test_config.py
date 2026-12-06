@@ -98,8 +98,9 @@ def test_a_secret_must_be_printable_ascii(secret: str) -> None:
     assert [error["loc"] for error in excinfo.value.errors()] == [("secret",)]
 
 
-def test_every_printable_ascii_character_is_accepted_in_a_secret() -> None:
-    printable = "".join(chr(code) for code in range(0x20, 0x7F))
+def test_every_printable_ascii_character_is_accepted_inside_a_secret() -> None:
+    # Spaces too, so long as the secret neither starts nor ends with one (below).
+    printable = "a" + "".join(chr(code) for code in range(0x20, 0x7F)) + "z"
     assert len(printable) >= 32
     assert make_settings(secret=printable).secret.get_secret_value() == printable
 
@@ -143,3 +144,26 @@ def test_malformed_proxy_static_ports_are_refused(
     with pytest.raises(ValidationError) as excinfo:
         Settings()  # type: ignore[call-arg]
     assert {error["loc"][0] for error in excinfo.value.errors()} == {"proxy_static_ports"}
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [" " + "a" * 40, "a" * 40 + " ", "  " + "a" * 40 + "  ", " " + "a" * 31, "a" * 31 + " "],
+    ids=["leading", "trailing", "both", "leading-short-after-trim", "trailing-short-after-trim"],
+)
+def test_a_secret_with_leading_or_trailing_whitespace_is_refused(secret: str) -> None:
+    # HTTP trims the whitespace around a header value, so such a secret could never be
+    # presented as configured: the agent would start and authenticate no one.
+    with pytest.raises(ValidationError) as excinfo:
+        make_settings(secret=secret)
+    assert [error["loc"] for error in excinfo.value.errors()] == [("secret",)]
+    assert secret not in str(excinfo.value)
+
+
+def test_the_whitespace_rule_applies_to_the_environment_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET + " ")
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("secret",)]

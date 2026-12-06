@@ -1,11 +1,15 @@
 import asyncio
+from collections.abc import Callable
 
+import docker
 import pytest
+from docker import DockerClient
 from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
-from gfagent.commands import COMMANDS
+from gfagent.commands import COMMANDS, DeployInstanceRequest
 from gfagent.driver import DryDriver
+from gfagent.driver_docker import DockerDriver
 from gfagent.main import create_app
 
 from .conftest import (
@@ -47,3 +51,52 @@ def test_the_default_app_runs_the_dry_driver_and_its_answer_is_audited(
         ("accepted", "ok", None, None),
         ("finished", "error", 503, "runtime_unavailable"),
     ]
+
+
+# The commands the Docker driver builds in later steps of Task 4, and the four that no task of
+# Part A names yet. Until a command is built its answer is the dry driver's: never a success.
+NOT_BUILT_YET = [command for command in CONTRACT_COMMANDS if command != "deploy_instance"]
+
+
+def _no_daemon_at_construction() -> DockerClient:
+    # With the API version left to negotiation the client asks the daemon at construction.
+    return docker.DockerClient(base_url="unix:///nonexistent/docker.sock")
+
+
+def _no_daemon_at_the_first_request() -> DockerClient:
+    # With the version pinned it connects only when it is first used.
+    return docker.DockerClient(base_url="unix:///nonexistent/docker.sock", version="1.43")
+
+
+@pytest.mark.parametrize("command", NOT_BUILT_YET)
+def test_a_command_the_docker_driver_does_not_build_yet_is_503_and_asks_no_daemon(
+    command: str,
+) -> None:
+    def never_asked() -> DockerClient:
+        raise AssertionError("the daemon was asked about a command that is not built")
+
+    request = COMMANDS[command].request_model.model_validate(
+        BODIES[command], context={"reserved_ports": frozenset(PROXY_STATIC_PORTS)}
+    )
+    with pytest.raises(ProblemError) as excinfo:
+        asyncio.run(DockerDriver(never_asked).execute(command, request))
+    assert (excinfo.value.status, excinfo.value.code) == (503, "runtime_unavailable")
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [_no_daemon_at_construction, _no_daemon_at_the_first_request],
+    ids=["at-start", "at-use"],
+)
+def test_an_absent_daemon_is_runtime_unavailable_not_a_crash(
+    factory: Callable[[], DockerClient],
+) -> None:
+    # Transient (§7): the agent can be up before its daemon, and a daemon that goes away is
+    # one that comes back.
+    driver = DockerDriver(factory)
+    request = DeployInstanceRequest.model_validate(
+        BODIES["deploy_instance"], context={"reserved_ports": frozenset(PROXY_STATIC_PORTS)}
+    )
+    with pytest.raises(ProblemError) as excinfo:
+        asyncio.run(driver.execute("deploy_instance", request))
+    assert (excinfo.value.status, excinfo.value.code) == (503, "runtime_unavailable")

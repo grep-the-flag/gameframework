@@ -4,6 +4,8 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 
+from gfagent.driver_docker import DockerDriver
+
 from .conftest import SECRET
 
 
@@ -113,3 +115,16 @@ def test_absent_proxy_static_ports_are_a_refusal_to_start(
         main()
     assert "GF_AGENT_PROXY_STATIC_PORTS" in capsys.readouterr().err
     assert uvicorn_run.calls == []
+
+
+def test_the_server_runs_the_docker_driver_and_starts_without_a_daemon(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    # A daemon that is not there: the agent still starts, and a command says so (§7).
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/docker.sock")
+    main()
+    [(app, _)] = uvicorn_run.calls
+    assert isinstance(app.state.driver, DockerDriver)

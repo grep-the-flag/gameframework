@@ -5,6 +5,17 @@ from gfagent.config import Settings
 
 from .conftest import SECRET, make_settings
 
+# Contract §1: the agent bounds every runtime operation, and these are the defaults.
+DEADLINES = {
+    "query_observed_state": 10.0,
+    "deploy_instance": 120.0,
+    "remove_instance": 60.0,
+    "stop_instance": 60.0,
+    "start_instance": 60.0,
+    "apply_proxy_entrypoints": 90.0,
+    "preload_image": 600.0,
+}
+
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -15,6 +26,9 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GF_AGENT_PEER_INGRESS", "gf-callback-ingress")
     monkeypatch.setenv("GF_AGENT_PEER_PROXY", "gf-proxy")
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
+    monkeypatch.delenv("GF_AGENT_STOP_GRACE_SECONDS", raising=False)
+    for command in DEADLINES:
+        monkeypatch.delenv(f"GF_AGENT_{command.upper()}_DEADLINE_SECONDS", raising=False)
 
 
 def test_the_secret_has_no_default() -> None:
@@ -234,3 +248,57 @@ def test_a_malformed_settle_period_is_refused(monkeypatch: pytest.MonkeyPatch, v
     with pytest.raises(ValidationError) as excinfo:
         Settings()  # type: ignore[call-arg]
     assert [error["loc"] for error in excinfo.value.errors()] == [("settle_seconds",)]
+
+
+@pytest.mark.parametrize(("command", "seconds"), DEADLINES.items())
+def test_each_commands_deadline_defaults_to_the_contracts(command: str, seconds: float) -> None:
+    assert getattr(make_settings(), f"{command}_deadline_seconds") == seconds
+
+
+@pytest.mark.parametrize("command", DEADLINES)
+@pytest.mark.parametrize("value", ["0.5", "45"])
+def test_each_commands_deadline_is_read_from_its_own_variable(
+    monkeypatch: pytest.MonkeyPatch, command: str, value: str
+) -> None:
+    # Two source values, and every other command's deadline left alone: a variable read by the
+    # wrong field, or a constant, would fail one of them.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv(f"GF_AGENT_{command.upper()}_DEADLINE_SECONDS", value)
+    settings = Settings()  # type: ignore[call-arg]
+    for other, default in DEADLINES.items():
+        expected = float(value) if other == command else default
+        assert getattr(settings, f"{other}_deadline_seconds") == expected
+
+
+@pytest.mark.parametrize("command", DEADLINES)
+@pytest.mark.parametrize("value", ["", "0", "-1", "soon", "nan", "inf"])
+def test_a_malformed_deadline_is_refused(
+    monkeypatch: pytest.MonkeyPatch, command: str, value: str
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv(f"GF_AGENT_{command.upper()}_DEADLINE_SECONDS", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [(f"{command}_deadline_seconds",)]
+
+
+def test_the_stop_grace_defaults_to_ten_seconds() -> None:
+    assert make_settings().stop_grace_seconds == 10.0
+
+
+@pytest.mark.parametrize(("value", "seconds"), [("0", 0.0), ("2.5", 2.5), ("30", 30.0)])
+def test_the_stop_grace_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str, seconds: float
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_STOP_GRACE_SECONDS", value)
+    assert Settings().stop_grace_seconds == seconds  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "-1", "soon", "nan", "inf"])
+def test_a_malformed_stop_grace_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_STOP_GRACE_SECONDS", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("stop_grace_seconds",)]

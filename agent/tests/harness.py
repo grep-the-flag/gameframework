@@ -32,6 +32,7 @@ PYTHON_IMAGE = "python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b874
 class FixtureImages:
     """Digest-pinned references to the fixtures, as the driver is asked to deploy them."""
 
+    endpoint: str
     startup_fetcher: str
     pair_main: str
     pair_companion: str
@@ -103,6 +104,7 @@ def build_fixtures(client: DockerClient, endpoint: str) -> FixtureImages:
         return build_pushed_and_pulled(client, endpoint, name, FIXTURES / directory)
 
     return FixtureImages(
+        endpoint=endpoint,
         startup_fetcher=built("startup-fetcher", "startup-fetcher"),
         pair_main=built("pair-web-main", "pair-web/main"),
         pair_companion=built("pair-web-companion", "pair-web/companion"),

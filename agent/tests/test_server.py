@@ -153,7 +153,9 @@ def test_the_server_hands_the_driver_its_peers_and_its_settle_period(
     monkeypatch.setenv("GF_AGENT_PEER_INGRESS", ingress)
     monkeypatch.setenv("GF_AGENT_PEER_PROXY", proxy)
     monkeypatch.setenv("GF_AGENT_SETTLE_SECONDS", settle)
+    monkeypatch.setenv("GF_AGENT_STOP_GRACE_SECONDS", settle)
     main()
     [(app, _)] = uvicorn_run.calls
     assert app.state.driver.peers == Peers(worker=worker, ingress=ingress, proxy=proxy)
     assert app.state.driver.settle_seconds == float(settle)
+    assert app.state.driver.stop_grace_seconds == float(settle)

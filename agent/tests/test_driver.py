@@ -56,7 +56,8 @@ def test_the_default_app_runs_the_dry_driver_and_its_answer_is_audited(
 # The commands the Docker driver builds in later steps of Task 4, and the four that no task of
 # Part A names yet. Until a command is built its answer is the dry driver's: never a success.
 PEERS = Peers(worker="gf-worker", ingress="gf-callback-ingress", proxy="gf-proxy")
-NOT_BUILT_YET = [command for command in CONTRACT_COMMANDS if command != "deploy_instance"]
+# `apply_proxy_entrypoints` moved to Task 5 Step 3; the other six are built.
+NOT_BUILT_YET = ["apply_proxy_entrypoints"]
 
 
 def _no_daemon_at_construction() -> DockerClient:

@@ -22,6 +22,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -34,13 +35,21 @@ from docker.models.networks import Network
 from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
-from gfagent.commands import DeployInstanceRequest
+from gfagent.commands import COMMANDS, DeployInstanceRequest
 from gfagent.driver_docker import DockerDriver, Peers
 from gfagent.main import create_app
 from gfagent.responses import DeployInstanceResponse
 
 from .conftest import AUTH, ListAuditSink, make_settings
-from .harness import PYTHON_IMAGE, FixtureImages, build_fixtures, ensure_present, start_registry
+from .harness import (
+    FIXTURES,
+    PYTHON_IMAGE,
+    FixtureImages,
+    build_fixtures,
+    build_pushed_and_pulled,
+    ensure_present,
+    start_registry,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -257,8 +266,18 @@ def stand_ins(docker_client: DockerClient) -> Iterator[StandIns]:
             container.remove(force=True, v=True)
 
 
-def _driver(client: DockerClient, stand_ins: StandIns, settle_seconds: float = 0.5) -> DockerDriver:
-    return DockerDriver(lambda: client, peers=stand_ins.peers, settle_seconds=settle_seconds)
+def _driver(
+    client: DockerClient,
+    stand_ins: StandIns,
+    settle_seconds: float = 0.5,
+    stop_grace_seconds: float = 1.0,
+) -> DockerDriver:
+    return DockerDriver(
+        lambda: client,
+        peers=stand_ins.peers,
+        settle_seconds=settle_seconds,
+        stop_grace_seconds=stop_grace_seconds,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1756,3 +1775,615 @@ def test_a_refused_start_names_the_container_and_the_daemons_explanation_goes_to
     assert "does-not-exist" not in response.text
     assert "does-not-exist" in caplog.text
     assert "does-not-exist" not in audit.dumped()
+
+
+# --- Step 4: preload, remove, stop, start and the observed state (contract §5.2-§5.7, §6) ------
+
+
+def _command(driver: DockerDriver, command: str, body: dict[str, Any]) -> Any:
+    request = COMMANDS[command].request_model.model_validate(
+        body, context={"reserved_ports": frozenset()}
+    )
+    return asyncio.run(driver.execute(command, request))
+
+
+def _refused(driver: DockerDriver, command: str, body: dict[str, Any]) -> ProblemError:
+    with pytest.raises(ProblemError) as refused:
+        _command(driver, command, body)
+    return refused.value
+
+
+def _on(instance_id: str) -> dict[str, Any]:
+    return {"instance_id": instance_id}
+
+
+def _held_by(client: DockerClient, instance_id: str) -> tuple[list[str], list[str]]:
+    """What the daemon lists as carrying the instance's label: container names, network names."""
+    label: Filters = {"label": f"gf.instance={instance_id}"}
+    containers = sorted(str(c.name) for c in client.containers.list(all=True, filters=label))
+    networks = sorted(str(n.name) for n in client.networks.list(filters=label))
+    return containers, networks
+
+
+def _volumes_of(container: Container) -> list[str]:
+    return [m["Name"] for m in container.attrs["Mounts"] if m["Type"] == "volume"]
+
+
+def _first_events(client: DockerClient, since: float, names: set[str]) -> dict[str, dict[str, int]]:
+    """For each named container, the time of the first event of each action."""
+    seen: dict[str, dict[str, int]] = {name: {} for name in names}
+    events = client.events(
+        since=since, until=int(time.time()) + 1, decode=True, filters={"type": ["container"]}
+    )
+    for event in events:
+        name = event["Actor"]["Attributes"].get("name")
+        if name in seen:
+            seen[name].setdefault(event["Action"], event["timeNano"])
+    return seen
+
+
+def _digest_of(reference: str) -> str:
+    return reference.partition("@")[2]
+
+
+# -- preload_image (§5.7)
+
+
+def test_preload_of_an_image_the_daemon_holds_pulls_nothing(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages
+) -> None:
+    reference = fixture_images.pair_main
+    answer = _command(_driver(docker_client, stand_ins), "preload_image", {"image_ref": reference})
+    assert (answer.image_ref, answer.digest, answer.pulled) == (
+        reference,
+        _digest_of(reference),
+        False,
+    )
+    assert answer.size_bytes == docker_client.images.get(reference).attrs["Size"]
+
+
+def test_preload_pulls_an_image_the_daemon_does_not_hold_and_a_repeat_pulls_nothing(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages
+) -> None:
+    reference = build_pushed_and_pulled(
+        docker_client, fixture_images.endpoint, "preload-probe", FIXTURES / "exits-late"
+    )
+    docker_client.images.remove(reference, force=True)
+    with pytest.raises(NotFound):
+        docker_client.images.get(reference)
+    driver = _driver(docker_client, stand_ins)
+    try:
+        first = _command(driver, "preload_image", {"image_ref": reference})
+        assert (first.digest, first.pulled) == (_digest_of(reference), True)
+        # Held now under that repository and that digest, which is what a deploy requires.
+        assert reference in docker_client.images.get(reference).attrs["RepoDigests"]
+        assert _command(driver, "preload_image", {"image_ref": reference}).pulled is False
+    finally:
+        docker_client.images.remove(reference, force=True)
+
+
+@pytest.mark.parametrize(
+    ("where", "status", "code"),
+    [
+        ("missing-manifest", 404, "image_not_found"),
+        ("closed-port", 502, "registry_unreachable"),
+        ("unknown-host", 502, "registry_unreachable"),
+        ("refused", 403, "registry_refused"),
+    ],
+)
+def test_a_pull_that_fails_answers_the_class_the_contract_names(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    where: str,
+    status: int,
+    code: str,
+) -> None:
+    references = {
+        "missing-manifest": f"{fixture_images.endpoint}/pair-web-main@sha256:{'0' * 64}",
+        "closed-port": f"localhost:1/nothing@sha256:{'1' * 64}",
+        "unknown-host": f"no-such-registry.invalid/x@sha256:{'2' * 64}",
+        "refused": f"docker.io/gfnone/nonexistent@sha256:{'3' * 64}",
+    }
+    problem = _refused(
+        _driver(docker_client, stand_ins), "preload_image", {"image_ref": references[where]}
+    )
+    assert (problem.status, problem.code) == (status, code)
+    assert references[where] in (problem.detail or "")
+
+
+# -- remove_instance (§5.2)
+
+
+def test_remove_takes_everything_of_an_instance_and_nothing_of_another(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    other = _pair_body(fixture_images)
+    made.append(other["instance_id"])
+    _deploy(driver, body)
+    _deploy(driver, other)
+    untouched = _snapshot(docker_client, other)
+    handles = [_handle(body, role) for role in ("main", "companion")]
+    volumes = [v for h in handles for v in _volumes_of(_get_container(docker_client, h))]
+    held = _instance_networks(docker_client, body["instance_id"])
+    networks = [str(n.name) for n in held.values()]
+    # The instance has what the removal has to take: a volume per container, and the peers on
+    # the networks beside its own containers.
+    assert len(volumes) == 2
+    assert stand_ins.name("worker") in _members(_held(held, "mgmt"))
+    answer = _command(driver, "remove_instance", _on(body["instance_id"]))
+    assert answer.already_absent is False
+    assert sorted(answer.removed.containers) == sorted(handles)
+    assert sorted(answer.removed.networks) == sorted(networks)
+    # The daemon, asked: no container, no network, no volume of it is left.
+    assert _held_by(docker_client, body["instance_id"]) == ([], [])
+    for volume in volumes:
+        with pytest.raises(NotFound):
+            docker_client.volumes.get(volume)
+    hex_id = body["instance_id"].replace("-", "")
+    for peer in stand_ins.containers.values():
+        peer.reload()
+        assert peer.status == "running"
+        assert [n for n in peer.attrs["NetworkSettings"]["Networks"] if hex_id in n] == []
+    assert _snapshot(docker_client, other) == untouched
+
+
+def test_remove_of_an_instance_with_nothing_left_is_a_success(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    never = _command(driver, "remove_instance", _on(str(uuid.uuid4())))
+    assert (never.already_absent, never.removed.containers, never.removed.networks) == (
+        True,
+        [],
+        [],
+    )
+    _deploy(driver, body)
+    assert _command(driver, "remove_instance", _on(body["instance_id"])).already_absent is False
+    again = _command(driver, "remove_instance", _on(body["instance_id"]))
+    assert (again.already_absent, again.removed.containers, again.removed.networks) == (
+        True,
+        [],
+        [],
+    )
+
+
+def test_remove_stops_the_companion_before_the_main_container(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    names = {_handle(body, "main"), _handle(body, "companion")}
+    since = time.time() - 1
+    _command(driver, "remove_instance", _on(body["instance_id"]))
+    stopped = _first_events(docker_client, since, names)
+    assert stopped[_handle(body, "companion")]["die"] < stopped[_handle(body, "main")]["die"]
+
+
+def test_remove_continues_from_what_a_deploy_that_never_started_left(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    with monkeypatch.context() as patched:
+        _agent_dies_at_start(patched, only=None)
+        with pytest.raises(AgentDied):
+            _deploy(driver, body)
+    containers, networks = _held_by(docker_client, body["instance_id"])
+    assert len(containers) == 2
+    assert networks
+    answer = _command(driver, "remove_instance", _on(body["instance_id"]))
+    assert answer.already_absent is False
+    assert (sorted(answer.removed.containers), sorted(answer.removed.networks)) == (
+        containers,
+        networks,
+    )
+    assert _held_by(docker_client, body["instance_id"]) == ([], [])
+
+
+def test_a_removal_that_cannot_finish_names_what_is_left_and_the_next_continues(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    ensure_present(docker_client, PYTHON_IMAGE)
+    stranger = docker_client.containers.run(PYTHON_IMAGE, ["sleep", "120"], detach=True)
+    management = _held(_instance_networks(docker_client, body["instance_id"]), "mgmt")
+    management.connect(stranger)
+    try:
+        problem = _refused(driver, "remove_instance", _on(body["instance_id"]))
+        assert (problem.status, problem.code) == (503, "cleanup_incomplete")
+        assert problem.extensions == {"leftovers": [management.name]}
+        assert _held_by(docker_client, body["instance_id"]) == ([], [management.name])
+    finally:
+        stranger.remove(force=True, v=True)
+    # Retried, and it goes on from what remains.
+    answer = _command(driver, "remove_instance", _on(body["instance_id"]))
+    assert (answer.already_absent, answer.removed.containers, answer.removed.networks) == (
+        False,
+        [],
+        [management.name],
+    )
+    assert _held_by(docker_client, body["instance_id"]) == ([], [])
+
+
+# -- stop_instance (§5.3)
+
+
+def test_stop_stops_the_companion_before_the_main_container_and_removes_nothing(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    before = _snapshot(docker_client, body)
+    names = {_handle(body, "main"), _handle(body, "companion")}
+    since = time.time() - 1
+    answer = _command(driver, "stop_instance", _on(body["instance_id"]))
+    assert [(c.role, c.handle, c.state) for c in answer.containers] == [
+        ("main", _handle(body, "main"), "exited"),
+        ("companion", _handle(body, "companion"), "exited"),
+    ]
+    stopped = _first_events(docker_client, since, names)
+    assert stopped[_handle(body, "companion")]["die"] < stopped[_handle(body, "main")]["die"]
+    after = _snapshot(docker_client, body)
+    # The same containers on the same networks with the same members: stopped, not removed.
+    assert after["networks"] == before["networks"]
+    assert {r: c[:2] for r, c in after["containers"].items()} == {
+        r: c[:2] for r, c in before["containers"].items()
+    }
+    assert [c[2] for c in after["containers"].values()] == ["exited", "exited"]
+
+
+def test_stop_of_an_instance_with_no_objects_is_an_empty_success_and_a_repeat_changes_nothing(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    assert _command(driver, "stop_instance", _on(str(uuid.uuid4()))).containers == []
+    _deploy(driver, body)
+    _command(driver, "stop_instance", _on(body["instance_id"]))
+    stopped = _snapshot(docker_client, body)
+    again = _command(driver, "stop_instance", _on(body["instance_id"]))
+    assert [c.state for c in again.containers] == ["exited", "exited"]
+    assert _snapshot(docker_client, body) == stopped
+
+
+@pytest.mark.parametrize("grace", [2.0, 4.0])
+def test_stop_waits_the_configured_grace_before_it_kills(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    grace: float,
+) -> None:
+    # The fixture's PID 1 is a Python server that does not act on SIGTERM, so the runtime waits
+    # out the grace and then kills it: the time taken is the grace, and the daemon's own default
+    # of ten seconds would be seen as longer.
+    body = _body(
+        callback=None,
+        main=_container(
+            fixture_images.pair_main, alias=None, publishes=False, cpu="0.5", memory="64M", pids=64
+        ),
+    )
+    made.append(body["instance_id"])
+    driver = _driver(docker_client, stand_ins, stop_grace_seconds=grace)
+    _deploy(driver, body)
+    started = time.monotonic()
+    _command(driver, "stop_instance", _on(body["instance_id"]))
+    elapsed = time.monotonic() - started
+    assert grace - 0.5 <= elapsed <= grace + 3
+
+
+# -- start_instance (§5.4)
+
+
+def test_start_resumes_the_main_container_before_the_companion_and_creates_nothing(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    _command(driver, "stop_instance", _on(body["instance_id"]))
+    stopped = _snapshot(docker_client, body)
+    names = {_handle(body, "main"), _handle(body, "companion")}
+    since = time.time() - 1
+    answer = _command(driver, "start_instance", _on(body["instance_id"]))
+    assert [(c.role, c.state) for c in answer.containers] == [
+        ("main", "running"),
+        ("companion", "running"),
+    ]
+    started = _first_events(docker_client, since, names)
+    assert started[_handle(body, "main")]["start"] < started[_handle(body, "companion")]["start"]
+    after = _snapshot(docker_client, body)
+    assert {r: c[0] for r, c in after["containers"].items()} == {
+        r: c[0] for r, c in stopped["containers"].items()
+    }
+    assert after["networks"] == stopped["networks"]
+    # With the files written at deploy, which a start does not rewrite.
+    code, output = _exec(
+        _get_container(docker_client, _handle(body, "main")),
+        "cat",
+        f"{CREDENTIAL_DIR}/management-token",
+        user="root",
+    )
+    assert (code, output) == (0, body["credentials"]["management_token"])
+
+
+def test_start_of_a_running_instance_leaves_it_alone(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    before = _snapshot(docker_client, body)
+    answer = _command(driver, "start_instance", _on(body["instance_id"]))
+    assert [c.state for c in answer.containers] == ["running", "running"]
+    assert _snapshot(docker_client, body) == before
+
+
+def test_start_of_an_instance_with_no_objects_is_not_found(
+    docker_client: DockerClient, stand_ins: StandIns
+) -> None:
+    problem = _refused(_driver(docker_client, stand_ins), "start_instance", _on(str(uuid.uuid4())))
+    assert (problem.status, problem.code) == (404, "instance_not_found")
+
+
+@pytest.mark.parametrize("lost", [["companion"], ["main", "companion"]], ids=["one", "all"])
+def test_start_of_an_instance_that_lost_a_container_is_a_conflict_and_starts_nothing(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    lost: list[str],
+) -> None:
+    # A missing container is a conflict whether the other is still there (it would be started
+    # beside a hole) or the instance is networks alone: nothing is recreated, nothing started.
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    _command(driver, "stop_instance", _on(body["instance_id"]))
+    for role in lost:
+        _get_container(docker_client, _handle(body, role)).remove(force=True, v=True)
+    problem = _refused(driver, "start_instance", _on(body["instance_id"]))
+    assert (problem.status, problem.code) == (409, "instance_conflict")
+    assert body["instance_id"] in (problem.detail or "")
+    containers, _ = _held_by(docker_client, body["instance_id"])
+    assert containers == sorted(_handle(body, r) for r in ("main", "companion") if r not in lost)
+    for name in containers:
+        assert _get_container(docker_client, name).status == "exited"
+
+
+def test_start_of_a_container_that_exits_within_the_settle_period_says_so(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    body = _exits_late_body(fixture_images)
+    made.append(body["instance_id"])
+    _deploy(_driver(docker_client, stand_ins, 0.5), body)
+    _command(_driver(docker_client, stand_ins), "stop_instance", _on(body["instance_id"]))
+    problem = _refused(
+        _driver(docker_client, stand_ins, 4.0), "start_instance", _on(body["instance_id"])
+    )
+    assert (problem.status, problem.code) == (422, "container_exited_at_start")
+    assert _handle(body, "main") in (problem.detail or "")
+
+
+@pytest.mark.parametrize("command", ["remove_instance", "stop_instance", "start_instance"])
+def test_a_command_for_an_instance_that_is_being_deployed_is_busy(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    command: str,
+) -> None:
+    body = _pair_body(fixture_images)
+    made.append(body["instance_id"])
+    driver = _driver(docker_client, stand_ins, 3.0)
+    label: Filters = {"label": f"gf.instance={body['instance_id']}"}
+    first = threading.Thread(target=lambda: _deploy(driver, body))
+    first.start()
+    try:
+        deadline = time.monotonic() + 30
+        while len(docker_client.containers.list(all=True, filters=label)) < 2:
+            assert time.monotonic() < deadline, "the deploy never created its containers"
+            time.sleep(0.05)
+        problem = _refused(driver, command, _on(body["instance_id"]))
+        assert (problem.status, problem.code) == (503, "instance_busy")
+        assert problem.headers == {"Retry-After": "1"}
+    finally:
+        first.join()
+    # Nothing was taken or stopped by the refused command.
+    assert [c.status for c in docker_client.containers.list(all=True, filters=label)] == [
+        "running",
+        "running",
+    ]
+
+
+# -- query_observed_state (§5.5, §6)
+
+
+def _observed(driver: DockerDriver, **body: Any) -> Any:
+    return _command(
+        driver, "query_observed_state", {"instance_ids": None, "image_refs": [], **body}
+    )
+
+
+def _iso(started: str) -> datetime:
+    return datetime.fromisoformat(started[:26] + "+00:00")
+
+
+def test_the_observed_state_of_a_deployed_instance_is_what_the_daemon_holds(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    state = _observed(driver, instance_ids=[body["instance_id"]])
+    assert state.contract_version == 1
+    assert abs((datetime.now(UTC) - state.observed_at).total_seconds()) < 60
+    [instance] = state.instances
+    assert (instance.instance_id, instance.run_id, instance.minigame_id) == (
+        body["instance_id"],
+        body["run_id"],
+        body["minigame_id"],
+    )
+    assert [c.role for c in instance.containers] == ["main", "companion"]
+    for observed in instance.containers:
+        held = _get_container(docker_client, _handle(body, observed.role))
+        assert observed.handle == held.name
+        assert observed.state == "running"
+        assert observed.health == "none"
+        assert observed.image_digest == _digest_of(body[observed.role]["image"])
+        assert observed.started_at == _iso(held.attrs["State"]["StartedAt"])
+        assert (observed.finished_at, observed.exit_code) == (None, None)
+        assert (observed.oom_killed, observed.restart_count) == (False, 0)
+    held_networks = _instance_networks(docker_client, body["instance_id"])
+    assert {n.kind: (n.name, sorted(n.members)) for n in instance.networks} == {
+        kind: (network.name, sorted(_members(network))) for kind, network in held_networks.items()
+    }
+    # Members include the configured peers beside the instance's own containers.
+    mgmt = next(n for n in instance.networks if n.kind == "mgmt")
+    assert stand_ins.name("worker") in mgmt.members
+
+
+def test_a_container_that_exited_is_observed_with_its_exit_code_and_time(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    body = _exits_late_body(fixture_images)
+    made.append(body["instance_id"])
+    driver = _driver(docker_client, stand_ins)
+    _deploy(driver, body)
+    held = _get_container(docker_client, _handle(body, "main"))
+    deadline = time.monotonic() + 15
+    while held.status != "exited":
+        assert time.monotonic() < deadline, "the fixture never exited"
+        time.sleep(0.3)
+        held.reload()
+    [instance] = _observed(driver, instance_ids=[body["instance_id"]]).instances
+    [observed] = instance.containers
+    assert (observed.state, observed.exit_code) == ("exited", 3)
+    assert observed.finished_at == _iso(held.attrs["State"]["FinishedAt"])
+
+
+def test_a_missing_container_is_observed_as_missing_and_a_left_behind_network_is_reported(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, body = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    _deploy(driver, body)
+    _get_container(docker_client, _handle(body, "companion")).remove(force=True, v=True)
+    [instance] = _observed(driver, instance_ids=[body["instance_id"]]).instances
+    main, companion = instance.containers
+    assert (main.role, main.state) == ("main", "running")
+    assert companion.handle == _handle(body, "companion")
+    assert (companion.state, companion.health, companion.image_digest) == ("missing", "none", None)
+    assert (companion.started_at, companion.finished_at, companion.exit_code) == (None, None, None)
+    assert (companion.oom_killed, companion.restart_count) == (False, 0)
+    # With every container gone only the networks remain, and they are still reported.
+    _get_container(docker_client, _handle(body, "main")).remove(force=True, v=True)
+    [left] = _observed(driver, instance_ids=[body["instance_id"]]).instances
+    assert left.containers == []
+    assert {n.kind for n in left.networks} == {"mgmt", "callback", "proxy-companion", "game"}
+
+
+def test_the_observed_state_narrows_to_the_instances_asked_for(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages, made: list[str]
+) -> None:
+    driver, first = _driver_and_body(docker_client, stand_ins, fixture_images, made)
+    second = _pair_body(fixture_images)
+    made.append(second["instance_id"])
+    _deploy(driver, first)
+    _deploy(driver, second)
+
+    def ids(**body: Any) -> set[str]:
+        return {i.instance_id for i in _observed(driver, **body).instances}
+
+    assert {first["instance_id"], second["instance_id"]} <= ids()
+    assert ids(instance_ids=[first["instance_id"]]) == {first["instance_id"]}
+    assert ids(instance_ids=[first["instance_id"], str(uuid.uuid4())]) == {first["instance_id"]}
+    assert ids(instance_ids=[]) == set()
+
+
+def test_the_observed_state_reports_image_presence_in_the_order_asked(
+    docker_client: DockerClient, stand_ins: StandIns, fixture_images: FixtureImages
+) -> None:
+    absent = f"{fixture_images.endpoint}/pair-web-main@sha256:{'0' * 64}"
+    refs = [absent, fixture_images.pair_main, fixture_images.pair_companion]
+    images = _observed(_driver(docker_client, stand_ins), image_refs=refs).images
+    assert [(i.image_ref, i.present, i.digest) for i in images] == [
+        (absent, False, None),
+        (fixture_images.pair_main, True, _digest_of(fixture_images.pair_main)),
+        (fixture_images.pair_companion, True, _digest_of(fixture_images.pair_companion)),
+    ]
+
+
+def test_the_observed_state_names_the_runtime_and_what_the_daemon_says_of_itself(
+    docker_client: DockerClient, stand_ins: StandIns
+) -> None:
+    runtime = _observed(_driver(docker_client, stand_ins)).runtime
+    assert runtime.driver == "compose"
+    assert runtime.security_options == docker_client.info()["SecurityOptions"]
+    assert runtime.security_options
+
+
+def test_the_services_are_observed_by_the_runtimes_healthcheck_and_the_proxys_flags(
+    docker_client: DockerClient, stand_ins: StandIns
+) -> None:
+    ensure_present(docker_client, PYTHON_IMAGE)
+    suffix = uuid.uuid4().hex[:8]
+
+    def service(name: str, command: list[str], health: str) -> Container:
+        check = {"test": ["CMD", health], "interval": 10**9, "timeout": 10**9, "retries": 1}
+        return docker_client.containers.run(
+            PYTHON_IMAGE, command, name=name, detach=True, healthcheck=check
+        )
+
+    flags = [
+        "--entrypoints.web.address=:80",
+        "--entrypoints.gf-tcp-20002.address=:20002",
+        "--entrypoints.gf-tcp-20001.address=:20001",
+    ]
+    proxy = service(f"gf-test-svc-proxy-{suffix}", ["sh", "-c", "sleep 3600", *flags], "true")
+    ingress = service(f"gf-test-svc-ingress-{suffix}", ["sleep", "3600"], "false")
+    try:
+        for container, wanted in ((proxy, "healthy"), (ingress, "unhealthy")):
+            deadline = time.monotonic() + 30
+            while container.attrs.get("State", {}).get("Health", {}).get("Status") != wanted:
+                assert time.monotonic() < deadline, f"{container.name} never became {wanted}"
+                time.sleep(0.5)
+                container.reload()
+        peers = Peers(
+            worker=stand_ins.peers.worker, ingress=str(ingress.name), proxy=str(proxy.name)
+        )
+        services = _observed(DockerDriver(lambda: docker_client, peers=peers)).services
+        assert (services.proxy.handle, services.proxy.state, services.proxy.health) == (
+            proxy.name,
+            "running",
+            "healthy",
+        )
+        # The entrypoints it was recreated with: the `gf-tcp-` ones, as numbers, in order.
+        assert services.proxy.configured_entrypoints == [20001, 20002]
+        assert (services.callback_ingress.handle, services.callback_ingress.state) == (
+            ingress.name,
+            "running",
+        )
+        assert services.callback_ingress.health == "unhealthy"
+        assert not hasattr(services.callback_ingress, "configured_entrypoints")
+    finally:
+        proxy.remove(force=True, v=True)
+        ingress.remove(force=True, v=True)
+
+
+def test_a_service_without_a_healthcheck_or_a_container_is_observed_as_such(
+    docker_client: DockerClient, stand_ins: StandIns
+) -> None:
+    nobody = f"gf-test-nobody-{uuid.uuid4().hex[:8]}"
+    peers = Peers(worker=stand_ins.peers.worker, ingress=stand_ins.peers.ingress, proxy=nobody)
+    services = _observed(DockerDriver(lambda: docker_client, peers=peers)).services
+    assert (services.callback_ingress.state, services.callback_ingress.health) == (
+        "running",
+        "none",
+    )
+    assert (services.proxy.handle, services.proxy.state, services.proxy.health) == (
+        nobody,
+        "missing",
+        "none",
+    )
+    assert services.proxy.configured_entrypoints == []

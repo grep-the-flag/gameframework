@@ -217,7 +217,9 @@ class DockerDriver:
         *,
         peers: Peers,
         settle_seconds: float = 3.0,
+        stop_grace_seconds: float = 10.0,  # RED SCAFFOLDING: accepted, not yet used
     ) -> None:
+        self.stop_grace_seconds = stop_grace_seconds
         # A factory, not a client: `docker.from_env()` asks the daemon at construction, and an
         # agent that is up before its daemon answers `runtime_unavailable` (contract §7) rather
         # than failing to start.

@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     # Contract §5.1 step 8: how long a started container is watched before the deploy counts it
     # as started. The contract's default; `nan` and `inf` would never settle or never watch.
     settle_seconds: float = Field(default=3.0, ge=0, allow_inf_nan=False)
+    stop_grace_seconds: float = 10.0  # RED SCAFFOLDING: not yet validated
 
     @field_validator("secret")
     @classmethod

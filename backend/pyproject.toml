@@ -74,4 +74,4 @@ testpaths = ["tests"]
 source = ["src/gameframework"]
 
 [tool.uv.sources]
-gameframework-sdk = { git = "https://github.com/grep-the-flag/gameframework-sdk.git", rev = "v0.0.2" }
+gameframework-sdk = { git = "https://github.com/grep-the-flag/gameframework-sdk.git", rev = "v0.0.3" }

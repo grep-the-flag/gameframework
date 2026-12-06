@@ -73,7 +73,7 @@ from sqlalchemy.orm import Session
 from gameframework.config import get_settings
 from gameframework.services.bootstrap import credentials_path
 
-from ..conftest import make_installed_artifact
+from ..conftest import make_installed_artifact, make_minigame_manifest
 
 SESSION_COOKIE = "__Secure-gf_session"
 
@@ -207,11 +207,9 @@ def test_four_role_auth_flow_across_run_lifecycle(client: TestClient, db_session
         db_session,
         artifact_id=MINIGAME_ID,
         version="1.0.0",
-        manifest={
-            "id": MINIGAME_ID,
-            "version": "1.0.0",
-            "image": f"ghcr.io/org/{MINIGAME_ID}@{MINIGAME_DIGEST}",
-        },
+        manifest=make_minigame_manifest(
+            MINIGAME_ID, image=f"ghcr.io/org/{MINIGAME_ID}@{MINIGAME_DIGEST}"
+        ),
         image_digest=MINIGAME_DIGEST,
     )
     response = client.post(

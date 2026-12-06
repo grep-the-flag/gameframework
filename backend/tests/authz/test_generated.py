@@ -51,6 +51,7 @@ from ..conftest import (
     make_event_run,
     make_installed_artifact,
     make_job,
+    make_minigame_manifest,
     make_participation,
     make_team,
     make_team_challenge,
@@ -170,7 +171,7 @@ def _make_publishable_draft(db: Session, *, minigame_id: str) -> tuple[EventDefi
         db,
         artifact_id=minigame_id,
         version="1.0.0",
-        manifest={"id": minigame_id, "version": "1.0.0"},
+        manifest=make_minigame_manifest(minigame_id),
         image_digest=digest,
     )
     return definition, definition.revision

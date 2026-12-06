@@ -25,6 +25,11 @@ class PortSource(StrEnum):
     override = "override"
 
 
+class PortContainer(StrEnum):
+    main = "main"
+    companion = "companion"
+
+
 class MinigameInstance(Base):
     """§3.15"""
 
@@ -32,6 +37,10 @@ class MinigameInstance(Base):
     __table_args__ = (
         UniqueConstraint("event_run_id", "minigame_id"),
         UniqueConstraint("event_run_id", "hostname"),
+        CheckConstraint(
+            "(companion_image_ref IS NULL) = (companion_image_digest IS NULL)",
+            name="ck_minigame_instance_companion_image_pair",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -43,8 +52,11 @@ class MinigameInstance(Base):
     )
     image_ref: Mapped[str]
     image_digest: Mapped[str]
+    companion_image_ref: Mapped[str | None]
+    companion_image_digest: Mapped[str | None]
     resources_override: Mapped[dict[str, Any] | None]
     container_ref: Mapped[str | None]
+    companion_container_ref: Mapped[str | None]
     health: Mapped[InstanceHealth] = mapped_column(
         Enum(InstanceHealth, name="minigame_instance_health")
     )
@@ -82,6 +94,10 @@ class MinigamePort(Base):
         ForeignKey("minigame_instance.id", ondelete="CASCADE")
     )
     container_port: Mapped[int]
+    container: Mapped[PortContainer] = mapped_column(
+        Enum(PortContainer, name="minigame_port_container"),
+        server_default=PortContainer.main.value,
+    )
     host_port: Mapped[int]
     source: Mapped[PortSource] = mapped_column(Enum(PortSource, name="minigame_port_source"))
     override_reason: Mapped[str | None]

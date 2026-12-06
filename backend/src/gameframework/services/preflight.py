@@ -24,7 +24,12 @@ from gameframework.db.models.authoring import Challenge, EventDefinition
 from gameframework.db.models.identity import User
 from gameframework.db.models.infrastructure import ArtifactType, InstalledArtifact
 from gameframework.db.models.runs import EventParticipation, EventRun, RunStatus
-from gameframework.db.models.runtime import InstanceHealth, MinigameInstance, SolveMode
+from gameframework.db.models.runtime import (
+    InstanceHealth,
+    MinigameInstance,
+    PortContainer,
+    SolveMode,
+)
 from gameframework.services.definitions import (
     build_document,
     existing_challenges_document,
@@ -72,8 +77,9 @@ def compute_config_hash(db: Session, run: EventRun, settings: Settings) -> str:
     data-model.md §3.9 enumerates for M2's own half of the preflight: the
     run's pinned `definition_revision`, the roster, the operator's
     addressing config (port range, player-facing TCP host, event domain,
-    reserved host labels), and the pinned artifact set together with each
-    pin's presence in the local store. Canonical, so that two
+    reserved host labels), and the pinned artifact set — each pin's
+    companion image digest included where the minigame has one — together
+    with each pin's presence in the local store. Canonical, so that two
     implementations cannot disagree about a value `start` compares: build
     a mapping holding exactly those inputs, every collection sorted by a
     stable key (participations by `id`, pins by `(artifact_id, version)`,
@@ -99,13 +105,13 @@ def compute_config_hash(db: Session, run: EventRun, settings: Settings) -> str:
     alongside the check it seals, per "M3 adds checks to it rather than
     replacing it" — not before.
 
-    Each pin's `artifact_id` and `image_digest` are hashed but not
-    independently mutation-bound the way `version` is: no live route ever
-    varies either one without also moving the `present` lookup they feed
-    (it is keyed on all three together), so no real path exercises them
-    on their own. Hashing them separately buys nothing observable through
-    this codebase's own write paths — this is a deliberately untested
-    corner, not an oversight.
+    Each pin's `artifact_id` and main `image_digest` are hashed but not
+    independently mutation-bound the way `version` and the companion's
+    digest are: no live route ever varies either one without also moving
+    the `present` lookup they feed (it is keyed on all four together), so
+    no real path exercises them on their own. Hashing them separately buys
+    nothing observable through this codebase's own write paths — this is a
+    deliberately untested corner, not an oversight.
     """
     participations = sorted(
         db.execute(select(EventParticipation).where(EventParticipation.event_run_id == run.id))
@@ -122,7 +128,7 @@ def compute_config_hash(db: Session, run: EventRun, settings: Settings) -> str:
         _load_challenges(db, run.event_definition_id),
         key=lambda c: (c.minigame_id, c.minigame_version),
     )
-    pins: list[dict[str, str | bool]] = []
+    pins: list[dict[str, str | bool | None]] = []
     for challenge in challenges:
         present = (
             db.execute(
@@ -132,6 +138,8 @@ def compute_config_hash(db: Session, run: EventRun, settings: Settings) -> str:
                     InstalledArtifact.artifact_id == challenge.minigame_id,
                     InstalledArtifact.version == challenge.minigame_version,
                     InstalledArtifact.image_digest == challenge.minigame_image_digest,
+                    InstalledArtifact.companion_image_digest
+                    == challenge.minigame_companion_image_digest,
                 )
                 .limit(1)
             )
@@ -144,6 +152,7 @@ def compute_config_hash(db: Session, run: EventRun, settings: Settings) -> str:
                 "artifact_id": challenge.minigame_id,
                 "version": challenge.minigame_version,
                 "image_digest": challenge.minigame_image_digest,
+                "companion_image_digest": challenge.minigame_companion_image_digest,
                 "present": present,
             }
         )
@@ -179,6 +188,21 @@ def _teamless_errors(db: Session, run_id: uuid.UUID) -> list[str]:
     return [f"participant '{username}' has no team" for username in usernames]
 
 
+def _declared_tcp_ports(manifest: dict[str, Any]) -> dict[int, PortContainer]:
+    """Every TCP container port the manifest publishes, mapped to the
+    container that listens on it — `tcp_ports[]` is the main container's and
+    `companion.tcp_ports[]` the companion's (data-model.md §3.16; the
+    manifest keeps them distinct, SDK contract §2.1)."""
+    ports = {port["port"]: PortContainer.main for port in manifest.get("tcp_ports", [])}
+    ports.update(
+        {
+            port["port"]: PortContainer.companion
+            for port in manifest.get("companion", {}).get("tcp_ports", [])
+        }
+    )
+    return ports
+
+
 def _materialize_instances(
     db: Session,
     run: EventRun,
@@ -196,12 +220,19 @@ def _materialize_instances(
     instances: dict[str, MinigameInstance] = {}
     for challenge in challenges:
         manifest = manifest_by_minigame_id[challenge.minigame_id]
-        player_facing: bool = manifest.get("http", {}).get("player_facing", True)
+        companion: dict[str, Any] | None = manifest.get("companion")
+        # data-model.md §3.15: null only when the minigame has no web surface
+        # at all — a companion serving one makes the instance player-facing
+        # exactly as the main container would.
+        has_web_surface: bool = manifest.get("http", {}).get("player_facing", True) or (
+            companion is not None and "http_port" in companion
+        )
         hostname = (
-            f"{challenge.minigame_host_label}.{settings.event_domain}" if player_facing else None
+            f"{challenge.minigame_host_label}.{settings.event_domain}" if has_web_surface else None
         )
         solve_mode = SolveMode(manifest.get("solve_mode", "flag"))
         image_ref = manifest["image"]
+        companion_image_ref = companion["image"] if companion is not None else None
 
         instance = db.execute(
             select(MinigameInstance).where(
@@ -217,6 +248,8 @@ def _materialize_instances(
                 solve_mode=solve_mode,
                 image_ref=image_ref,
                 image_digest=challenge.minigame_image_digest,
+                companion_image_ref=companion_image_ref,
+                companion_image_digest=challenge.minigame_companion_image_digest,
                 health=InstanceHealth.unknown,
             )
             db.add(instance)
@@ -225,6 +258,8 @@ def _materialize_instances(
             instance.solve_mode = solve_mode
             instance.image_ref = image_ref
             instance.image_digest = challenge.minigame_image_digest
+            instance.companion_image_ref = companion_image_ref
+            instance.companion_image_digest = challenge.minigame_companion_image_digest
         db.flush()
         instances[challenge.minigame_id] = instance
     return instances
@@ -267,7 +302,7 @@ def run_preflight(db: Session, run: EventRun, settings: Settings) -> PreflightRe
     pipeline_errors, _ = validate_definition(document, resolver, settings)
     errors += pipeline_errors
 
-    plan: list[tuple[str, int]] | None = None
+    plan: list[tuple[str, int, PortContainer]] | None = None
     manifest_by_minigame_id: dict[str, dict[str, Any]] = {}
     if not pipeline_errors:
         for challenge in challenges:
@@ -275,7 +310,7 @@ def run_preflight(db: Session, run: EventRun, settings: Settings) -> PreflightRe
             assert row is not None  # the pipeline above already confirmed presence
             manifest_by_minigame_id[challenge.minigame_id] = row.manifest
         tcp_ports_by_minigame_id = {
-            minigame_id: [port["port"] for port in manifest.get("tcp_ports", [])]
+            minigame_id: _declared_tcp_ports(manifest)
             for minigame_id, manifest in manifest_by_minigame_id.items()
         }
         try:

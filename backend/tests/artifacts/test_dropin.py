@@ -536,3 +536,75 @@ def test_post_catalog_refresh_refuses_non_admin(client: TestClient, db_session: 
 
     assert response.status_code == 403
     assert response.json()["code"] == "role_denied"
+
+
+def _two_container_manifest(
+    *, artifact_id: str, main_image: str, companion_image: str
+) -> dict[str, object]:
+    manifest = _minigame_manifest(artifact_id=artifact_id, version="1.0.0", image=main_image)
+    manifest["companion"] = {
+        "image": companion_image,
+        "resources": {"cpu": "0.25", "memory": "128M"},
+    }
+    return manifest
+
+
+def test_companion_digest_is_extracted_from_the_companions_own_image(
+    db_session: Session, tmp_path: Path
+) -> None:
+    """data-model.md §3.26: the companion's digest is read out of
+    `companion.image`, never copied from the main container's. The two
+    digests differ so that taking either from the wrong field fails; the
+    single-container drop-in beside it stores none."""
+    companion_digest = "sha256:" + "b" * 64
+    dropin_dir = tmp_path / "dropin"
+    _write_manifest(
+        dropin_dir / "duo",
+        "minigame.yaml",
+        _two_container_manifest(
+            artifact_id="duo",
+            main_image=f"ghcr.io/example/duo@{_DIGEST}",
+            companion_image=f"ghcr.io/example/duo-companion@{companion_digest}",
+        ),
+    )
+    _write_manifest(
+        dropin_dir / "solo",
+        "minigame.yaml",
+        _minigame_manifest(
+            artifact_id="solo", version="1.0.0", image=f"ghcr.io/example/solo@{_DIGEST}"
+        ),
+    )
+
+    report = refresh_dropin(db_session, _settings(dropin_dir))
+
+    assert report.errors == []
+    (duo,) = _artifact_rows(db_session, "duo")
+    assert duo.image_digest == _DIGEST
+    assert duo.companion_image_digest == companion_digest
+    (solo,) = _artifact_rows(db_session, "solo")
+    assert solo.companion_image_digest is None
+
+
+def test_companion_bare_tag_is_rejected_naming_the_artifact(
+    db_session: Session, tmp_path: Path
+) -> None:
+    """The refusal half for the second image: the main image is digest-pinned,
+    so the only defect is the companion's tag. The message names the artifact
+    and the companion, and no row is written."""
+    dropin_dir = tmp_path / "dropin"
+    _write_manifest(
+        dropin_dir / "duo",
+        "minigame.yaml",
+        _two_container_manifest(
+            artifact_id="duo",
+            main_image=f"ghcr.io/example/duo@{_DIGEST}",
+            companion_image="ghcr.io/example/duo-companion:1.0.0",
+        ),
+    )
+
+    report = refresh_dropin(db_session, _settings(dropin_dir))
+
+    assert len(report.errors) == 1
+    assert "duo" in report.errors[0]
+    assert "companion" in report.errors[0]
+    assert _artifact_rows(db_session, "duo") == []

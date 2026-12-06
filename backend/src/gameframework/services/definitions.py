@@ -46,7 +46,7 @@ from gameframework.db.models.authoring import (
     UnlockMode,
 )
 from gameframework.db.models.runs import EventRun, RunStatus
-from gameframework.services.artifacts import PinnedResolver, StoreResolver
+from gameframework.services.artifacts import Pin, PinnedResolver, StoreResolver
 
 # sdk-contract-v1.md §2.1/§3.1's own example manifests: the SDK contract's
 # current range while it is pre-1.0 ("the SDK contract range you built
@@ -248,7 +248,7 @@ class _PinRecordingResolver:
     """
 
     inner: "StoreResolver | PinnedResolver"
-    pins: dict[str, tuple[str, str]] = field(default_factory=dict[str, tuple[str, str]])
+    pins: dict[str, Pin] = field(default_factory=dict[str, Pin])
 
     def resolve(self, minigame_id: str, version_range: str) -> dict[str, Any] | None:
         row = self.inner.resolve_row(minigame_id, version_range)
@@ -257,19 +257,26 @@ class _PinRecordingResolver:
         # one is a data-integrity fault this treats as "does not resolve"
         # rather than letting a None reach a NOT NULL challenge column —
         # a clean refusal at validation, never an IntegrityError at write.
-        if row is None or row.image_digest is None:
+        # The companion is the same fault from the other side: a manifest
+        # declaring one needs the digest it is pinned by, and a digest with
+        # no companion to pin is as inconsistent (data-model.md §6).
+        if (
+            row is None
+            or row.image_digest is None
+            or ("companion" in row.manifest) != (row.companion_image_digest is not None)
+        ):
             return None
-        self.pins[minigame_id] = (row.version, row.image_digest)
+        self.pins[minigame_id] = Pin(row.version, row.image_digest, row.companion_image_digest)
         return row.manifest
 
 
 def validate_definition(
     document: dict[str, Any], resolver: "StoreResolver | PinnedResolver", settings: Settings
-) -> tuple[list[str], dict[str, tuple[str, str]]]:
+) -> tuple[list[str], dict[str, Pin]]:
     """The one canonical pipeline (sdk-contract-v1.md §3.4), never
     reimplemented here — wraps `validate_event` with the installation's
     reserved host labels. Returns `(errors, pins)`: `pins` is
-    `minigame_id -> (version, image_digest)` for every minigame reference
+    `minigame_id -> Pin` (version, image digest, companion digest) for every minigame reference
     `validate_event` resolved while checking the document (empty on a
     schema failure, since resolution never runs then) — the callers that
     persist new pins (`_apply_draft_document_fields`) use it; the ones
@@ -291,7 +298,12 @@ def pinned_resolver(db: Session, challenge_rows: list[Challenge]) -> PinnedResol
     silently adopt an artifact installed since the pins were set.
     """
     pins = {
-        row.minigame_id: (row.minigame_version, row.minigame_image_digest) for row in challenge_rows
+        row.minigame_id: Pin(
+            row.minigame_version,
+            row.minigame_image_digest,
+            row.minigame_companion_image_digest,
+        )
+        for row in challenge_rows
     }
     return PinnedResolver(db=db, pins=pins)
 
@@ -300,7 +312,7 @@ def _persist_challenges(
     db: Session,
     definition: EventDefinition,
     challenges: list[dict[str, Any]],
-    pins: dict[str, tuple[str, str]],
+    pins: dict[str, Pin],
 ) -> None:
     """Wholesale replace: draft authoring resends the whole graph each
     time (api-surface.md §2.6, "whole-document nested authoring"), and
@@ -344,7 +356,7 @@ def _persist_challenges(
         # pin (data-model.md §3.5) — a KeyError here would mean validate_
         # event reported success without resolving every challenge, which
         # is a defect in that pass, not a case for this one to guard.
-        version, image_digest = pins[ref["id"]]
+        pin = pins[ref["id"]]
         row = Challenge(
             event_definition_id=definition.id,
             slug=entry["id"],
@@ -353,8 +365,9 @@ def _persist_challenges(
             text=entry["text"],
             minigame_id=ref["id"],
             minigame_version_range=ref["version"],
-            minigame_version=version,
-            minigame_image_digest=image_digest,
+            minigame_version=pin.version,
+            minigame_image_digest=pin.image_digest,
+            minigame_companion_image_digest=pin.companion_image_digest,
             minigame_host_label=_effective_host_label(ref),
             points=entry["points"],
             # hint_cost has no event.yaml default (sdk-contract-v1.md §3.2
@@ -676,8 +689,8 @@ def clone(db: Session, source: EventDefinition) -> EventDefinition:
     content, structural and otherwise, pins included: the source's pins
     are already-resolved facts about content that passed validation
     before, not a new resolution, so this reads `Challenge` rows directly
-    (for `minigame_version`/`minigame_image_digest`) and copies them
-    verbatim rather than going through `_persist_challenges`, which always
+    (for the resolved version and the image and companion digests) and
+    copies them verbatim rather than going through `_persist_challenges`, which always
     re-resolves. Not audited: like `POST /event-definitions`, it creates a
     definition rather than transitioning one (§2.17's asymmetry).
     """
@@ -716,6 +729,7 @@ def clone(db: Session, source: EventDefinition) -> EventDefinition:
             minigame_version_range=source_row.minigame_version_range,
             minigame_version=source_row.minigame_version,
             minigame_image_digest=source_row.minigame_image_digest,
+            minigame_companion_image_digest=source_row.minigame_companion_image_digest,
             minigame_host_label=source_row.minigame_host_label,
             points=source_row.points,
             hint_cost=source_row.hint_cost,

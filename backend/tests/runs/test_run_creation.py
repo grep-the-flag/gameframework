@@ -21,7 +21,13 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.runs import RunStatus
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_event_definition, make_event_run, make_installed_artifact, make_user
+from ..conftest import (
+    make_event_definition,
+    make_event_run,
+    make_installed_artifact,
+    make_minigame_manifest,
+    make_user,
+)
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 
@@ -50,7 +56,7 @@ def _create_publishable_draft(
         db_session,
         artifact_id=minigame_id,
         version="1.0.0",
-        manifest={"id": minigame_id, "version": "1.0.0"},
+        manifest=make_minigame_manifest(minigame_id),
         image_digest="sha256:" + "1" * 64,
     )
     draft = client.post("/api/v1/event-definitions")

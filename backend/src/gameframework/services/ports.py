@@ -13,7 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gameframework.db.models.runs import EventRun
-from gameframework.db.models.runtime import MinigameInstance, MinigamePort, PortSource
+from gameframework.db.models.runtime import (
+    MinigameInstance,
+    MinigamePort,
+    PortContainer,
+    PortSource,
+)
 
 
 class PortRangeTooSmallError(Exception):
@@ -50,11 +55,12 @@ def _live_host_ports(db: Session) -> set[int]:
 def plan_allocations(
     db: Session,
     run: EventRun,
-    tcp_ports_by_minigame_id: dict[str, list[int]],
+    tcp_ports_by_minigame_id: dict[str, dict[int, PortContainer]],
     port_range: tuple[int, int],
-) -> list[tuple[str, int]]:
-    """The ordered list of `(minigame_id, container_port)` pairs that still
-    need a *new* host port for `run` — every declared container port that
+) -> list[tuple[str, int, PortContainer]]:
+    """The ordered list of `(minigame_id, container_port, container)` triples
+    that still need a *new* host port for `run` — every declared container
+    port, of either container of a two-container minigame, that
     has no `minigame_port` row yet, for a minigame that either has no
     `minigame_instance` row yet (the first preflight) or already does (a
     reconcile). A pair already backed by a row — `allocated` or `override`
@@ -78,7 +84,7 @@ def plan_allocations(
     range_start, range_end = port_range
     range_size = range_end - range_start + 1
 
-    to_allocate: list[tuple[str, int]] = []
+    to_allocate: list[tuple[str, int, PortContainer]] = []
     for minigame_id in sorted(tcp_ports_by_minigame_id):
         instance = db.execute(
             select(MinigameInstance).where(
@@ -97,9 +103,9 @@ def plan_allocations(
                 .scalars()
                 .all()
             )
-        for container_port in sorted(tcp_ports_by_minigame_id[minigame_id]):
+        for container_port, container in sorted(tcp_ports_by_minigame_id[minigame_id].items()):
             if container_port not in existing_ports:
-                to_allocate.append((minigame_id, container_port))
+                to_allocate.append((minigame_id, container_port, container))
 
     needed = len(occupied) + len(to_allocate)
     if needed > range_size:
@@ -110,24 +116,25 @@ def plan_allocations(
 def apply_allocations(
     db: Session,
     instances_by_minigame_id: dict[str, MinigameInstance],
-    plan: list[tuple[str, int]],
+    plan: list[tuple[str, int, PortContainer]],
     port_range: tuple[int, int],
 ) -> None:
-    """Writes one `minigame_port` row per `(minigame_id, container_port)`
-    pair in `plan`, in order, each getting the next unoccupied host port
+    """Writes one `minigame_port` row per `(minigame_id, container_port,
+    container)` triple in `plan`, in order, each getting the next unoccupied host port
     in `port_range` — ascending, skipping what `plan_allocations` already
     found occupied and what this same call has just taken.
     """
     occupied = _live_host_ports(db)
     range_start, _range_end = port_range
     candidate = range_start
-    for minigame_id, container_port in plan:
+    for minigame_id, container_port, container in plan:
         while candidate in occupied:
             candidate += 1
         db.add(
             MinigamePort(
                 minigame_instance_id=instances_by_minigame_id[minigame_id].id,
                 container_port=container_port,
+                container=container,
                 host_port=candidate,
                 source=PortSource.allocated,
             )

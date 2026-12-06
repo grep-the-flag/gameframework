@@ -35,7 +35,7 @@ it, and pre-release versions never satisfy any range.
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 from gameframework_sdk.validation import validate_event, validate_minigame
@@ -49,6 +49,7 @@ __all__ = [
     "DropinManifestError",
     "RefreshReport",
     "refresh_dropin",
+    "Pin",
     "StoreResolver",
     "PinnedResolver",
 ]
@@ -76,17 +77,27 @@ class DropinManifestError(Exception):
     """
 
 
+class Pin(NamedTuple):
+    """What one resolution pins (data-model.md §3.5): the version, the main
+    image's digest and — for a two-container minigame — the companion's
+    (`None` for a single-container one)."""
+
+    version: str
+    image_digest: str
+    companion_image_digest: str | None
+
+
 @dataclass
 class RefreshReport:
     installed: list[str] = field(default_factory=list[str])
     errors: list[str] = field(default_factory=list[str])
 
 
-def _extract_digest(image: str, artifact_id: str) -> str:
+def _extract_digest(image: str, artifact_id: str, field: str = "image") -> str:
     match = _DIGEST_RE.search(image)
     if match is None:
         raise DropinManifestError(
-            f"minigame '{artifact_id}': image '{image}' carries no digest — "
+            f"minigame '{artifact_id}': {field} '{image}' carries no digest — "
             "a drop-in image reference must be digest-pinned (…@sha256:… or …@sha512:…)"
         )
     return match.group(1)
@@ -126,8 +137,13 @@ def _install_one(db: Session, subdir: Path) -> str:
     version = manifest["version"]
 
     image_digest = None
+    companion_image_digest = None
     if artifact_type is ArtifactType.minigame:
         image_digest = _extract_digest(manifest["image"], artifact_id)
+        if "companion" in manifest:
+            companion_image_digest = _extract_digest(
+                manifest["companion"]["image"], artifact_id, field="companion image"
+            )
 
     existing = db.execute(
         select(InstalledArtifact).where(
@@ -140,6 +156,7 @@ def _install_one(db: Session, subdir: Path) -> str:
     if existing is not None:
         existing.manifest = manifest
         existing.image_digest = image_digest
+        existing.companion_image_digest = companion_image_digest
         existing.source = str(subdir)
         existing.verified = False
     else:
@@ -150,6 +167,7 @@ def _install_one(db: Session, subdir: Path) -> str:
                 version=version,
                 manifest=manifest,
                 image_digest=image_digest,
+                companion_image_digest=companion_image_digest,
                 verified=False,
                 source=str(subdir),
             )
@@ -258,18 +276,19 @@ class PinnedResolver:
     the range already did its job at the first resolution, and applying it
     a second time is exactly the bug this class exists to prevent.
 
-    `pins` maps `minigame_id -> (version, image_digest)` — the pair the
-    first pass recorded (data-model.md §3.5: `minigame_version`,
-    `minigame_image_digest`). A pin resolves only when the store still
-    holds a row matching *both*: a version absent from the store, or a
-    version present under a different digest (the drop-in was replaced
-    under the same version number), each fail the same way — the pin has
-    left the store — rather than silently serving a manifest nothing
-    pinned at the digest this definition was validated against.
+    `pins` maps `minigame_id -> Pin` — what the first pass recorded
+    (data-model.md §3.5: `minigame_version`, `minigame_image_digest`,
+    `minigame_companion_image_digest`). A pin resolves only when the store
+    still holds a row matching *all* of it: a version absent from the store, or a
+    version present under a different digest — either image's — (the
+    drop-in was replaced under the same version number), each fail the
+    same way — the pin has left the store — rather than silently serving a
+    manifest nothing pinned at the digest this definition was validated
+    against.
     """
 
     db: Session
-    pins: dict[str, tuple[str, str]]
+    pins: dict[str, Pin]
 
     def resolve_row(self, minigame_id: str, version_range: str) -> InstalledArtifact | None:
         """The winning row itself — see `StoreResolver.resolve_row` above
@@ -279,13 +298,13 @@ class PinnedResolver:
         pin = self.pins.get(minigame_id)
         if pin is None:
             return None
-        version, image_digest = pin
         return self.db.execute(
             select(InstalledArtifact).where(
                 InstalledArtifact.type == ArtifactType.minigame,
                 InstalledArtifact.artifact_id == minigame_id,
-                InstalledArtifact.version == version,
-                InstalledArtifact.image_digest == image_digest,
+                InstalledArtifact.version == pin.version,
+                InstalledArtifact.image_digest == pin.image_digest,
+                InstalledArtifact.companion_image_digest == pin.companion_image_digest,
             )
         ).scalar_one_or_none()
 

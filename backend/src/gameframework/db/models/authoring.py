@@ -93,6 +93,7 @@ class Challenge(Base):
     minigame_version_range: Mapped[str]
     minigame_version: Mapped[str]
     minigame_image_digest: Mapped[str]
+    minigame_companion_image_digest: Mapped[str | None]
     minigame_host_label: Mapped[str]
     points: Mapped[int]
     hint_cost: Mapped[int]

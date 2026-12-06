@@ -1,5 +1,7 @@
-"""One test per entry in data-model.md §6's database-enforced list (40
-entries — see the Step 3 report for how they were counted). Each test names
+"""One test per entry in data-model.md §6's database-enforced list (41
+entries — see the Step 3 report for how they were counted — plus a 42nd
+test, the `minigame_port.container` default, which binds §3.16 rather
+than a §6 entry). Each test names
 the exact constraint it expects to violate via `psycopg`'s `diag
 .constraint_name`, because "some IntegrityError occurred" would also pass
 against the wrong constraint. Partial indexes additionally prove the
@@ -20,7 +22,7 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -45,7 +47,7 @@ from gameframework.db.models.play import (
     VaultEntry,
 )
 from gameframework.db.models.runs import EventParticipation, RunStatus
-from gameframework.db.models.runtime import MinigamePort, PortSource
+from gameframework.db.models.runtime import MinigamePort, PortContainer, PortSource
 
 from ..conftest import (
     make_blocked_address,
@@ -473,6 +475,30 @@ def test_minigame_instance_run_hostname_unique(db_session: Session) -> None:
     db_session.rollback()
 
 
+def test_minigame_instance_companion_image_pair_check(db_session: Session) -> None:
+    """§6: `companion_image_ref` and
+    `companion_image_digest` are null together or set together. Both
+    accepted combinations and each half alone are exercised — a CHECK that
+    only refused one direction would pass either half-alone case by itself.
+    """
+    make_minigame_instance(db_session)
+    make_minigame_instance(
+        db_session,
+        companion_image_ref="registry/demo-companion:1.0.0",
+        companion_image_digest="sha256:" + "2" * 64,
+    )
+
+    with pytest.raises(IntegrityError) as exc_info:
+        make_minigame_instance(db_session, companion_image_ref="registry/demo-companion:1.0.0")
+    _assert_violates(exc_info, "ck_minigame_instance_companion_image_pair")
+    db_session.rollback()
+
+    with pytest.raises(IntegrityError) as exc_info:
+        make_minigame_instance(db_session, companion_image_digest="sha256:" + "2" * 64)
+    _assert_violates(exc_info, "ck_minigame_instance_companion_image_pair")
+    db_session.rollback()
+
+
 def test_minigame_port_host_port_live_partial_unique(db_session: Session) -> None:
     """§6 line 898. Installation-wide, not per-instance: uses two different
     instances with two different container_ports (so the OTHER unique
@@ -590,6 +616,35 @@ def test_minigame_port_host_port_range_check(db_session: Session) -> None:
         make_minigame_port(db_session, instance, container_port=31, host_port=65536)
     _assert_violates(exc_info, "ck_minigame_port_host_port_range")
     db_session.rollback()
+
+
+def test_minigame_port_container_defaults_to_main(db_session: Session) -> None:
+    """§3.16: `container` is `main` unless the row says otherwise. The row is
+    inserted by SQL that names no `container` column, so the default under
+    test is the database's own and not one the ORM would have supplied; a
+    companion row is accepted beside it.
+    """
+    instance = make_minigame_instance(db_session)
+    db_session.execute(
+        text(
+            "INSERT INTO minigame_port "
+            "(id, minigame_instance_id, container_port, host_port, source) "
+            "VALUES (:id, :instance, 22, 9200, 'allocated')"
+        ),
+        {"id": uuid.uuid4(), "instance": instance.id},
+    )
+    db_session.commit()
+
+    stored = db_session.execute(
+        select(MinigamePort).where(MinigamePort.minigame_instance_id == instance.id)
+    ).scalar_one()
+    assert stored.container == PortContainer.main
+
+    companion = make_minigame_port(
+        db_session, instance, container_port=2222, host_port=9201, container=PortContainer.companion
+    )
+    db_session.refresh(companion)
+    assert companion.container == PortContainer.companion
 
 
 def test_rating_stars_range_check(db_session: Session) -> None:

@@ -22,5 +22,13 @@ def main() -> None:
     # `proxy_headers=False`: the audited peer is the socket peer, never a forwarded address.
     # The daemon is reached through the environment's `DOCKER_HOST`, or the default socket, and
     # not before a command needs it: the agent starts without it (contract §7).
-    driver = DockerDriver(docker.from_env, peers=Peers("", "", ""))  # RED SCAFFOLDING
+    driver = DockerDriver(
+        docker.from_env,
+        peers=Peers(
+            worker=settings.peer_worker,
+            ingress=settings.peer_ingress,
+            proxy=settings.peer_proxy,
+        ),
+        settle_seconds=settings.settle_seconds,
+    )
     uvicorn.run(create_app(settings, driver=driver), host=settings.listen_host, proxy_headers=False)

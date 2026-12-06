@@ -42,6 +42,11 @@ class ProblemError(Exception):
         self.headers = headers
 
 
+# The members RFC 9457 and this agent's own convention give every body (§7). An extension member
+# may not take one of these names: it would replace the member it shares a name with.
+RESERVED_MEMBERS = frozenset({"type", "title", "status", "code", "detail"})
+
+
 def problem_response(
     *,
     status: int,
@@ -58,6 +63,13 @@ def problem_response(
     }
     if detail is not None:
         body["detail"] = detail
+    if extensions:
+        # Defended where the members merge, with a raise and never an `assert`: `python -O`
+        # strips an assert, and a key that replaced `status` would serve 409 as "paused".
+        collisions = RESERVED_MEMBERS & extensions.keys()
+        if collisions:
+            raise ValueError(f"extension members may not be named {sorted(collisions)}")
+        body.update(extensions)
     return JSONResponse(
         status_code=status,
         content=body,
@@ -68,7 +80,13 @@ def problem_response(
 
 async def problem_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ProblemError)
-    return problem_response(status=exc.status, code=exc.code, detail=exc.detail)
+    return problem_response(
+        status=exc.status,
+        code=exc.code,
+        detail=exc.detail,
+        headers=exc.headers,
+        extensions=exc.extensions,
+    )
 
 
 def _field(location: tuple[Any, ...]) -> str:

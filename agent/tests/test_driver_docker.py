@@ -550,7 +550,9 @@ def test_a_network_holds_exactly_its_members_and_the_agent_is_on_none(
     # names (contract §3.3). A member beyond those is the agent, or anyone else.
     network = _held(_instance_networks(docker_client, deployed[name].instance_id), kind)
     expected = {_handle(BODIES[name], role) for role in NETWORKS[name][kind]}
-    assert _members(network) == expected | {stand_ins.name(PEER_OF[kind])}
+    # The game network has no peer: it is the two containers of one game and nothing else.
+    peers = {stand_ins.name(PEER_OF[kind])} if kind in PEER_OF else set()
+    assert _members(network) == expected | peers
 
 
 @pytest.mark.parametrize(("name", "role"), CONTAINERS)
@@ -1319,6 +1321,31 @@ def test_a_peer_that_is_not_running_is_peer_unavailable_and_leaves_nothing(
         assert "create" in actions, name
         assert "destroy" in actions, name
     label: Filters = {"label": f"gf.instance={instance_id}"}
+    assert docker_client.containers.list(all=True, filters=label) == []
+    assert docker_client.networks.list(filters=label) == []
+
+
+def test_a_peer_that_does_not_exist_is_peer_unavailable_and_leaves_nothing(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+) -> None:
+    # A name in the configuration that no container bears: the same refusal as a peer that is
+    # down, and the same rollback.
+    body = _pair_body(fixture_images)
+    made.append(body["instance_id"])
+    nobody = Peers(
+        worker=f"gf-test-nobody-{uuid.uuid4().hex[:8]}",
+        ingress=stand_ins.peers.ingress,
+        proxy=stand_ins.peers.proxy,
+    )
+    driver = DockerDriver(lambda: docker_client, peers=nobody, settle_seconds=0.5)
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(driver.execute("deploy_instance", _request(body)))
+    assert (refused.value.status, refused.value.code) == (503, "peer_unavailable")
+    assert nobody.worker in (refused.value.detail or "")
+    label: Filters = {"label": f"gf.instance={body['instance_id']}"}
     assert docker_client.containers.list(all=True, filters=label) == []
     assert docker_client.networks.list(filters=label) == []
 

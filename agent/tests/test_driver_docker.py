@@ -2419,3 +2419,63 @@ def test_a_service_without_a_healthcheck_or_a_container_is_observed_as_such(
         "none",
     )
     assert services.proxy.configured_entrypoints == []
+
+
+# --- the bolt and a search domain ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("name", "role"), CONTAINERS)
+def test_every_container_is_given_no_search_domain(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
+) -> None:
+    # The daemon hands a container the search domain of the host it runs on. Under the bolt the
+    # embedded resolver answers SERVFAIL for `<alias>.<search domain>` and the resolver stops there
+    # instead of asking for the bare alias: a runner on a cloud network lost every peer's name that
+    # way. The one domain Docker documents as "none" is `.`.
+    assert _host_config(docker_client, deployed[name], role)["DnsSearch"] == ["."]
+
+
+def test_a_search_domain_breaks_a_bare_alias_under_the_bolt_and_the_dot_domain_mends_it(
+    docker_client: DockerClient,
+) -> None:
+    # The condition CI had and a Mac does not, made on purpose: the same lookup, the same bolt, a
+    # search domain and then none. It is the mechanism, not the driver, and it is what the test
+    # above is about.
+    ensure_present(docker_client, PYTHON_IMAGE)
+    suffix = uuid.uuid4().hex[:8]
+    network = docker_client.networks.create(f"gf-test-search-{suffix}", internal=True)
+    peer = docker_client.containers.run(
+        PYTHON_IMAGE,
+        ["sleep", "60"],
+        detach=True,
+        network=network.name,
+        name=f"gf-test-sp-{suffix}",
+    )
+    network.disconnect(peer)
+    network.connect(peer, aliases=["companion"])
+
+    def lookup(search: list[str]) -> tuple[int, str]:
+        probe = docker_client.containers.run(
+            PYTHON_IMAGE,
+            ["nslookup", "-timeout=3", "companion"],
+            detach=True,
+            network=network.name,
+            dns=["127.0.0.1"],
+            dns_search=search,
+        )
+        try:
+            code = probe.wait()["StatusCode"]
+            return code, probe.logs().decode()
+        finally:
+            probe.remove(force=True, v=True)
+
+    try:
+        code, output = lookup(["xx.internal.cloudapp.net"])
+        assert code != 0
+        assert "SERVFAIL" in output
+        code, output = lookup(["."])
+        assert code == 0, output
+        assert "Name:\tcompanion" in output
+    finally:
+        peer.remove(force=True, v=True)
+        network.remove()

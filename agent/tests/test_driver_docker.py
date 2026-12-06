@@ -698,9 +698,15 @@ def test_no_credential_is_in_the_containers_configured_environment(
 def test_no_credential_is_in_the_environment_of_the_running_process(
     docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
 ) -> None:
-    # The first process of the container, read as the user it runs as.
+    # Every process environment the exec's user can read, and not the first process alone: the
+    # nginx image's master rewrites its own environment block as its process title, so PID 1 of
+    # that container reads as `nginx -g daemon off;`. The reading shell's own environment is
+    # always among them, which is what proves the read returned environments at all.
     code, output = _exec(
-        _get_container(docker_client, deployed[name].handle(role)), "cat", "/proc/1/environ"
+        _get_container(docker_client, deployed[name].handle(role)),
+        "sh",
+        "-c",
+        "cat /proc/[0-9]*/environ 2>/dev/null; true",
     )
     assert code == 0, output
     assert "PATH=" in output

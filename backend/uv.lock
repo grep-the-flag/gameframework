@@ -268,7 +268,7 @@ requires-dist = [
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "fastapi", specifier = ">=0.115" },
-    { name = "gameframework-sdk", git = "https://github.com/grep-the-flag/gameframework-sdk.git?rev=v0.0.2" },
+    { name = "gameframework-sdk", git = "https://github.com/grep-the-flag/gameframework-sdk.git?rev=v0.0.3" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.4" },
     { name = "pydantic-settings", specifier = ">=2.15.0" },
@@ -289,8 +289,8 @@ dev = [
 
 [[package]]
 name = "gameframework-sdk"
-version = "0.0.2"
-source = { git = "https://github.com/grep-the-flag/gameframework-sdk.git?rev=v0.0.2#20530e43ee5b73dab4f1861895ad7078cba13c41" }
+version = "0.0.3"
+source = { git = "https://github.com/grep-the-flag/gameframework-sdk.git?rev=v0.0.3#9613b3fb8aea472a131f0dbc07b3d81bd5468309" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pyyaml" },

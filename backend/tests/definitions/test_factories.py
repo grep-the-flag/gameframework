@@ -23,7 +23,12 @@ from gameframework.services.definitions import (
     validate_definition,
 )
 
-from ..conftest import make_challenge, make_event_definition, make_installed_artifact
+from ..conftest import (
+    make_challenge,
+    make_event_definition,
+    make_installed_artifact,
+    make_minigame_manifest,
+)
 
 VALID_RANGE = ">=1.0,<2.0"
 VALID_HINT_CAP = 10
@@ -40,7 +45,7 @@ def _installed_minigame(db: Session, minigame_id: str = "demo-minigame") -> None
         db,
         artifact_id=minigame_id,
         version="1.0.0",
-        manifest={"id": minigame_id, "version": "1.0.0"},
+        manifest=make_minigame_manifest(minigame_id),
         image_digest="sha256:" + "0" * 64,
     )
 

@@ -39,7 +39,13 @@ from gameframework.db.models.infrastructure import InstalledArtifact
 from gameframework.services.fetch import FetchError
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_event_definition, make_installed_artifact, make_user
+from ..conftest import (
+    make_companion_block,
+    make_event_definition,
+    make_installed_artifact,
+    make_minigame_manifest,
+    make_user,
+)
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 
@@ -94,25 +100,25 @@ def test_import_persists_slugs_language_maps_challenges_dependencies_and_reward_
         db_session,
         artifact_id="mini-a",
         version="1.0.0",
-        manifest={
-            "id": "mini-a",
-            "version": "1.0.0",
-            "rewards": {"produces": [{"name": "cred", "type": "password"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-a", rewards={"produces": [{"name": "cred", "type": "password"}]}
+        ),
         image_digest="sha256:" + "a" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-b",
         version="1.0.0",
-        manifest={"id": "mini-b", "version": "1.0.0", "rewards": {"consumes": [{"name": "cred"}]}},
+        manifest=make_minigame_manifest(
+            "mini-b", rewards={"consumes": [{"name": "cred", "type": "password"}]}
+        ),
         image_digest="sha256:" + "b" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-c",
         version="1.0.0",
-        manifest={"id": "mini-c", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-c"),
         image_digest="sha256:" + "c" * 64,
     )
 
@@ -227,7 +233,7 @@ def test_import_derives_language_default_alphabetically_when_name_has_no_english
         db_session,
         artifact_id="mini-x",
         version="1.0.0",
-        manifest={"id": "mini-x", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-x"),
         image_digest="sha256:" + "x" * 64,
     )
     document = _base_document(
@@ -291,7 +297,7 @@ def test_import_via_url_calls_fetch_hardened_and_persists_the_stripped_source(
         db_session,
         artifact_id="mini-x",
         version="1.0.0",
-        manifest={"id": "mini-x", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-x"),
         image_digest="sha256:" + "x" * 64,
     )
     document = _base_document(
@@ -406,7 +412,7 @@ def test_refused_import_does_not_roll_back_a_prior_committed_artifact(
         db_session,
         artifact_id="mini-survivor",
         version="1.0.0",
-        manifest={"id": "mini-survivor", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-survivor"),
         image_digest="sha256:" + "s" * 64,
     )
 
@@ -468,14 +474,14 @@ def test_import_rejects_explicit_dependency_cycle(client: TestClient, db_session
         db_session,
         artifact_id="mini-p",
         version="1.0.0",
-        manifest={"id": "mini-p", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-p"),
         image_digest="sha256:" + "p" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-q",
         version="1.0.0",
-        manifest={"id": "mini-q", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-q"),
         image_digest="sha256:" + "q" * 64,
     )
     document = _base_document(
@@ -521,28 +527,26 @@ def test_import_rejects_reward_derived_dependency_cycle(
         db_session,
         artifact_id="mini-a",
         version="1.0.0",
-        manifest={
-            "id": "mini-a",
-            "version": "1.0.0",
-            "rewards": {
+        manifest=make_minigame_manifest(
+            "mini-a",
+            rewards={
                 "produces": [{"name": "reward_y", "type": "token"}],
                 "consumes": [{"name": "reward_x", "type": "token"}],
             },
-        },
+        ),
         image_digest="sha256:" + "1" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-b",
         version="1.0.0",
-        manifest={
-            "id": "mini-b",
-            "version": "1.0.0",
-            "rewards": {
+        manifest=make_minigame_manifest(
+            "mini-b",
+            rewards={
                 "produces": [{"name": "reward_x", "type": "token"}],
                 "consumes": [{"name": "reward_y", "type": "token"}],
             },
-        },
+        ),
         image_digest="sha256:" + "2" * 64,
     )
     document = _base_document(
@@ -592,29 +596,25 @@ def test_import_rejects_mixed_dependency_cycle(client: TestClient, db_session: S
         db_session,
         artifact_id="mini-a",
         version="1.0.0",
-        manifest={
-            "id": "mini-a",
-            "version": "1.0.0",
-            "rewards": {"produces": [{"name": "reward_z", "type": "token"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-a", rewards={"produces": [{"name": "reward_z", "type": "token"}]}
+        ),
         image_digest="sha256:" + "3" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-b",
         version="1.0.0",
-        manifest={
-            "id": "mini-b",
-            "version": "1.0.0",
-            "rewards": {"consumes": [{"name": "reward_z", "type": "token"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-b", rewards={"consumes": [{"name": "reward_z", "type": "token"}]}
+        ),
         image_digest="sha256:" + "4" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-c",
         version="1.0.0",
-        manifest={"id": "mini-c", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-c"),
         image_digest="sha256:" + "5" * 64,
     )
     document = _base_document(
@@ -667,11 +667,9 @@ def test_import_rejects_consumed_reward_nothing_produces(
         db_session,
         artifact_id="mini-lonely",
         version="1.0.0",
-        manifest={
-            "id": "mini-lonely",
-            "version": "1.0.0",
-            "rewards": {"consumes": [{"name": "ghost_reward", "type": "token"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-lonely", rewards={"consumes": [{"name": "ghost_reward", "type": "token"}]}
+        ),
         image_digest="sha256:" + "6" * 64,
     )
     document = _base_document(
@@ -735,11 +733,12 @@ def test_import_rejects_tcp_port_challenge_missing_placeholder_in_one_language(
         db_session,
         artifact_id="mini-ssh",
         version="1.0.0",
-        manifest={
-            "id": "mini-ssh",
-            "version": "1.0.0",
-            "tcp_ports": [{"port": 22, "protocol": "tcp"}],
-        },
+        manifest=make_minigame_manifest(
+            "mini-ssh",
+            tcp_ports=[{"port": 22, "protocol": "tcp"}],
+            solve_mode="flag",
+            rewards={"produces": [{"name": "flag", "type": "token"}]},
+        ),
         image_digest="sha256:" + "7" * 64,
     )
     document = _base_document(
@@ -754,6 +753,7 @@ def test_import_rejects_tcp_port_challenge_missing_placeholder_in_one_language(
                 },
                 "minigame": {"id": "mini-ssh", "version": ">=1.0,<2.0"},
                 "points": 10,
+                "rewards": {"produces": [{"name": "flag", "type": "token"}]},
             }
         ]
     )
@@ -782,7 +782,7 @@ def test_import_then_publish_after_newer_version_installed_still_reads_the_pinne
         db_session,
         artifact_id="dual-game",
         version="1.0.0",
-        manifest={"id": "dual-game", "version": "1.0.0"},
+        manifest=make_minigame_manifest("dual-game"),
         image_digest="sha256:" + "1" * 64,
     )
     document = _base_document(
@@ -806,7 +806,7 @@ def test_import_then_publish_after_newer_version_installed_still_reads_the_pinne
         db_session,
         artifact_id="dual-game",
         version="1.5.0",
-        manifest={"id": "dual-game", "version": "1.5.0"},
+        manifest=make_minigame_manifest("dual-game", "1.5.0"),
         image_digest="sha256:" + "5" * 64,
     )
 
@@ -828,7 +828,7 @@ def test_dry_run_on_a_valid_definition_reports_no_errors(
         db_session,
         artifact_id="mini-dry",
         version="1.0.0",
-        manifest={"id": "mini-dry", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-dry"),
         image_digest="sha256:" + "d" * 64,
     )
     document = _base_document(
@@ -865,7 +865,7 @@ def test_dry_run_reports_the_same_error_import_would_when_a_pin_leaves_the_store
         db_session,
         artifact_id="mini-vanish",
         version="1.0.0",
-        manifest={"id": "mini-vanish", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-vanish"),
         image_digest="sha256:" + "e" * 64,
     )
     document = _base_document(
@@ -890,3 +890,108 @@ def test_dry_run_reports_the_same_error_import_would_when_a_pin_leaves_the_store
     assert response.status_code == 200, response.text
     errors = response.json()["errors"]
     assert any("mini-vanish" in error and "does not resolve" in error for error in errors)
+
+
+def test_import_pins_both_digests_of_a_two_container_minigame(
+    client: TestClient, db_session: Session
+) -> None:
+    """data-model.md §3.5: `minigame_companion_image_digest` is pinned beside
+    `minigame_image_digest` at import, from the same resolution — null for a
+    single-container minigame referenced in the same document. The two
+    digests differ so a pin read from the wrong column fails."""
+    main_digest = "sha256:" + "d" * 64
+    companion_digest = "sha256:" + "e" * 64
+    _login_as_admin(client, db_session)
+    make_installed_artifact(
+        db_session,
+        artifact_id="mini-duo",
+        version="1.0.0",
+        manifest=make_minigame_manifest(
+            "mini-duo", companion=make_companion_block("mini-duo", companion_digest)
+        ),
+        image_digest=main_digest,
+        companion_image_digest=companion_digest,
+    )
+    make_installed_artifact(
+        db_session,
+        artifact_id="mini-solo",
+        version="1.0.0",
+        manifest=make_minigame_manifest("mini-solo"),
+        image_digest="sha256:" + "f" * 64,
+    )
+    document = _base_document(
+        challenges=[
+            {
+                "id": "chal-duo",
+                "order": 1,
+                "title": {"en": "Duo"},
+                "text": {"en": "Duo text"},
+                "minigame": {"id": "mini-duo", "version": ">=1.0,<2.0"},
+                "points": 10,
+            },
+            {
+                "id": "chal-solo",
+                "order": 2,
+                "title": {"en": "Solo"},
+                "text": {"en": "Solo text"},
+                "minigame": {"id": "mini-solo", "version": ">=1.0,<2.0"},
+                "points": 10,
+            },
+        ]
+    )
+
+    response = _import(client, document)
+
+    assert response.status_code == 201, response.text
+    challenges = {
+        c.slug: c
+        for c in db_session.execute(
+            select(Challenge).where(
+                Challenge.event_definition_id == uuid.UUID(str(response.json()["id"]))
+            )
+        )
+        .scalars()
+        .all()
+    }
+    assert challenges["chal-duo"].minigame_image_digest == main_digest
+    assert challenges["chal-duo"].minigame_companion_image_digest == companion_digest
+    assert challenges["chal-solo"].minigame_companion_image_digest is None
+
+
+def test_import_refuses_a_two_container_row_that_carries_no_companion_digest(
+    client: TestClient, db_session: Session
+) -> None:
+    """The mirror of the main image's own guard: an installed row whose
+    manifest declares a `companion` but holds no pinned companion digest is
+    a data-integrity fault, answered as "does not resolve" at import rather
+    than recorded as a null pin the preflight would turn into a half-set
+    `companion_image_*` pair."""
+    _login_as_admin(client, db_session)
+    make_installed_artifact(
+        db_session,
+        artifact_id="mini-undigested",
+        version="1.0.0",
+        manifest=make_minigame_manifest(
+            "mini-undigested",
+            companion=make_companion_block("mini-undigested", "sha256:" + "e" * 64),
+        ),
+        image_digest="sha256:" + "d" * 64,
+    )
+    document = _base_document(
+        challenges=[
+            {
+                "id": "chal-a",
+                "order": 1,
+                "title": {"en": "A"},
+                "text": {"en": "A text"},
+                "minigame": {"id": "mini-undigested", "version": ">=1.0,<2.0"},
+                "points": 10,
+            }
+        ]
+    )
+
+    response = _import(client, document)
+
+    assert response.status_code == 422, response.text
+    assert any("mini-undigested" in error for error in response.json()["errors"])
+    assert db_session.execute(select(EventDefinition)).scalars().all() == []

@@ -10,7 +10,7 @@ rule and prove nothing about which one the class implements.
 
 from sqlalchemy.orm import Session
 
-from gameframework.services.artifacts import PinnedResolver, StoreResolver
+from gameframework.services.artifacts import Pin, PinnedResolver, StoreResolver
 
 from ..conftest import make_installed_artifact
 
@@ -97,7 +97,7 @@ def test_pinned_resolver_returns_the_pin_even_after_a_newer_satisfying_version_i
         image_digest=_DIGEST,
     )
 
-    resolver = PinnedResolver(db_session, pins={"demo-minigame": ("1.2.0", _DIGEST)})
+    resolver = PinnedResolver(db_session, pins={"demo-minigame": Pin("1.2.0", _DIGEST, None)})
     before = resolver.resolve("demo-minigame", ">=1.0,<2.0")
 
     make_installed_artifact(
@@ -127,7 +127,7 @@ def test_pinned_resolver_returns_none_when_the_pin_has_left_the_store(db_session
         image_digest=_DIGEST,
     )
 
-    resolver = PinnedResolver(db_session, pins={"demo-minigame": ("1.2.0", _DIGEST)})
+    resolver = PinnedResolver(db_session, pins={"demo-minigame": Pin("1.2.0", _DIGEST, None)})
 
     assert resolver.resolve("demo-minigame", ">=1.0,<2.0") is None
 
@@ -149,7 +149,7 @@ def test_pinned_resolver_returns_none_when_the_version_matches_but_the_digest_do
         image_digest=other_digest,
     )
 
-    resolver = PinnedResolver(db_session, pins={"demo-minigame": ("1.2.0", _DIGEST)})
+    resolver = PinnedResolver(db_session, pins={"demo-minigame": Pin("1.2.0", _DIGEST, None)})
 
     assert resolver.resolve("demo-minigame", ">=1.0,<2.0") is None
 

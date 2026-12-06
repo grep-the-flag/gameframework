@@ -76,6 +76,7 @@ class InstalledArtifact(Base):
     version: Mapped[str]
     manifest: Mapped[dict[str, Any]]
     image_digest: Mapped[str | None]
+    companion_image_digest: Mapped[str | None]
     verified: Mapped[bool]
     source: Mapped[str | None]
     installed_at: Mapped[datetime] = mapped_column(server_default=func.now())

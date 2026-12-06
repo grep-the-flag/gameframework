@@ -27,6 +27,7 @@ from gameframework.services.passwords import hash_password
 from ..conftest import (
     make_event_run,
     make_installed_artifact,
+    make_minigame_manifest,
     make_participation,
     make_team,
     make_user,
@@ -69,11 +70,7 @@ def _install_minigame(db_session: Session, *, minigame_id: str, digest_char: str
         db_session,
         artifact_id=minigame_id,
         version="1.0.0",
-        manifest={
-            "id": minigame_id,
-            "version": "1.0.0",
-            "image": f"ghcr.io/org/{minigame_id}@{digest}",
-        },
+        manifest=make_minigame_manifest(minigame_id, image=f"ghcr.io/org/{minigame_id}@{digest}"),
         image_digest=digest,
     )
 

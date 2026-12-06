@@ -26,7 +26,7 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.infrastructure import InstalledArtifact
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_installed_artifact, make_user
+from ..conftest import make_installed_artifact, make_minigame_manifest, make_user
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 
@@ -72,7 +72,7 @@ def _create_publishable_draft(
         db_session,
         artifact_id=minigame_id,
         version="1.0.0",
-        manifest={"id": minigame_id, "version": "1.0.0"},
+        manifest=make_minigame_manifest(minigame_id),
         image_digest=_digest(),
     )
     draft = _create_draft(client)
@@ -131,22 +131,18 @@ def _publish_wired_pair(client: TestClient, db_session: Session, tag: str) -> di
         db_session,
         artifact_id=minigame_a,
         version="1.0.0",
-        manifest={
-            "id": minigame_a,
-            "version": "1.0.0",
-            "rewards": {"produces": [{"name": "loot", "type": "password"}]},
-        },
+        manifest=make_minigame_manifest(
+            minigame_a, rewards={"produces": [{"name": "loot", "type": "password"}]}
+        ),
         image_digest=_digest(),
     )
     make_installed_artifact(
         db_session,
         artifact_id=minigame_b,
         version="1.0.0",
-        manifest={
-            "id": minigame_b,
-            "version": "1.0.0",
-            "rewards": {"consumes": [{"name": "loot"}]},
-        },
+        manifest=make_minigame_manifest(
+            minigame_b, rewards={"consumes": [{"name": "loot", "type": "password"}]}
+        ),
         image_digest=_digest(),
     )
     draft = _create_draft(client)
@@ -457,7 +453,7 @@ def test_whitelist_text_edit_with_mangled_placeholder_in_one_language_is_refused
         db_session,
         artifact_id="mini-mangle",
         version="1.0.0",
-        manifest={"id": "mini-mangle", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-mangle"),
         image_digest=_digest(),
     )
     draft = _create_draft(client)
@@ -523,7 +519,7 @@ def test_whitelist_text_edit_validates_against_the_pinned_manifest_not_a_newer_o
         db_session,
         artifact_id="mini-pin-vs-store",
         version="1.0.0",
-        manifest={"id": "mini-pin-vs-store", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-pin-vs-store"),
         image_digest=_digest(),
     )
     draft = _create_draft(client)
@@ -550,11 +546,13 @@ def test_whitelist_text_edit_validates_against_the_pinned_manifest_not_a_newer_o
         db_session,
         artifact_id="mini-pin-vs-store",
         version="1.5.0",
-        manifest={
-            "id": "mini-pin-vs-store",
-            "version": "1.5.0",
-            "tcp_ports": [{"port": 2222}],
-        },
+        manifest=make_minigame_manifest(
+            "mini-pin-vs-store",
+            "1.5.0",
+            tcp_ports=[{"port": 2222, "protocol": "tcp"}],
+            solve_mode="flag",
+            rewards={"produces": [{"name": "flag", "type": "token"}]},
+        ),
         image_digest=_digest(),
     )
 
@@ -601,7 +599,7 @@ def test_privacy_notice_md_editable_at_any_non_archived_status_and_bypasses_vali
         db_session,
         artifact_id="mini-privacy",
         version="1.0.0",
-        manifest={"id": "mini-privacy", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-privacy"),
         image_digest=_digest(),
     )
     draft = _create_draft(client)

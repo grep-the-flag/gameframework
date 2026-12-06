@@ -19,6 +19,9 @@ from sqlalchemy.engine import URL, make_url
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
 
+# The last revision of M2 — what an installation upgrades *from*.
+M2_HEAD = "747148e09c2b"
+
 ADMIN_DATABASE_URL = os.environ.get(
     "GF_DATABASE_URL",
     "postgresql+psycopg://gameframework:gameframework@localhost:5432/gameframework",
@@ -29,6 +32,14 @@ def _table_names(database_url: URL) -> set[str]:
     engine = create_engine(database_url)
     try:
         return set(inspect(engine).get_table_names(schema="public"))
+    finally:
+        engine.dispose()
+
+
+def _column_names(database_url: URL, table: str) -> set[str]:
+    engine = create_engine(database_url)
+    try:
+        return {column["name"] for column in inspect(engine).get_columns(table, schema="public")}
     finally:
         engine.dispose()
 
@@ -123,3 +134,131 @@ def test_upgrade_head_is_idempotent(fresh_database_url: URL) -> None:
 
     assert _table_names(fresh_database_url) == first_tables
     assert _enum_type_names(fresh_database_url) == first_enums
+
+
+def test_upgrade_from_the_m2_head_keeps_existing_rows_and_defaults_the_companion_columns(
+    fresh_database_url: URL,
+) -> None:
+    """An installation upgrades with rows in the tables the revision alters.
+    Rows written at the M2 head — one per altered table, each carrying a
+    value the revision must not touch — are single-container rows after the
+    upgrade: no companion anywhere, every published port on the main
+    container (data-model.md §3.5, §3.15, §3.16, §3.26)."""
+    cfg = _alembic_config(fresh_database_url)
+    command.upgrade(cfg, M2_HEAD)
+    ids = {name: uuid.uuid4() for name in ("definition", "run", "instance", "port")}
+
+    engine = create_engine(fresh_database_url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO installed_artifact (id, type, artifact_id, version, manifest, "
+                    "image_digest, verified) VALUES (:id, 'minigame', 'old-game', '1.0.0', "
+                    "'{}', :digest, false)"
+                ),
+                {"id": uuid.uuid4(), "digest": "sha256:" + "a" * 64},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO event_definition (id, slug, source_version, name, story, status, "
+                    "revision, unlock_mode, scoring_mode, language_default, contract_version, "
+                    "gamemaster_enabled, privacy_notice_md) VALUES (:id, 'old', '1.0.0', "
+                    "'{}', '{}', 'published', 1, 'manual', 'casual', 'en', '>=0.1,<1.0', "
+                    "false, 'notice')"
+                ),
+                {"id": ids["definition"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO challenge (id, event_definition_id, slug, order_num, title, text, "
+                    "minigame_id, minigame_version_range, minigame_version, "
+                    "minigame_image_digest, minigame_host_label, points, hint_cost) "
+                    "VALUES (:id, :definition, 'chal', 1, '{}', '{}', 'old-game', "
+                    "'>=1.0,<2.0', '1.0.0', :digest, 'old-game', 10, 0)"
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "definition": ids["definition"],
+                    "digest": "sha256:" + "a" * 64,
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO event_run (id, event_definition_id, definition_revision, status, "
+                    "unlock_mode, scoring_mode, participation_mode, gamemaster_enabled, "
+                    "language_default, grace_period_days, export_state) VALUES (:id, :definition, "
+                    "1, 'created', 'manual', 'casual', 'teams', false, 'en', 7, 'pending')"
+                ),
+                {"id": ids["run"], "definition": ids["definition"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO minigame_instance (id, event_run_id, minigame_id, solve_mode, "
+                    "image_ref, image_digest, health) VALUES (:id, :run, 'old-game', 'flag', "
+                    "'registry/old-game@' || :digest, :digest, 'unknown')"
+                ),
+                {"id": ids["instance"], "run": ids["run"], "digest": "sha256:" + "a" * 64},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO minigame_port (id, minigame_instance_id, container_port, "
+                    "host_port, source) VALUES (:id, :instance, 22, 20000, 'allocated')"
+                ),
+                {"id": ids["port"], "instance": ids["instance"]},
+            )
+
+        command.upgrade(cfg, "head")
+
+        with engine.connect() as conn:
+            artifact = conn.execute(
+                text("SELECT image_digest, companion_image_digest FROM installed_artifact")
+            ).one()
+            challenge = conn.execute(
+                text("SELECT minigame_image_digest, minigame_companion_image_digest FROM challenge")
+            ).one()
+            instance = conn.execute(
+                text(
+                    "SELECT image_digest, companion_image_ref, companion_image_digest, "
+                    "companion_container_ref FROM minigame_instance"
+                )
+            ).one()
+            port = conn.execute(
+                text("SELECT container_port, host_port, container FROM minigame_port")
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert tuple(artifact) == ("sha256:" + "a" * 64, None)
+    assert tuple(challenge) == ("sha256:" + "a" * 64, None)
+    assert tuple(instance) == ("sha256:" + "a" * 64, None, None, None)
+    assert tuple(port) == (22, 20000, "main")
+
+
+def test_downgrade_to_the_m2_head_removes_the_companion_columns_and_the_container_enum(
+    fresh_database_url: URL,
+) -> None:
+    cfg = _alembic_config(fresh_database_url)
+    command.upgrade(cfg, "head")
+    assert "container" in _column_names(fresh_database_url, "minigame_port")
+
+    command.downgrade(cfg, M2_HEAD)
+
+    assert _column_names(fresh_database_url, "minigame_port") == {
+        "id",
+        "minigame_instance_id",
+        "container_port",
+        "host_port",
+        "source",
+        "override_reason",
+        "released_at",
+        "created_at",
+    }
+    assert "companion_image_digest" not in _column_names(fresh_database_url, "installed_artifact")
+    assert "minigame_companion_image_digest" not in _column_names(fresh_database_url, "challenge")
+    assert not {
+        "companion_image_ref",
+        "companion_image_digest",
+        "companion_container_ref",
+    } & _column_names(fresh_database_url, "minigame_instance")
+    assert "minigame_port_container" not in _enum_type_names(fresh_database_url)

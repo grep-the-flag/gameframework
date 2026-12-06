@@ -30,7 +30,13 @@ from gameframework.db.models.infrastructure import InstalledArtifact
 from gameframework.db.models.runs import RunStatus
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_event_run, make_installed_artifact, make_user
+from ..conftest import (
+    make_companion_block,
+    make_event_run,
+    make_installed_artifact,
+    make_minigame_manifest,
+    make_user,
+)
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 
@@ -65,7 +71,7 @@ def _create_publishable_draft(
         db_session,
         artifact_id=minigame_id,
         version="1.0.0",
-        manifest={"id": minigame_id, "version": "1.0.0"},
+        manifest=make_minigame_manifest(minigame_id),
         image_digest=digest,
     )
     draft = _create_draft(client)
@@ -267,29 +273,25 @@ def test_clone_copies_structure_and_pins_into_an_editable_draft_sharing_the_slug
         db_session,
         artifact_id="mini-clone-a",
         version="1.0.0",
-        manifest={
-            "id": "mini-clone-a",
-            "version": "1.0.0",
-            "rewards": {"produces": [{"name": "cred", "type": "password"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-clone-a", rewards={"produces": [{"name": "cred", "type": "password"}]}
+        ),
         image_digest="sha256:" + "7" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-clone-b",
         version="1.0.0",
-        manifest={
-            "id": "mini-clone-b",
-            "version": "1.0.0",
-            "rewards": {"consumes": [{"name": "cred"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-clone-b", rewards={"consumes": [{"name": "cred", "type": "password"}]}
+        ),
         image_digest="sha256:" + "8" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-clone-c",
         version="1.0.0",
-        manifest={"id": "mini-clone-c", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-clone-c"),
         image_digest="sha256:" + "9" * 64,
     )
     draft = _create_draft(client)
@@ -633,7 +635,7 @@ def test_draft_patch_sets_and_reads_back_scalar_fields(
         db_session,
         artifact_id="mini-scalars",
         version="1.0.0",
-        manifest={"id": "mini-scalars", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-scalars"),
         image_digest="sha256:" + "5" * 63 + "6",
     )
     draft = _create_draft(client)
@@ -692,29 +694,25 @@ def test_second_draft_patch_replaces_challenges_wholesale(
         db_session,
         artifact_id="mini-replace-a",
         version="1.0.0",
-        manifest={
-            "id": "mini-replace-a",
-            "version": "1.0.0",
-            "rewards": {"produces": [{"name": "loot", "type": "password"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-replace-a", rewards={"produces": [{"name": "loot", "type": "password"}]}
+        ),
         image_digest="sha256:" + "e" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-replace-b",
         version="1.0.0",
-        manifest={
-            "id": "mini-replace-b",
-            "version": "1.0.0",
-            "rewards": {"consumes": [{"name": "loot"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-replace-b", rewards={"consumes": [{"name": "loot", "type": "password"}]}
+        ),
         image_digest="sha256:" + "f" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-replace-c",
         version="1.0.0",
-        manifest={"id": "mini-replace-c", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-replace-c"),
         image_digest="sha256:" + "0" * 64,
     )
     draft = _create_draft(client)
@@ -828,22 +826,18 @@ def test_explicit_and_reward_dependency_on_same_pair_dedupes_to_one_row(
         db_session,
         artifact_id="mini-dedupe-a",
         version="1.0.0",
-        manifest={
-            "id": "mini-dedupe-a",
-            "version": "1.0.0",
-            "rewards": {"produces": [{"name": "key", "type": "token"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-dedupe-a", rewards={"produces": [{"name": "key", "type": "token"}]}
+        ),
         image_digest="sha256:" + "6" * 63 + "7",
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-dedupe-b",
         version="1.0.0",
-        manifest={
-            "id": "mini-dedupe-b",
-            "version": "1.0.0",
-            "rewards": {"consumes": [{"name": "key"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-dedupe-b", rewards={"consumes": [{"name": "key", "type": "token"}]}
+        ),
         image_digest="sha256:" + "7" * 63 + "8",
     )
     draft = _create_draft(client)
@@ -914,3 +908,61 @@ def test_archive_refused_while_a_run_is_paused(client: TestClient, db_session: S
 
     unchanged = client.get(f"/api/v1/event-definitions/{definition['id']}")
     assert unchanged.json()["status"] == "published"
+
+
+def test_clone_copies_both_pinned_digests_of_a_two_container_minigame(
+    client: TestClient, db_session: Session
+) -> None:
+    """The clone copies the recorded pins verbatim rather than re-resolving
+    (data-model.md §3.5): the companion's digest travels with the main
+    one. A store row replaced under the same version afterwards must not
+    reach the clone — the digests it holds are the source's."""
+    main_digest = "sha256:" + "1" * 64
+    companion_digest = "sha256:" + "2" * 64
+    _login_as_admin(client, db_session)
+    artifact = make_installed_artifact(
+        db_session,
+        artifact_id="mini-clone-duo",
+        version="1.0.0",
+        manifest=make_minigame_manifest(
+            "mini-clone-duo", companion=make_companion_block("mini-clone-duo", companion_digest)
+        ),
+        image_digest=main_digest,
+        companion_image_digest=companion_digest,
+    )
+    draft = _create_draft(client)
+    patched = client.patch(
+        f"/api/v1/event-definitions/{draft['id']}",
+        json={
+            "challenges": [
+                {
+                    "id": "chal-duo",
+                    "order": 1,
+                    "title": {"en": "Duo"},
+                    "text": {"en": "Duo text"},
+                    "minigame": {"id": "mini-clone-duo", "version": ">=1.0,<2.0"},
+                    "points": 10,
+                }
+            ]
+        },
+        headers={"If-Match": "1"},
+    )
+    assert patched.status_code == 200, patched.text
+    _publish(client, patched.json()["id"])
+    artifact.companion_image_digest = "sha256:" + "3" * 64
+    db_session.commit()
+
+    clone_response = client.post(f"/api/v1/event-definitions/{patched.json()['id']}/clone")
+
+    assert clone_response.status_code == 201, clone_response.text
+    (row,) = (
+        db_session.execute(
+            select(Challenge).where(
+                Challenge.event_definition_id == uuid.UUID(str(clone_response.json()["id"]))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert row.minigame_image_digest == main_digest
+    assert row.minigame_companion_image_digest == companion_digest

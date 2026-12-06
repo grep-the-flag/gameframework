@@ -548,15 +548,58 @@ def make_reward_definition(
     return reward
 
 
+def make_minigame_manifest(
+    minigame_id: str, version: str = "1.0.0", **overrides: Any
+) -> dict[str, Any]:
+    """A complete, valid `minigame.yaml` document.
+
+    The SDK validates every manifest a resolver hands it (`validate_event`
+    runs `validate_minigame` over each one, sdk-contract-v1.md §3.4), so an
+    installed artifact whose manifest is partial can no longer be imported,
+    published or preflighted. `callback` keeps the default free of a flag
+    token slot that every event would then have to wire — a test that
+    needs `tcp_ports` (refused beside `callback`, check 11) or a reward
+    slot says so in `overrides`, which replace the defaults key by key.
+    """
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "contract": ">=0.1,<1.0",
+        "id": minigame_id,
+        "version": version,
+        "name": {"en": minigame_id},
+        "description": {"en": minigame_id},
+        "image": f"ghcr.io/org/{minigame_id}",
+        "http": {"port": 8000},
+        "solve_mode": "callback",
+        "rewards": {},
+        "resources": {"cpu": "0.5", "memory": "512M"},
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def make_companion_block(minigame_id: str, digest: str, **overrides: Any) -> dict[str, Any]:
+    """The `companion:` block of a two-container `minigame.yaml` (sdk-contract-v1.md
+    §2.1, ADR-0022), its image digest-pinned the way a drop-in's must be."""
+    block: dict[str, Any] = {
+        "image": f"ghcr.io/org/{minigame_id}-companion@{digest}",
+        "resources": {"cpu": "0.25", "memory": "128M"},
+    }
+    block.update(overrides)
+    return block
+
+
 def make_installed_artifact(db_session: Session, **overrides: object) -> InstalledArtifact:
     defaults: dict[str, Any] = dict(
         type=ArtifactType.minigame,
         artifact_id=f"artifact-{uuid.uuid4().hex[:8]}",
         version="1.0.0",
-        manifest={},
         verified=False,
     )
     defaults.update(overrides)
+    defaults.setdefault(
+        "manifest", make_minigame_manifest(defaults["artifact_id"], defaults["version"])
+    )
     artifact = InstalledArtifact(**defaults)  # type: ignore[arg-type]
     db_session.add(artifact)
     db_session.commit()

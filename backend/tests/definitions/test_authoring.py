@@ -27,7 +27,7 @@ from gameframework.db.models.authoring import (
 from gameframework.db.models.identity import Role, User
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_installed_artifact, make_user
+from ..conftest import make_installed_artifact, make_minigame_manifest, make_user
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 
@@ -80,25 +80,25 @@ def test_patch_persists_challenges_dependencies_and_reward_wiring(
         db_session,
         artifact_id="mini-a",
         version="1.0.0",
-        manifest={
-            "id": "mini-a",
-            "version": "1.0.0",
-            "rewards": {"produces": [{"name": "cred", "type": "password"}]},
-        },
+        manifest=make_minigame_manifest(
+            "mini-a", rewards={"produces": [{"name": "cred", "type": "password"}]}
+        ),
         image_digest="sha256:" + "a" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-b",
         version="1.0.0",
-        manifest={"id": "mini-b", "version": "1.0.0", "rewards": {"consumes": [{"name": "cred"}]}},
+        manifest=make_minigame_manifest(
+            "mini-b", rewards={"consumes": [{"name": "cred", "type": "password"}]}
+        ),
         image_digest="sha256:" + "b" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-c",
         version="1.0.0",
-        manifest={"id": "mini-c", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-c"),
         image_digest="sha256:" + "c" * 64,
     )
 
@@ -205,14 +205,14 @@ def test_pin_records_highest_satisfying_version_and_its_own_digest(
         db_session,
         artifact_id="dual-game",
         version="1.0.0",
-        manifest={"id": "dual-game", "version": "1.0.0"},
+        manifest=make_minigame_manifest("dual-game"),
         image_digest="sha256:" + "1" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="dual-game",
         version="1.5.0",
-        manifest={"id": "dual-game", "version": "1.5.0"},
+        manifest=make_minigame_manifest("dual-game", "1.5.0"),
         image_digest="sha256:" + "5" * 64,
     )
 
@@ -338,7 +338,7 @@ def test_patch_refuses_callback_host_label_with_no_configured_labels(
         db_session,
         artifact_id="mini-cb",
         version="1.0.0",
-        manifest={"id": "mini-cb", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-cb"),
         image_digest="sha256:" + "c" * 64,
     )
     draft = _create_draft(client)
@@ -369,7 +369,7 @@ def test_patch_refuses_host_label_configured_as_reserved(
         db_session,
         artifact_id="mini-rs",
         version="1.0.0",
-        manifest={"id": "mini-rs", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-rs"),
         image_digest="sha256:" + "d" * 64,
     )
     draft = _create_draft(client)
@@ -410,14 +410,14 @@ def test_patch_persists_nothing_when_refused_for_a_non_resolver_reason(
         db_session,
         artifact_id="mini-p",
         version="1.0.0",
-        manifest={"id": "mini-p", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-p"),
         image_digest="sha256:" + "p" * 64,
     )
     make_installed_artifact(
         db_session,
         artifact_id="mini-q",
         version="1.0.0",
-        manifest={"id": "mini-q", "version": "1.0.0"},
+        manifest=make_minigame_manifest("mini-q"),
         image_digest="sha256:" + "q" * 64,
     )
     draft = _create_draft(client)

@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, cast
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _TCP_PORT_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
@@ -136,6 +136,23 @@ class Settings(BaseSettings):
     # one holds key material and must never render — see
     # `services/vault.py` for why logs carry `key_version` only.
     vault_key: Annotated[VaultKey | None, Field(repr=False)] = None
+    # M3-Task-Plan.md Task 3, orchestrator-agent-contract.md §2.1 and §11: where the orchestrator
+    # agent is and the secret it is authenticated with. `GF_AGENT_SECRET` is the name the agent
+    # reads for the same secret, so one value in the deployment's secret mechanism serves both
+    # ends. Absent by default and refused where used (`services.orchestrator`), like
+    # `vault_key` and for the same reason: an installation whose stack does not run the agent
+    # yet is not a misconfigured one. A blank value is an absent one. The agent is the authority
+    # on what a valid secret is (printable ASCII, 32 characters at least) and refuses to start
+    # on any other; this side holds whatever it is given.
+    agent_url: str | None = None
+    agent_secret: SecretStr | None = None
+
+    @field_validator("agent_url", "agent_secret", mode="before")
+    @classmethod
+    def _blank_agent_setting_is_absent(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("vault_key", mode="before")
     @classmethod

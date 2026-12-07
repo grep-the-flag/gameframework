@@ -1,8 +1,8 @@
 """The Compose driver: plain containers on one Docker daemon (contract §10).
 
-Every command of the contract's allowlist except `apply_proxy_entrypoints`, which is the stack's
-(M3 Task 5): deploy with its repeat rules, the peers and the rollback; remove, stop and start;
-the observed state; and the image pull. That one answers as the dry driver does.
+Every command of the contract's allowlist: deploy with its repeat rules, the peers and the
+rollback; remove, stop and start; the observed state; the image pull; and the recreation of the
+edge proxy with a run's TCP entrypoints.
 """
 
 import asyncio
@@ -30,6 +30,7 @@ from requests.exceptions import ConnectionError as RuntimeConnectionError
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import (
+    ApplyProxyEntrypointsRequest,
     CommandRequest,
     DeployInstanceRequest,
     InstanceRequest,
@@ -37,7 +38,9 @@ from gfagent.commands import (
     QueryObservedStateRequest,
 )
 from gfagent.commands import Container as ContainerRequest
+from gfagent.probe import Prober, SocketProber
 from gfagent.responses import (
+    ApplyProxyEntrypointsResponse,
     DeployedContainer,
     DeployInstanceResponse,
     InstanceContainer,
@@ -69,6 +72,15 @@ RESOLVER_BOLT = "127.0.0.1"
 # domain Docker documents as none.
 NO_SEARCH_DOMAIN = "."
 
+# The host's end of a per-instance network (contract §3.3). `internal` removes the route out of a
+# network, not the address the host holds on its bridge, where whatever the host binds to every
+# interface answers a game. Isolated, no address is assigned to the bridge; Docker allows it only
+# on an internal network, which every one of these is.
+GATEWAY_ISOLATED = {
+    "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+    "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+}
+
 Filters = dict[str, str | list[str] | bool]
 CREDENTIAL_DIRECTORY = "run/gameframework"
 SECRET_FILE_MODE = 0o400
@@ -88,6 +100,13 @@ PEER_OF_KIND = {
 # Contract §1: what a caller refused for a busy instance is told about when to come back.
 BUSY_RETRY_AFTER = "1"
 
+# Contract §5.6 step 2: how often the proxy's ping is asked while the agent waits for it.
+PING_INTERVAL_SECONDS = 0.5
+
+# What a recreated proxy keeps of each network attachment: what its creator asked for. The
+# addresses and identifiers the runtime assigned are the old container's, and are assigned anew.
+_ENDPOINT_SETTINGS = ("IPAMConfig", "Links", "Aliases", "DriverOpts", "GwPriority")
+
 
 @dataclass(frozen=True)
 class Peers:
@@ -99,9 +118,21 @@ class Peers:
     proxy: str
 
 
+@dataclass(frozen=True)
+class ProxySettings:
+    """How the agent reaches the edge proxy it recreates, and where it publishes a run's ports
+    (contract §5.6, §11)."""
+
+    network: str
+    ping_port: int
+    bind_address: str = ""
+
+
 # What Docker calls a container that is being removed is, for a caller, one that is gone.
 _STATES = {"removing": "dead"}
 _GF_TCP_ENTRYPOINT = re.compile(r"gf-tcp-(\d+)\.address")
+# Every flag of a run's entrypoint — the agent's to replace, whatever it configures.
+_GF_TCP_FLAG = re.compile(r"--entrypoints\.gf-tcp-\d+\.", re.IGNORECASE)
 _TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)")
 
 
@@ -278,6 +309,18 @@ def _pull_problem(reference: str, error: APIError) -> ProblemError:
     return ProblemError(500, "internal_error", f"pulling {reference} failed")
 
 
+def _entrypoints_of(container: Container) -> list[int]:
+    """The TCP entrypoints the proxy was last recreated with, which is what its command line says
+    (contract §5.6): one `gf-tcp-<port>` entrypoint per published port."""
+    words: list[str] = [*(container.attrs["Config"]["Cmd"] or []), *container.attrs["Args"]]
+    return sorted({int(port) for word in words for port in _GF_TCP_ENTRYPOINT.findall(word)})
+
+
+def _port_of(key: str) -> int:
+    """`8080/tcp` -> 8080."""
+    return int(key.partition("/")[0])
+
+
 def _try(removal: Callable[[], object]) -> None:
     """One removal that may be refused; the listing after it is what says whether it was."""
     try:
@@ -292,9 +335,21 @@ class DockerDriver:
         client_factory: Callable[[], DockerClient],
         *,
         peers: Peers,
+        proxy: ProxySettings,
         settle_seconds: float = 3.0,
-        stop_grace_seconds: float = 10.0,  # RED SCAFFOLDING: accepted, not yet used
+        stop_grace_seconds: float = 10.0,
+        prober: Prober | None = None,
+        proxy_deadline_seconds: float = 90.0,
+        probe_margin_seconds: float = 5.0,
     ) -> None:
+        # Contract §5.6 and §11: where the proxy is reached and where a run's ports are published.
+        self.proxy = proxy
+        self._prober: Prober = prober if prober is not None else SocketProber()
+        # Contract §5.6 step 2: the ping is waited for "until the deadline" — the command's own
+        # (§1), less a margin for the connect probes after it, so the report reaches the caller
+        # rather than a 504.
+        self.proxy_deadline_seconds = proxy_deadline_seconds
+        self.probe_margin_seconds = probe_margin_seconds
         self.stop_grace_seconds = stop_grace_seconds
         # A factory, not a client: `docker.from_env()` asks the daemon at construction, and an
         # agent that is up before its daemon answers `runtime_unavailable` (contract §7) rather
@@ -316,15 +371,10 @@ class DockerDriver:
             "stop_instance": self._stop,
             "start_instance": self._start_instance,
             "query_observed_state": self._observe,
+            "apply_proxy_entrypoints": self._apply,
             "preload_image": self._preload,
         }
-        handler = handlers.get(command)
-        if handler is None:
-            # Not built here, and answered as the dry driver answers: never as a success.
-            raise ProblemError(
-                503, "runtime_unavailable", f"{command} is not built in the Docker driver yet"
-            )
-        return await asyncio.to_thread(self._run, handler, request)
+        return await asyncio.to_thread(self._run, handlers[command], request)
 
     @staticmethod
     def _run(handler: Callable[[Any], BaseModel], request: CommandRequest) -> BaseModel:
@@ -820,14 +870,140 @@ class DockerDriver:
 
     @staticmethod
     def _entrypoints(client: DockerClient, name: str) -> list[int]:
-        """The TCP entrypoints the proxy was last recreated with, which is what its command line
-        says (contract §5.6): one `gf-tcp-<port>` entrypoint per published port."""
         try:
-            container = client.containers.get(name)
+            return _entrypoints_of(client.containers.get(name))
         except NotFound:
             return []
-        words: list[str] = [*(container.attrs["Config"]["Cmd"] or []), *container.attrs["Args"]]
-        return sorted({int(port) for word in words for port in _GF_TCP_ENTRYPOINT.findall(word)})
+
+    def _apply(self, request: ApplyProxyEntrypointsRequest) -> ApplyProxyEntrypointsResponse:
+        """Contract §5.6: the proxy recreated with the run's set when it carries another, and
+        verified either way. The target is the configured proxy, never a name a request carries."""
+        started = time.monotonic()
+        client = self._docker()
+        name = self.peers.proxy
+        wanted = sorted(request.ports)
+        with self._exclusive(f"proxy:{name}"):
+            try:
+                proxy = client.containers.get(name)
+            except NotFound:
+                raise ProblemError(503, "peer_unavailable", f"{name} does not exist") from None
+            recreated = False
+            if _entrypoints_of(proxy) != wanted:
+                if self._holds_an_instance(client):
+                    # A recreate drops the proxy's attachments to every instance: the set is
+                    # final before the first deploy.
+                    raise ProblemError(
+                        409,
+                        "instances_present",
+                        "the proxy's entrypoint set cannot change while an instance exists",
+                    )
+                proxy, recreated = self._recreate(client, proxy, wanted)
+            return self._verify(request, proxy, recreated, wanted, started)
+
+    @staticmethod
+    def _holds_an_instance(client: DockerClient) -> bool:
+        managed: Filters = {"label": "gf.managed=1"}
+        return bool(
+            client.containers.list(all=True, filters=managed)
+            or client.networks.list(filters=managed)  # pyright: ignore[reportUnknownMemberType]
+        )
+
+    def _recreate(
+        self, client: DockerClient, old: Container, ports: list[int]
+    ) -> tuple[Container, bool]:
+        """Step 1: a new container from the old one's definition — its image, entrypoint,
+        environment, labels, healthcheck, host configuration and network attachments — with only
+        the run's entrypoints changed: the old ones' flags and published ports taken out, one flag
+        and one published port per requested port put in. The old container keeps the definition
+        until the new one exists: it is renamed aside, stopped once the new one is created, and
+        removed once the new one has started. A start the runtime refuses puts it back, under its
+        name and running, and the report says what that proxy carries. Returns the proxy and
+        whether it is a new one."""
+        name = str(old.name)
+        previous = set(_entrypoints_of(old))
+        config: dict[str, Any] = dict(old.attrs["Config"])
+        host: dict[str, Any] = dict(old.attrs["HostConfig"])
+        held_bindings: dict[str, list[dict[str, str]]] = host.get("PortBindings") or {}
+        held_exposed: dict[str, dict[str, Any]] = config.get("ExposedPorts") or {}
+        command: list[str] = config.get("Cmd") or []
+        bindings = {k: v for k, v in held_bindings.items() if _port_of(k) not in previous}
+        exposed = {k: v for k, v in held_exposed.items() if _port_of(k) not in previous}
+        for port in ports:
+            bindings[f"{port}/tcp"] = [{"HostIp": self.proxy.bind_address, "HostPort": str(port)}]
+            exposed[f"{port}/tcp"] = {}
+        config["Cmd"] = [word for word in command if not _GF_TCP_FLAG.match(word)] + [
+            f"--entrypoints.gf-tcp-{port}.address=:{port}" for port in ports
+        ]
+        config["ExposedPorts"] = exposed
+        config["HostConfig"] = {**host, "PortBindings": bindings}
+        attachments: dict[str, dict[str, Any]] = old.attrs["NetworkSettings"]["Networks"]
+        config["NetworkingConfig"] = {
+            "EndpointsConfig": {
+                network: {k: endpoint[k] for k in _ENDPOINT_SETTINGS if endpoint.get(k) is not None}
+                for network, endpoint in attachments.items()
+            }
+        }
+        # The runtime's default hostname is the container's own id: the new one takes its own.
+        if config.get("Hostname") == str(old.id)[:12]:
+            del config["Hostname"]
+        api: Any = client.api
+        aside = f"{name}-replaced-{str(old.id)[:12]}"
+        old.rename(aside)
+        try:
+            created = api.create_container_from_config(config, name)
+        except BaseException:
+            old.rename(name)
+            raise
+        new = client.containers.get(str(created["Id"]))
+        # The host ports are the old container's until it stops. Its own stop timeout applies.
+        old.stop()
+        try:
+            new.start()
+        except APIError as error:
+            _logger.error(
+                "the runtime could not start the recreated %s: %s", name, error.explanation
+            )
+            new.remove(force=True, v=True)
+            old.rename(name)
+            old.start()
+            old.reload()
+            return old, False
+        _try(lambda: old.remove(force=True, v=True))
+        new.reload()
+        return new, True
+
+    def _verify(
+        self,
+        request: ApplyProxyEntrypointsRequest,
+        proxy: Container,
+        recreated: bool,
+        wanted: list[int],
+        started: float,
+    ) -> ApplyProxyEntrypointsResponse:
+        """Steps 2 to 4: wait for the ping, probe one connect per requested port, both over the
+        probe network, and report. The agent reports; the caller judges."""
+        proxy.reload()
+        attachments: dict[str, dict[str, Any]] = proxy.attrs["NetworkSettings"]["Networks"]
+        attachment = attachments.get(self.proxy.network) or {}
+        address: str | None = str(attachment.get("IPAddress") or "") or None
+        healthy = False
+        if address is not None:
+            until = started + self.proxy_deadline_seconds - self.probe_margin_seconds
+            while not (healthy := self._prober.ping(address, self.proxy.ping_port)):
+                if time.monotonic() >= until:
+                    break
+                time.sleep(PING_INTERVAL_SECONDS)
+        bound = [port for port in wanted if address and self._prober.connect(address, port)]
+        return ApplyProxyEntrypointsResponse.model_validate(
+            {
+                "run_id": request.run_id,
+                "recreated": recreated,
+                "proxy": {"handle": self.peers.proxy, "state": _state(proxy), "healthy": healthy},
+                "configured": _entrypoints_of(proxy),
+                "bound": bound,
+                "missing": [port for port in wanted if port not in bound],
+            }
+        )
 
     @staticmethod
     def _require_image(client: DockerClient, reference: str) -> None:
@@ -854,12 +1030,26 @@ class DockerDriver:
         self, client: DockerClient, request: DeployInstanceRequest, kind: str
     ) -> Network:
         # `internal` on every one (ADR-0021): Docker installs no route from it to the world.
-        return client.networks.create(
-            _network_name(request.instance_id, kind),
+        name = _network_name(request.instance_id, kind)
+        network = client.networks.create(
+            name,
             driver="bridge",
             internal=True,
+            options=GATEWAY_ISOLATED,
             labels={**self._labels(request), "gf.kind": kind},
         )
+        # The documentation names no engine version for the gateway mode, and an engine that does
+        # not know it must not be trusted to refuse it: what the daemon recorded is checked. Its
+        # IPAM gateway is the address it gave the bridge. The deploy's rollback takes it back.
+        config: list[dict[str, str]] = network.attrs["IPAM"]["Config"] or []
+        if any(entry.get("Gateway") for entry in config):
+            raise ProblemError(
+                422,
+                "network_not_isolated",
+                f"network {name} holds a gateway address on the host; the gateway mode "
+                "'isolated' needs a Docker Engine that supports it",
+            )
+        return network
 
     def _create_container(
         self,

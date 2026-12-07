@@ -31,12 +31,12 @@ import pytest
 from docker import DockerClient
 from docker.errors import APIError, NotFound
 from docker.models.containers import Container
-from docker.models.networks import Network
+from docker.models.networks import Network, NetworkCollection
 from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS, DeployInstanceRequest
-from gfagent.driver_docker import DockerDriver, Peers
+from gfagent.driver_docker import DockerDriver, Peers, ProxySettings
 from gfagent.main import create_app
 from gfagent.responses import DeployInstanceResponse
 
@@ -48,10 +48,14 @@ from .harness import (
     build_fixtures,
     build_pushed_and_pulled,
     ensure_present,
+    remove_fixtures,
     start_registry,
 )
 
 pytestmark = pytest.mark.integration
+
+# The proxy's probe settings: these tests run no command that reaches the proxy.
+PROXY = ProxySettings(network="gf-proxy-probe", ping_port=8080)
 
 Filters = dict[str, str | list[str] | bool]
 
@@ -275,6 +279,7 @@ def _driver(
     return DockerDriver(
         lambda: client,
         peers=stand_ins.peers,
+        proxy=PROXY,
         settle_seconds=settle_seconds,
         stop_grace_seconds=stop_grace_seconds,
     )
@@ -555,6 +560,35 @@ def test_every_network_is_internal(
 ) -> None:
     network = _held(_instance_networks(docker_client, deployed[name].instance_id), kind)
     assert network.attrs["Internal"] is True
+
+
+# Contract §3.3: the host holds no address on a per-instance network. `internal` removes the route
+# out, not the host's own listeners on the bridge's gateway address, which a game could otherwise
+# reach (found by H4's management-network scan, M3 Task 5 Step 4).
+GATEWAY_ISOLATED = {
+    "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+    "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+}
+
+
+@pytest.mark.parametrize(("name", "kind"), NETWORK_CASES)
+def test_every_network_is_created_with_its_gateway_isolated(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, kind: str
+) -> None:
+    network = _held(_instance_networks(docker_client, deployed[name].instance_id), kind)
+    options = network.attrs["Options"] or {}
+    assert {key: options.get(key) for key in GATEWAY_ISOLATED} == GATEWAY_ISOLATED
+
+
+@pytest.mark.parametrize(("name", "kind"), NETWORK_CASES)
+def test_the_host_holds_no_address_on_any_network(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, kind: str
+) -> None:
+    # The daemon records the bridge's address as the IPAM gateway; isolated, there is none.
+    network = _held(_instance_networks(docker_client, deployed[name].instance_id), kind)
+    config = network.attrs["IPAM"]["Config"] or []
+    assert config, "the network has no address range at all"
+    assert [entry.get("Gateway") for entry in config] == [None] * len(config)
 
 
 @pytest.mark.parametrize(("name", "kind"), NETWORK_CASES)
@@ -871,14 +905,50 @@ def test_an_image_the_daemon_does_not_hold_by_digest_is_refused_before_anything_
 # --- Step 3 and 3a: fixtures built by the harness, a game with no network, all or nothing -------
 
 
+def test_a_network_the_engine_left_a_gateway_on_is_refused_and_the_deploy_leaves_nothing(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    made: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An engine that does not know the gateway mode and silently creates a plain internal network:
+    # the option never reaches it. Contract §3.3 and §7: `network_not_isolated`, permanent, and the
+    # deploy rolls back like any other failed one.
+    create = NetworkCollection.create
+
+    def ignoring_the_gateway_mode(self: NetworkCollection, name: str, **kwargs: Any) -> Network:
+        kwargs.pop("options", None)
+        return create(self, name, **kwargs)
+
+    monkeypatch.setattr(NetworkCollection, "create", ignoring_the_gateway_mode)
+    body = _pair_body(fixture_images)
+    instance_id = body["instance_id"]
+    made.append(instance_id)
+    hex_id = instance_id.replace("-", "")
+    first = f"gf-mgmt-{hex_id}"
+    started = time.time() - 1
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(_driver(docker_client, stand_ins).execute("deploy_instance", _request(body)))
+    assert (refused.value.status, refused.value.code) == (422, "network_not_isolated")
+    assert first in (refused.value.detail or "")
+    # The network was made, and taken back: the absence is a rollback.
+    assert set(_lifecycle(docker_client, started, {first})[first]) >= {"create", "destroy"}
+    assert _held_by(docker_client, instance_id) == ([], [])
+
+
 @pytest.fixture(scope="session")
 def fixture_images() -> Iterator[FixtureImages]:
     client = docker.from_env()
     registry, endpoint = start_registry(client)
+    images: FixtureImages | None = None
     try:
-        yield build_fixtures(client, endpoint)
+        images = build_fixtures(client, endpoint)
+        yield images
     finally:
         registry.remove(force=True, v=True)
+        if images is not None:
+            remove_fixtures(client, images)
 
 
 @pytest.fixture
@@ -1359,7 +1429,7 @@ def test_a_peer_that_does_not_exist_is_peer_unavailable_and_leaves_nothing(
         ingress=stand_ins.peers.ingress,
         proxy=stand_ins.peers.proxy,
     )
-    driver = DockerDriver(lambda: docker_client, peers=nobody, settle_seconds=0.5)
+    driver = DockerDriver(lambda: docker_client, peers=nobody, proxy=PROXY, settle_seconds=0.5)
     with pytest.raises(ProblemError) as refused:
         asyncio.run(driver.execute("deploy_instance", _request(body)))
     assert (refused.value.status, refused.value.code) == (503, "peer_unavailable")
@@ -2384,7 +2454,7 @@ def test_the_services_are_observed_by_the_runtimes_healthcheck_and_the_proxys_fl
         peers = Peers(
             worker=stand_ins.peers.worker, ingress=str(ingress.name), proxy=str(proxy.name)
         )
-        services = _observed(DockerDriver(lambda: docker_client, peers=peers)).services
+        services = _observed(DockerDriver(lambda: docker_client, peers=peers, proxy=PROXY)).services
         assert (services.proxy.handle, services.proxy.state, services.proxy.health) == (
             proxy.name,
             "running",
@@ -2408,7 +2478,7 @@ def test_a_service_without_a_healthcheck_or_a_container_is_observed_as_such(
 ) -> None:
     nobody = f"gf-test-nobody-{uuid.uuid4().hex[:8]}"
     peers = Peers(worker=stand_ins.peers.worker, ingress=stand_ins.peers.ingress, proxy=nobody)
-    services = _observed(DockerDriver(lambda: docker_client, peers=peers)).services
+    services = _observed(DockerDriver(lambda: docker_client, peers=peers, proxy=PROXY)).services
     assert (services.callback_ingress.state, services.callback_ingress.health) == (
         "running",
         "none",

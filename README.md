@@ -5,20 +5,48 @@ Core of the Gameframework: API, frontend, and orchestration for story-driven CTF
 
 **Prerequisites:** Docker with Compose v2 (`docker compose version`).
 
-Copy the example environment file, then bring up the dev stack:
+Copy the example environment file, then bring up the stack with the
+development overlay:
 
 ```sh
 cp .env.example .env
-docker compose up --build
+docker compose -f compose.yaml -f compose.dev.yaml up --build
 ```
 
-This starts three services:
+Set the required values `.env.example` marks before the first start;
+the stack refuses to start without them and names the one missing.
 
-- `db` — Postgres 17, on `localhost:5432`
-- `backend` — FastAPI, on `localhost:8000` (health check: `GET /api/v1/health`)
-- `frontend` — Vite dev server, on `localhost:5173`
+`compose.yaml` is the production stack: the seven services of the
+component ledger (ADR-0021), and a one-shot `migrate` that runs the
+database migrations before the API and the worker start. Only Traefik
+publishes a port. `compose.dev.yaml` adds the host ports a development
+machine needs, and runs the API and the frontend as dev servers that
+reload from the checkout's `src/`:
+
+- `db` — Postgres 17, on `localhost:5432` (the backend test suite's)
+- `backend` — FastAPI with `--reload`, on `localhost:8000` (health check: `GET /api/v1/health`)
+- `frontend` — the Vite dev server, on `localhost:5173`
+- `worker` — the job worker, from the production backend image (rebuild to pick up a change)
+- `agent` — the orchestrator agent, the only service with Docker access
+- `traefik` — the edge proxy, on ports 80 and 443
+- `callback-ingress` — the minigames' one egress destination
+
+For the test suite's database alone:
+`docker compose -f compose.yaml -f compose.dev.yaml up -d db`.
 
 Stop everything with `docker compose down`.
+
+**Constraints of the stack, as it stands:**
+
+- **One stack per Docker daemon.** The worker, the callback ingress and
+  Traefik have fixed container names — the agent finds them by those
+  names (`GF_AGENT_PEER_*`) — and so does the network the agent probes
+  Traefik over (`gameframework-proxy-probe`, `GF_AGENT_PROXY_PROBE_NETWORK`),
+  so a second stack on the same daemon collides with the first.
+- **The control-plane subnet is fixed** at `10.213.0.0/24`, with the
+  agent at `10.213.0.10`, in `compose.yaml`. If it overlaps a network the
+  host already routes, change the subnet and the agent's address there,
+  together.
 
 ### Host commands
 

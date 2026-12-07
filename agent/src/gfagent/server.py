@@ -5,7 +5,7 @@ import uvicorn
 from pydantic import ValidationError
 
 from gfagent.config import Settings
-from gfagent.driver_docker import DockerDriver, Peers
+from gfagent.driver_docker import DockerDriver, Peers, ProxySettings
 from gfagent.main import create_app
 
 
@@ -29,7 +29,13 @@ def main() -> None:
             ingress=settings.peer_ingress,
             proxy=settings.peer_proxy,
         ),
+        proxy=ProxySettings(
+            network=settings.proxy_probe_network,
+            ping_port=settings.proxy_ping_port,
+            bind_address=settings.proxy_bind_address,
+        ),
         settle_seconds=settings.settle_seconds,
         stop_grace_seconds=settings.stop_grace_seconds,
+        proxy_deadline_seconds=settings.apply_proxy_entrypoints_deadline_seconds,
     )
     uvicorn.run(create_app(settings, driver=driver), host=settings.listen_host, proxy_headers=False)

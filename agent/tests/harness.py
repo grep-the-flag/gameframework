@@ -13,11 +13,11 @@ Port 5000, the obvious one, belongs to the AirPlay receiver on a Mac.
 
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from pathlib import Path
 
 from docker import DockerClient
-from docker.errors import NotFound
+from docker.errors import APIError, NotFound
 from docker.models.containers import Container
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "minigames"
@@ -112,3 +112,12 @@ def build_fixtures(client: DockerClient, endpoint: str) -> FixtureImages:
         wont_start=built("wont-start", "wont-start"),
         exits_late=built("exits-late", "exits-late"),
     )
+
+
+def remove_fixtures(client: DockerClient, images: FixtureImages) -> None:
+    """Drop every fixture the harness pulled, so that nothing of a run stays on the daemon."""
+    for reference in astuple(images)[1:]:  # the endpoint first, then the references
+        try:
+            client.images.remove(reference, force=True)
+        except (NotFound, APIError):
+            pass

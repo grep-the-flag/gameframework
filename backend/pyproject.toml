@@ -67,8 +67,11 @@ executionEnvironments = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "--cov=gameframework --cov-report=term-missing --cov-fail-under=97"
+addopts = "--cov=gameframework --cov-report=term-missing --cov-fail-under=97 -m 'not integration'"
 testpaths = ["tests"]
+markers = [
+    "integration: H4 — brings the production stack up from compose.yaml on a real Docker daemon. Deselected by default; CI's integration job runs it with `-m integration`, and a missing daemon fails it.",
+]
 
 [tool.coverage.run]
 source = ["src/gameframework"]

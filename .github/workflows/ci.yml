@@ -63,6 +63,27 @@ jobs:
       - run: uv sync
       - run: uv run pyright
 
+  # H4 (M3-Task-Plan.md): the production stack — compose.yaml alone — brought up on the runner's
+  # daemon, the fixture images built and pushed to a local registry and preloaded through the
+  # agent by digest, and asserted running (backend/tests/integration/); and the live tests of the
+  # callback ingress and the edge proxy (backend/tests/stack/). Everything under the `integration`
+  # marker, which backend-test deselects. Coverage is backend-test's gate: these tests drive
+  # containers, not the package in-process.
+  integration:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: "3.12"
+      - run: docker version
+      - run: docker compose version
+      - run: uv sync
+      - run: uv run pytest -m integration --no-cov
+
   agent-lint:
     runs-on: ubuntu-latest
     defaults:

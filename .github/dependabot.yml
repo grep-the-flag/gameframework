@@ -16,6 +16,25 @@ updates:
         update-types:
           - version-update:semver-major
 
+  # The images compose.yaml pulls rather than builds — PostgreSQL, Traefik, the callback ingress.
+  # Minor and patch bumps arrive as one PR; a major stays its own, like every shipped dependency
+  # here (a PostgreSQL major is a data-directory upgrade, never a routine bump).
+  - package-ecosystem: docker-compose
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      compose-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
   - package-ecosystem: docker
     directories:
       - /fixtures/minigames/*

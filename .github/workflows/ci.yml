@@ -84,6 +84,18 @@ jobs:
       - run: uv sync
       - run: uv run pytest -m integration --no-cov
 
+  # The owned Traefik plugin (ADR-0008; M3-Task-Plan.md Task 7): standard library only, formatted,
+  # vetted and tested under the pinned Go image — the Go release the pinned Traefik (compose.yaml)
+  # is built with — run through docker exactly as it runs locally, so the two cannot disagree.
+  traefik-plugin-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/deploy/traefik-plugin:/src:ro" \
+            golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 \
+            sh -c 'cp -r /src /w && cd /w && unformatted=$(gofmt -l .) && if [ -n "$unformatted" ]; then echo "gofmt: $unformatted"; exit 1; fi && go vet ./... && go test -count=1 -v ./...'
+
   agent-lint:
     runs-on: ubuntu-latest
     defaults:

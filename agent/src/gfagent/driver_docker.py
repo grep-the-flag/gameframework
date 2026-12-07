@@ -328,7 +328,7 @@ class DockerDriver:
         peers: Peers,
         proxy: ProxySettings,
         settle_seconds: float = 3.0,
-        stop_grace_seconds: float = 10.0,  # RED SCAFFOLDING: accepted, not yet used
+        stop_grace_seconds: float = 10.0,
         prober: Prober | None = None,
         proxy_deadline_seconds: float = 90.0,
         probe_margin_seconds: float = 5.0,

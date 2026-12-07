@@ -17,6 +17,7 @@ Every test here is `integration`: a daemon that is absent fails them.
 """
 
 import asyncio
+import logging
 import re
 import socket
 import threading
@@ -32,13 +33,15 @@ from docker import DockerClient
 from docker.errors import APIError, NotFound
 from docker.models.containers import Container
 from docker.models.networks import Network
+from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS
 from gfagent.driver_docker import DockerDriver, Peers, ProxySettings
+from gfagent.main import create_app
 from gfagent.responses import ApplyProxyEntrypointsResponse
 
-from .conftest import PROXY_STATIC_PORTS, RUN_ID
+from .conftest import AUTH, PROXY_STATIC_PORTS, RUN_ID, ListAuditSink, make_settings
 
 pytestmark = pytest.mark.integration
 
@@ -495,3 +498,44 @@ def test_a_create_the_runtime_refuses_leaves_the_proxy_as_it_was(
     assert after.attrs["Config"]["Cmd"] == STATIC_FLAGS
     named = rig.client.containers.list(all=True, filters={"name": rig.proxy_name})
     assert [str(container.name) for container in named] == [rig.proxy_name]
+
+
+# --- the proxy's secret (Daniel's ruling; contract §2.1 as amended) -----------------------------
+
+SECRET_VALUE = "proxy-secret-sentinel-0123456789abcdefghij"
+SECRET_FLAG = f"--providers.http.headers.X-Gameframework-Proxy-Secret={SECRET_VALUE}"
+
+
+def test_the_proxys_secret_flag_survives_a_recreate_and_is_never_logged_or_audited(
+    rig: Rig, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The command line is carried over unchanged except the entrypoint flags; the secret on it is
+    # in no audit record, no log line and no answer — through the agent's own route, as the
+    # backend calls it.
+    rig.create_proxy([*STATIC_FLAGS, SECRET_FLAG])
+    ports = _free_ports(1)
+    audit = ListAuditSink()
+    app = create_app(make_settings(), driver=rig.driver(), audit=audit)
+    with caplog.at_level(logging.DEBUG):
+        response = TestClient(app).post(
+            "/v1/commands/apply_proxy_entrypoints",
+            json={"run_id": RUN_ID, "ports": ports},
+            headers=AUTH,
+        )
+    assert response.status_code == 200
+    assert response.json()["recreated"] is True
+    assert rig.proxy().attrs["Config"]["Cmd"] == [
+        *STATIC_FLAGS,
+        SECRET_FLAG,
+        f"--entrypoints.gf-tcp-{ports[0]}.address=:{ports[0]}",
+    ]
+    assert [record.phase for record in audit.records] == ["accepted", "finished"]
+    captured = capsys.readouterr()
+    for where, text in {
+        "audit": audit.dumped(),
+        "log": caplog.text,
+        "stdout": captured.out,
+        "stderr": captured.err,
+        "answer": response.text,
+    }.items():
+        assert SECRET_VALUE not in text, where

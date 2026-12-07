@@ -399,6 +399,27 @@ def test_the_proxy_never_calls_home(stack: dict[str, Any]) -> None:
     assert "--global.sendanonymoususage=false" in flags
 
 
+SECRET_HEADER = "X-Gameframework-Proxy-Secret"
+
+
+@pytest.mark.parametrize("secret", ["p" * 40, "q" * 48])
+def test_the_proxy_sends_the_proxy_secret_on_every_poll(secret: str) -> None:
+    # Daniel's ruling: GF_PROXY_SECRET, filled into providers.http's header flag by Compose — the
+    # one static source Traefik reads. Two values, so the flag is bound to the variable.
+    flags = proxy_flags(config(GF_PROXY_SECRET=secret))
+    headers = [flag for flag in flags if flag.lower().startswith("--providers.http.headers.")]
+    assert headers == [f"--providers.http.headers.{SECRET_HEADER}={secret}"]
+
+
+def test_the_entrypoints_bind_address_is_the_agents_default_unless_set(
+    stack: dict[str, Any],
+) -> None:
+    # `:-`: blank is the agent's own default, every interface (contract §11).
+    assert environment(stack, "agent").get("GF_AGENT_PROXY_BIND_ADDRESS") == ""
+    bound = config(GF_AGENT_PROXY_BIND_ADDRESS="192.0.2.7")
+    assert environment(bound, "agent").get("GF_AGENT_PROXY_BIND_ADDRESS") == "192.0.2.7"
+
+
 def test_the_agent_probes_the_proxy_over_the_network_they_alone_share(
     stack: dict[str, Any],
 ) -> None:

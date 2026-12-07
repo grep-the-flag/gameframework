@@ -141,6 +141,9 @@ services:
       - --ping=true
       - --ping.entrypoint=traefik
       - --providers.http.endpoint=http://backend:8000/internal/traefik-config
+      # The shared secret /internal/traefik-config requires (ADR-0008), on every poll. A flag,
+      # because a flag is the static source Traefik reads; the agent carries it over unread.
+      - --providers.http.headers.X-Gameframework-Proxy-Secret=${GF_PROXY_SECRET:?set GF_PROXY_SECRET in .env}
       # No release check and no usage report from the edge: an installation's outbound traffic
       # is its operator's.
       - --global.checknewversion=false
@@ -191,6 +194,9 @@ services:
       # §11): the traefik entrypoint's port, over the network the two of them alone share.
       GF_AGENT_PROXY_PING_PORT: "8080"
       GF_AGENT_PROXY_PROBE_NETWORK: &proxy-probe gameframework-proxy-probe
+      # The host address a run's entrypoint ports are published on (contract §5.6, §11). `:-`:
+      # blank is the agent's own default, every interface.
+      GF_AGENT_PROXY_BIND_ADDRESS: ${GF_AGENT_PROXY_BIND_ADDRESS:-}
       GF_AGENT_PEER_WORKER: *peer-worker
       GF_AGENT_PEER_INGRESS: *peer-ingress
       GF_AGENT_PEER_PROXY: *peer-proxy

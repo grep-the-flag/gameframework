@@ -32,6 +32,19 @@ CLIENT_IMAGE = (
     "b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 )
 RUN_ID = "9b0c2d4e-6f81-4a3b-8c5d-7e9f1a2b3c4d"
+# The API's stand-in on the edge, under the name Traefik polls: it records the secret header each
+# poll carries and answers an empty configuration. The real route is Task 6's.
+STUB_API = """\
+log_format poll 'POLL $request_uri secret=[$http_x_gameframework_proxy_secret]';
+server {
+    listen 8000;
+    access_log /dev/stdout poll;
+    location / {
+        default_type application/json;
+        return 200 '{}';
+    }
+}
+"""
 LOOPBACK = "127.0.0.1"
 
 
@@ -75,7 +88,8 @@ def _free_ports(count: int) -> list[int]:
 
 
 class Stack:
-    def __init__(self, project: str, proxy: str, agent_address: str, client: str) -> None:
+    def __init__(self, project: str, proxy: str, agent_address: str, client: str, api: str) -> None:
+        self.api = api
         self.project = project
         self.proxy = proxy
         self.agent_address = agent_address
@@ -105,7 +119,11 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     agent_address = str(subnet.network_address + 10)
     proxy = f"{project}-traefik"
     client = f"{project}-client"
-    override = tmp_path_factory.mktemp("edge") / "override.yaml"
+    api = f"{project}-api"
+    workdir = tmp_path_factory.mktemp("edge")
+    stub = workdir / "stub.conf"
+    stub.write_text(STUB_API)
+    override = workdir / "override.yaml"
     override.write_text(
         f"""\
 services:
@@ -145,7 +163,12 @@ networks:
             "run", "--detach", "--name", client, "--network", f"{project}_control-plane",
             "--entrypoint", "sleep", CLIENT_IMAGE, "600",
         )  # fmt: skip
-        ready = Stack(project, proxy, agent_address, client)
+        docker(
+            "run", "--detach", "--name", api, "--network", f"{project}_edge",
+            "--network-alias", "backend", "--volume", f"{stub}:/etc/nginx/conf.d/default.conf:ro",
+            CLIENT_IMAGE,
+        )  # fmt: skip
+        ready = Stack(project, proxy, agent_address, client, api)
         deadline = time.monotonic() + 60
         while docker(
             "exec", client, "curl", "--silent", "--fail", "--max-time", "2",
@@ -155,7 +178,7 @@ networks:
             time.sleep(1)
         yield ready
     finally:
-        docker("rm", "--force", client, check=False)
+        docker("rm", "--force", client, api, check=False)
         compose(
             "down", "--volumes", "--remove-orphans",
             env=env, files=files, project=project, check=False, timeout=300,
@@ -256,3 +279,26 @@ def test_the_same_set_again_recreates_nothing_and_is_verified(
         True,
         ports,
     )
+
+
+def _polls(stack: Stack) -> list[str]:
+    logs = docker("logs", stack.api)
+    return [line for line in (logs.stdout + logs.stderr).splitlines() if line.startswith("POLL ")]
+
+
+def test_every_poll_carries_the_proxy_secret(stack: Stack) -> None:
+    # Daniel's ruling: X-Gameframework-Proxy-Secret, from GF_PROXY_SECRET, on providers.http.
+    deadline = time.monotonic() + 60
+    while not _polls(stack):
+        assert time.monotonic() < deadline, "Traefik never polled the API"
+        time.sleep(1)
+    secret = REQUIRED["GF_PROXY_SECRET"]
+    assert set(_polls(stack)) == {f"POLL /internal/traefik-config secret=[{secret}]"}
+
+
+def test_the_recreated_proxy_keeps_the_secret_flag(
+    stack: Stack, applied: tuple[int, dict[str, Any]]
+) -> None:
+    assert applied[0] == 200
+    flag = f"--providers.http.headers.X-Gameframework-Proxy-Secret={REQUIRED['GF_PROXY_SECRET']}"
+    assert flag in stack.inspect_proxy()["Config"]["Cmd"]

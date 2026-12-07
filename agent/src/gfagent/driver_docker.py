@@ -72,6 +72,15 @@ RESOLVER_BOLT = "127.0.0.1"
 # domain Docker documents as none.
 NO_SEARCH_DOMAIN = "."
 
+# The host's end of a per-instance network (contract §3.3). `internal` removes the route out of a
+# network, not the address the host holds on its bridge, where whatever the host binds to every
+# interface answers a game. Isolated, no address is assigned to the bridge; Docker allows it only
+# on an internal network, which every one of these is.
+GATEWAY_ISOLATED = {
+    "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+    "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+}
+
 Filters = dict[str, str | list[str] | bool]
 CREDENTIAL_DIRECTORY = "run/gameframework"
 SECRET_FILE_MODE = 0o400
@@ -1021,12 +1030,26 @@ class DockerDriver:
         self, client: DockerClient, request: DeployInstanceRequest, kind: str
     ) -> Network:
         # `internal` on every one (ADR-0021): Docker installs no route from it to the world.
-        return client.networks.create(
-            _network_name(request.instance_id, kind),
+        name = _network_name(request.instance_id, kind)
+        network = client.networks.create(
+            name,
             driver="bridge",
             internal=True,
+            options=GATEWAY_ISOLATED,
             labels={**self._labels(request), "gf.kind": kind},
         )
+        # The documentation names no engine version for the gateway mode, and an engine that does
+        # not know it must not be trusted to refuse it: what the daemon recorded is checked. Its
+        # IPAM gateway is the address it gave the bridge. The deploy's rollback takes it back.
+        config: list[dict[str, str]] = network.attrs["IPAM"]["Config"] or []
+        if any(entry.get("Gateway") for entry in config):
+            raise ProblemError(
+                422,
+                "network_not_isolated",
+                f"network {name} holds a gateway address on the host; the gateway mode "
+                "'isolated' needs a Docker Engine that supports it",
+            )
+        return network
 
     def _create_container(
         self,

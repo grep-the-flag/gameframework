@@ -1,6 +1,7 @@
 # The development overlay: compose.yaml's production stack, plus the host ports a developer's
-# host-side runs need — the backend test suite's PostgreSQL, the API, the frontend. Never part of
-# an installation. Start it with:
+# host-side runs need — the backend test suite's PostgreSQL, the API, the frontend — and the API
+# and the frontend as dev servers that reload from the checkout. Never part of an installation.
+# Start it with:
 #
 #   docker compose -f compose.yaml -f compose.dev.yaml up --build
 #
@@ -15,13 +16,26 @@ services:
     networks:
       - dev-host
 
+  # The dev stage's command is uvicorn with --reload, over the checkout's source. A tag of its
+  # own: the worker and the migration still build the production image, and one tag built from
+  # two stages would leave whichever built last running both.
   backend:
+    build:
+      target: dev
+    image: gameframework-backend:dev
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - ./backend/src:/app/src:ro
 
+  # The dev stage's command is Vite's dev server, over the checkout's source.
   frontend:
+    build:
+      target: dev
     ports:
-      - "${FRONTEND_PORT:-5173}:8080"
+      - "${FRONTEND_PORT:-5173}:5173"
+    volumes:
+      - ./frontend/src:/app/src:ro
 
 networks:
   dev-host: {}

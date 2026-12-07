@@ -4,8 +4,9 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, cast
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, IPvAnyNetwork, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _TCP_PORT_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
@@ -15,6 +16,9 @@ _VAULT_KEY_RE = re.compile(r"^(\d+):(.+)$")
 # would overflow it at the first encrypt() rather than at startup.
 _VAULT_KEY_BYTES = 32
 _VAULT_KEY_MAX_VERSION = 255
+# orchestrator-agent-contract.md §2.1's secret form, which Daniel ruled the proxy secret shares
+# (M3 Task 6): printable ASCII, at least 32 characters.
+_SHARED_SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
 
 
 class VaultKey(NamedTuple):
@@ -36,6 +40,14 @@ class Settings(BaseSettings):
 
     database_url: str
     frontend_origin: str
+    # M3-Task-Plan.md Task 6, ADR-0008 / api-surface.md §2.3: the shared secret Traefik sends as
+    # `X-Gameframework-Proxy-Secret` on every poll of `/internal/traefik-config` — the same
+    # `GF_PROXY_SECRET` the stack puts on Traefik's command line. Required, no default (Daniel's
+    # ruling): the stack always runs the proxy, and the route the secret guards lists every
+    # minigame hostname of the installation. The agent secret's form (contract §2.1), refused at
+    # startup otherwise; `SecretStr` and `hide_input_in_errors` keep the value out of every repr
+    # and error.
+    proxy_secret: SecretStr
     data_dir: Path
     cookie_domain: str
     # ADR-0007 "Failed authentication is answered per source address" rule
@@ -118,6 +130,17 @@ class Settings(BaseSettings):
     # silently coerced, and so is the blank form (`GF_TCP_PORT_RANGE=`),
     # which is a value and not an absence.
     tcp_port_range: Annotated[tuple[int, int], NoDecode]
+    # M3-Task-Plan.md Task 6, ADR-0008 rule 7, data-model.md §3.16: the one network players
+    # connect from, and the only source every route the edge proxy publishes accepts — the
+    # framework's own routers, every minigame HTTP router and every TCP router. Its first consumer
+    # is the proxy configuration renderer (`services.proxy_config`). Refuses a default, in the
+    # class of `frontend_origin`/`data_dir`: a guessed network looks right from inside the
+    # installation and is wrong in production — every published route would accept a network
+    # players are not on, or refuse the one they are. One CIDR, never a list ("one CIDR",
+    # §3.16), and strict: an address with host bits set, a blank value and a name are refused at
+    # startup rather than read as something else. Not part of the preflight config hash (§3.16):
+    # the configuration is re-rendered from it on every poll.
+    player_network_cidr: IPvAnyNetwork
     # M2-Task-Plan.md Task 17, data-model.md §7 / ADR-0010: the vault's
     # installation key, from the deployment's secret mechanism. Deliberately
     # NOT in the no-default family with `data_dir`/`frontend_origin`/
@@ -146,6 +169,43 @@ class Settings(BaseSettings):
     # on any other; this side refuses only what HTTP header trimming would make unusable.
     agent_url: str | None = None
     agent_secret: SecretStr | None = None
+
+    @field_validator("frontend_origin")
+    @classmethod
+    def _frontend_origin_is_an_origin(cls, value: str) -> str:
+        # M3 Task 6 (Daniel's ruling): scheme and host, no userinfo, path, query or fragment. CORS
+        # compares a request's Origin header with the whole value, and an Origin never carries
+        # userinfo or a path, so `https://app.example.com/` would allow no request at all; the
+        # proxy configuration
+        # publishes the framework under this host and has nothing to publish without one.
+        # `?` and `#` are refused outright, so an empty query or fragment is refused too.
+        parts = urlsplit(value)
+        if (
+            not parts.scheme
+            or not parts.hostname
+            or "@" in parts.netloc
+            or parts.path
+            or "?" in value
+            or "#" in value
+        ):
+            raise ValueError(
+                "must be an origin: a scheme and a host, no userinfo, path, query or fragment"
+            )
+        return value
+
+    @field_validator("proxy_secret")
+    @classmethod
+    def _proxy_secret_has_the_shared_secret_form(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value()
+        # HTTP trims the whitespace around a header value, so a padded secret could never be
+        # presented as configured. This also refuses a blank value: 40 spaces are printable.
+        if secret != secret.strip() or not _SHARED_SECRET_RE.fullmatch(secret):
+            # The rule, never the value.
+            raise ValueError(
+                "must be at least 32 printable ASCII characters, "
+                "with no leading or trailing whitespace"
+            )
+        return value
 
     @field_validator("agent_url", "agent_secret", mode="before")
     @classmethod

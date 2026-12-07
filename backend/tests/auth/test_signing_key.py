@@ -12,6 +12,7 @@ rotation assertions below mint and verify tokens with PyJWT directly, HS256
 """
 
 import base64
+import ipaddress
 import logging
 import os
 import secrets
@@ -21,6 +22,7 @@ from pathlib import Path
 
 import jwt
 import pytest
+from pydantic import SecretStr
 
 from gameframework.config import Settings
 from gameframework.services.secrets import ensure_signing_key
@@ -38,6 +40,8 @@ def _settings(data_dir: Path) -> Settings:
         player_tcp_host="event.example.com",
         event_domain="event.example.com",
         tcp_port_range=(20000, 29999),
+        player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
+        proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
     )
 
 

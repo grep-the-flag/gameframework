@@ -10,6 +10,7 @@ same local-helper pattern `tests/auth/test_signing_key.py` uses for
 """
 
 import base64
+import ipaddress
 import logging
 import os
 import uuid
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import text
 
 from gameframework.config import Settings, VaultKey
@@ -52,6 +54,8 @@ def _settings(vault_key: object = None, **overrides: object) -> Settings:
         player_tcp_host="event.example.com",
         event_domain="event.example.com",
         tcp_port_range=(20000, 29999),
+        player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
+        proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
         vault_key=vault_key,
     )
     defaults.update(overrides)

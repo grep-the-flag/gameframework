@@ -20,11 +20,13 @@ Four things this suite binds by mutation once the implementation exists
 - (resolver behaviour is `test_resolver.py`'s, Step 3).
 """
 
+import ipaddress
 from pathlib import Path
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -50,6 +52,8 @@ def _settings(dropin_dir: Path) -> Settings:
         player_tcp_host="event.example.com",
         event_domain="event.example.com",
         tcp_port_range=(20000, 29999),
+        player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
+        proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
     )
 
 
@@ -69,6 +73,8 @@ def test_dropin_dir_defaults_to_a_subdirectory_of_data_dir(tmp_path: Path) -> No
         player_tcp_host="event.example.com",
         event_domain="event.example.com",
         tcp_port_range=(20000, 29999),
+        player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
+        proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
     )
 
     assert settings.dropin_dir == tmp_path / "data" / "dropin"
@@ -113,6 +119,8 @@ def test_dropin_dir_override_is_kept_rather_than_replaced(tmp_path: Path) -> Non
         player_tcp_host="event.example.com",
         event_domain="event.example.com",
         tcp_port_range=(20000, 29999),
+        player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
+        proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
     )
 
     assert settings.dropin_dir == override

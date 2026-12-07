@@ -12,10 +12,12 @@ the test client's `db_session` override (`main.py`'s `lifespan`), so the
 admin it mints is visible to that same test's own isolated transaction.
 """
 
+import ipaddress
 import stat
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -37,6 +39,8 @@ def _settings(data_dir: Path) -> Settings:
         player_tcp_host="event.example.com",
         event_domain="event.example.com",
         tcp_port_range=(20000, 29999),
+        player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
+        proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
     )
 
 

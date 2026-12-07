@@ -29,6 +29,7 @@ REQUIRED = {
     "GF_PLAYER_TCP_HOST": "tcp.event.test",
     "GF_EVENT_DOMAIN": "event.test",
     "GF_TCP_PORT_RANGE": "20000-20099",
+    "GF_PLAYER_NETWORK_CIDR": "198.51.100.0/24",
     "GF_AGENT_SECRET": "s" * 40,
     "GF_PROXY_SECRET": "p" * 40,
     "DOCKER_SOCKET_GID": "991",

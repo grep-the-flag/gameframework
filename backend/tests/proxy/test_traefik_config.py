@@ -1,0 +1,826 @@
+"""M3-Task-Plan.md Task 6: the proxy's dynamic configuration, rendered from `minigame_instance` and
+`minigame_port` (api-surface.md §2.3; ADR-0008 rules 3, 4, 7, 8 and "A paused run publishes no
+TCP routers"; data-model.md §3.15/§3.16; ADR-0022; orchestrator-agent-contract.md §3.2, §5.6).
+
+Daniel's rulings (Task 6 Step 1 report) settle what the documents leave open:
+
+- Q1: the catch-all carries the same `forwardAuth` middleware as a game router, in front of
+  `noop@internal`, so its answer is the forward-auth denial by construction.
+- Q2: a game router's chain is the player-network allowlist and `forwardAuth` to
+  `http://backend:8000/internal/forward-auth` with `X-Team-Id`/`X-User-Id` as response headers.
+- Q3: the framework's own routers are rendered here: the host of `GF_FRONTEND_ORIGIN`,
+  `/api/v1` to the API, everything else to the frontend, `/internal/` never routed; the allowlist
+  and no `forwardAuth`.
+- Q4: every HTTP router on `websecure` alone, with `tls: {}`; nothing on `web`.
+- Q5: only the run that is `running` or `paused` is rendered; its HTTP routers in both, its TCP
+  routers only while `running`.
+
+Which router a request reaches is asserted through `_route`, a reading of the rule subset this
+renderer emits under Traefik's selection (the highest priority wins, a router without one takes its
+rule's length). It refuses any other matcher rather than guess at it. The live binding of this
+document to a running Traefik is Task 8's integration suite, not this file's.
+"""
+
+import hmac
+import ipaddress
+import itertools
+import logging
+import re
+import uuid
+from collections.abc import Iterator
+from typing import Any
+from urllib.parse import urlsplit
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
+from sqlalchemy.orm import Session
+
+from gameframework.api.middleware import REQUEST_ID_HEADER
+from gameframework.config import Settings, get_settings
+from gameframework.db.models.authoring import EventDefinition
+from gameframework.db.models.runs import EventRun, RunStatus
+from gameframework.db.models.runtime import MinigameInstance, PortContainer
+from gameframework.main import app, create_app
+from gameframework.services.proxy_config import render_traefik_config
+
+from ..conftest import (
+    make_challenge,
+    make_companion_block,
+    make_event_definition,
+    make_event_run,
+    make_installed_artifact,
+    make_minigame_instance,
+    make_minigame_manifest,
+    make_minigame_port,
+)
+
+ALLOWLIST = "gf-player-network"
+# challenge.order_num is unique per definition, and a run here may hold several games.
+_ORDER = itertools.count(1)
+FORWARD_AUTH = "gf-forward-auth"
+
+
+# --- fixtures ------------------------------------------------------------------------------------
+
+
+def _settings(**update: Any) -> Settings:
+    return get_settings().model_copy(update=update)
+
+
+def _game(
+    db_session: Session,
+    run: EventRun,
+    *,
+    hostname: str | None,
+    http: dict[str, Any] | None = None,
+    companion: dict[str, Any] | None = None,
+    in_store: bool = True,
+    minigame_id: str | None = None,
+) -> MinigameInstance:
+    """One minigame of `run`: the challenge pinning it, the store row its pin resolves to (unless
+    `in_store` is false) and its instance row, as the preflight leaves them (data-model.md
+    §3.15). Given the `minigame_id` of a game already pinned by `run`'s definition, only the
+    instance row is added — the same game in another run of that definition."""
+    digest = "sha256:" + "a" * 64
+    companion_digest = "sha256:" + "c" * 64 if companion is not None else None
+    if minigame_id is not None:
+        return make_minigame_instance(
+            db_session, run, minigame_id=minigame_id, hostname=hostname, image_digest=digest
+        )
+    minigame_id = f"mini-{uuid.uuid4().hex[:8]}"
+    definition = db_session.get(EventDefinition, run.event_definition_id)
+    make_challenge(
+        db_session,
+        definition,
+        order_num=next(_ORDER),
+        minigame_id=minigame_id,
+        minigame_version="1.0.0",
+        minigame_image_digest=digest,
+        minigame_companion_image_digest=companion_digest,
+    )
+    manifest_overrides: dict[str, Any] = {"http": http or {"port": 8000}}
+    if companion is not None:
+        manifest_overrides["companion"] = make_companion_block(
+            minigame_id, companion_digest or "", **companion
+        )
+    if in_store:
+        make_installed_artifact(
+            db_session,
+            artifact_id=minigame_id,
+            version="1.0.0",
+            manifest=make_minigame_manifest(minigame_id, "1.0.0", **manifest_overrides),
+            image_digest=digest,
+            companion_image_digest=companion_digest,
+        )
+    return make_minigame_instance(
+        db_session,
+        run,
+        minigame_id=minigame_id,
+        hostname=hostname,
+        image_digest=digest,
+        companion_image_ref=f"ghcr.io/org/{minigame_id}-companion" if companion else None,
+        companion_image_digest=companion_digest,
+    )
+
+
+def _running(
+    db_session: Session,
+    status: RunStatus = RunStatus.running,
+    definition: EventDefinition | None = None,
+) -> EventRun:
+    return make_event_run(db_session, definition, status=status)
+
+
+def _name(instance: MinigameInstance) -> str:
+    return f"gf-{instance.id.hex}"
+
+
+def _upstream(instance: MinigameInstance, role: str) -> str:
+    # orchestrator-agent-contract.md §3.2: a container's handle is its alias on its proxy network.
+    return f"gf-{instance.id.hex}-{role}"
+
+
+def _routers_of(config: dict[str, Any], instance: MinigameInstance) -> list[str]:
+    """Every HTTP router whose service is one of `instance`'s — by what it targets, not by name."""
+    services = config["http"]["services"]
+    handle = instance.id.hex
+    return [
+        name
+        for name, router in config["http"]["routers"].items()
+        if handle in str(services.get(router["service"], {}))
+    ]
+
+
+def _http_url(config: dict[str, Any], router: str) -> str:
+    service = config["http"]["routers"][router]["service"]
+    servers = config["http"]["services"][service]["loadBalancer"]["servers"]
+    assert len(servers) == 1
+    return str(servers[0]["url"])
+
+
+def _tcp_address(config: dict[str, Any], router: str) -> str:
+    service = config["tcp"]["routers"][router]["service"]
+    servers = config["tcp"]["services"][service]["loadBalancer"]["servers"]
+    assert len(servers) == 1
+    return str(servers[0]["address"])
+
+
+_TERM = re.compile(r"^(!?)(Host|HostRegexp|PathPrefix)\(`([^`]*)`\)$")
+
+
+def _matches(rule: str, host: str, path: str) -> bool:
+    for term in rule.split(" && "):
+        found = _TERM.match(term)
+        if found is None:
+            raise AssertionError(f"_route does not read the matcher {term!r}")
+        negated, matcher, value = found.groups()
+        if matcher == "Host":
+            hit = host.lower() == value.lower()
+        elif matcher == "HostRegexp":
+            hit = re.search(value, host) is not None
+        else:
+            hit = path.startswith(value)
+        if hit == bool(negated):
+            return False
+    return True
+
+
+def _route(config: dict[str, Any], host: str, path: str) -> str | None:
+    """The HTTP router a request on `websecure` reaches, or None when no router matches."""
+    candidates = [
+        (router.get("priority") or len(router["rule"]), name)
+        for name, router in config["http"]["routers"].items()
+        if "websecure" in router["entryPoints"] and _matches(router["rule"], host, path)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    if len(candidates) > 1:
+        assert candidates[0][0] != candidates[1][0], f"tie between {candidates[:2]}"
+    return candidates[0][1]
+
+
+# --- the player-network CIDR setting -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cidr", ["192.0.2.0/24", "2001:db8:5::/48"])
+def test_the_player_network_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, cidr: str
+) -> None:
+    monkeypatch.setenv("GF_PLAYER_NETWORK_CIDR", cidr)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.player_network_cidr == ipaddress.ip_network(cidr)
+
+
+def test_the_player_network_has_no_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Like frontend_origin: a value that looks right in tests and is wrong in production — every
+    # published route would accept a network players are not on, or refuse the one they are.
+    monkeypatch.delenv("GF_PLAYER_NETWORK_CIDR", raising=False)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("player_network_cidr",)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "   ", "192.0.2.1/24", "192.0.2.0/24,198.51.100.0/24", "players", "192.0.2.0/33"],
+    ids=["blank", "spaces", "host-bits", "two-networks", "name", "bad-prefix"],
+)
+def test_a_player_network_that_is_not_one_cidr_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # data-model.md §3.16: "one CIDR". An empty variable is a value, not an absence.
+    monkeypatch.setenv("GF_PLAYER_NETWORK_CIDR", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("player_network_cidr",)]
+
+
+# --- HTTP routers per instance -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("label", "port"), [("ahab", 8000), ("moby", 3000)])
+def test_a_player_facing_instance_gets_one_http_router_to_its_main_container(
+    db_session: Session, label: str, port: int
+) -> None:
+    run = _running(db_session)
+    hostname = f"{label}.event.example.com"
+    instance = _game(db_session, run, hostname=hostname, http={"port": port})
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert _routers_of(config, instance) == [_name(instance)]
+    router = config["http"]["routers"][_name(instance)]
+    assert router["rule"] == f"Host(`{hostname}`)"
+    assert _http_url(config, _name(instance)) == f"http://{_upstream(instance, 'main')}:{port}"
+
+
+def test_an_instance_without_a_hostname_gets_no_http_router(db_session: Session) -> None:
+    # data-model.md §3.15: a null hostname is a game with no web surface; it publishes no HTTP
+    # router at all (ADR-0008 rule 6, the structural form).
+    run = _running(db_session)
+    headless = _game(db_session, run, hostname=None, http={"port": 8000, "player_facing": False})
+    published = _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert _routers_of(config, headless) == []
+    assert _routers_of(config, published) == [_name(published)]
+
+
+@pytest.mark.parametrize("port", [3000, 4173])
+def test_a_companion_serving_the_web_surface_gets_the_one_http_router(
+    db_session: Session, port: int
+) -> None:
+    # data-model.md §3.15, ADR-0022: the companion when the manifest declares companion.http_port.
+    run = _running(db_session)
+    instance = _game(
+        db_session,
+        run,
+        hostname="ahab.event.example.com",
+        http={"port": 8000, "player_facing": False},
+        companion={"http_port": port},
+    )
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert _routers_of(config, instance) == [_name(instance)]
+    assert _http_url(config, _name(instance)) == f"http://{_upstream(instance, 'companion')}:{port}"
+
+
+def test_an_instance_whose_pin_left_the_store_is_skipped_and_named(
+    db_session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Without the manifest there is no port to route to. The host then falls to the catch-all —
+    # refused — and the rest of the run stays routed: one bad instance beside a good one.
+    run = _running(db_session)
+    missing = _game(db_session, run, hostname="gone.event.example.com", in_store=False)
+    present = _game(db_session, run, hostname="ahab.event.example.com")
+
+    with caplog.at_level(logging.WARNING, logger="gameframework.services.proxy_config"):
+        config = render_traefik_config(db_session, _settings())
+
+    assert _routers_of(config, missing) == []
+    assert _routers_of(config, present) == [_name(present)]
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert str(missing.id) in caplog.records[0].getMessage()
+
+
+# --- TCP routers per live port row ---------------------------------------------------------------
+
+
+def test_each_live_port_row_gets_one_tcp_router_to_the_container_it_names(
+    db_session: Session,
+) -> None:
+    run = _running(db_session)
+    instance = _game(
+        db_session,
+        run,
+        hostname=None,
+        http={"port": 8000, "player_facing": False},
+        companion={"tcp_ports": [{"port": 2222, "protocol": "tcp"}]},
+    )
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+    make_minigame_port(
+        db_session,
+        instance,
+        container_port=2222,
+        host_port=20002,
+        container=PortContainer.companion,
+    )
+
+    config = render_traefik_config(db_session, _settings())
+
+    routers = config["tcp"]["routers"]
+    assert set(routers) == {"gf-tcp-20001", "gf-tcp-20002"}
+    for port in (20001, 20002):
+        # orchestrator-agent-contract.md §5.6: the entrypoint the agent names gf-tcp-<port>.
+        assert routers[f"gf-tcp-{port}"]["entryPoints"] == [f"gf-tcp-{port}"]
+        assert routers[f"gf-tcp-{port}"]["rule"] == "HostSNI(`*`)"
+    assert _tcp_address(config, "gf-tcp-20001") == f"{_upstream(instance, 'main')}:22"
+    assert _tcp_address(config, "gf-tcp-20002") == f"{_upstream(instance, 'companion')}:2222"
+
+
+def test_a_released_port_row_gets_no_tcp_router(db_session: Session) -> None:
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname=None, http={"port": 8000, "player_facing": False})
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+    make_minigame_port(
+        db_session,
+        instance,
+        container_port=23,
+        host_port=20002,
+        released_at=run.created_at,
+    )
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert set(config["tcp"]["routers"]) == {"gf-tcp-20001"}
+
+
+@pytest.mark.parametrize(
+    ("status", "tcp_routers"),
+    [(RunStatus.running, {"gf-tcp-20001"}), (RunStatus.paused, set())],
+)
+def test_a_paused_run_renders_no_tcp_router_and_keeps_its_http_routers(
+    db_session: Session, status: RunStatus, tcp_routers: set[str]
+) -> None:
+    # ADR-0008, "A paused run publishes no TCP routers"; the HTTP tier's pause is forward-auth's
+    # (api-surface.md §2.6), so its routers stay.
+    run = _running(db_session, status)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert set(config["tcp"]["routers"]) == tcp_routers
+    assert _routers_of(config, instance) == [_name(instance)]
+
+
+# --- which run ------------------------------------------------------------------------------------
+
+
+def test_only_the_running_or_paused_run_is_rendered(db_session: Session) -> None:
+    # The wrong answers are rows of their own, inserted first and under the same hostname
+    # (unique per run only, data-model.md §3.15), so an unfiltered read routes to them. All three
+    # runs are of one definition and the same game, so the pins resolve for every one of them and
+    # only the run filter can keep the other two out.
+    hostname = "ahab.event.example.com"
+    definition = make_event_definition(db_session)
+    finished = _running(db_session, RunStatus.finished, definition)
+    old = _game(db_session, finished, hostname=hostname)
+    make_minigame_port(db_session, old, container_port=22, host_port=20009)
+    created = _running(db_session, RunStatus.created, definition)
+    next_up = _game(db_session, created, hostname=hostname, minigame_id=old.minigame_id)
+    make_minigame_port(db_session, next_up, container_port=22, host_port=20008)
+    run = _running(db_session, RunStatus.running, definition)
+    current = _game(db_session, run, hostname=hostname, minigame_id=old.minigame_id)
+    make_minigame_port(db_session, current, container_port=22, host_port=20001)
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert _routers_of(config, old) == []
+    assert _routers_of(config, next_up) == []
+    assert _routers_of(config, current) == [_name(current)]
+    assert set(config["tcp"]["routers"]) == {"gf-tcp-20001"}
+
+
+def test_without_a_running_or_paused_run_no_game_is_routed(db_session: Session) -> None:
+    created = _running(db_session, RunStatus.created)
+    instance = _game(db_session, created, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert _routers_of(config, instance) == []
+    assert config["tcp"]["routers"] == {}
+    assert set(config["http"]["routers"]) == {"gf-api", "gf-frontend", "gf-catch-all"}
+
+
+# --- rule 7: the player network on every published router ----------------------------------------
+
+
+@pytest.mark.parametrize("cidr", ["192.0.2.0/24", "2001:db8:5::/48"])
+def test_every_router_carries_the_configured_player_network(db_session: Session, cidr: str) -> None:
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    config = render_traefik_config(
+        db_session, _settings(player_network_cidr=ipaddress.ip_network(cidr))
+    )
+
+    http_routers = config["http"]["routers"]
+    assert set(http_routers) == {"gf-api", "gf-frontend", "gf-catch-all", _name(instance)}
+    for name, router in http_routers.items():
+        assert router["middlewares"][0] == ALLOWLIST, name
+    assert config["http"]["middlewares"][ALLOWLIST] == {"ipAllowList": {"sourceRange": [cidr]}}
+    assert set(config["tcp"]["routers"]) == {"gf-tcp-20001"}
+    for name, router in config["tcp"]["routers"].items():
+        assert router["middlewares"] == [ALLOWLIST], name
+    assert config["tcp"]["middlewares"][ALLOWLIST] == {"ipAllowList": {"sourceRange": [cidr]}}
+
+
+# --- entrypoints ----------------------------------------------------------------------------------
+
+
+def test_every_http_router_names_websecure_alone_with_tls(db_session: Session) -> None:
+    # A router naming no entrypoint attaches to every one, the ping's included (Task 6 Step 2).
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings())
+
+    # The set first: a loop over no routers holds for any renderer.
+    routers = config["http"]["routers"]
+    assert set(routers) == {"gf-api", "gf-frontend", "gf-catch-all", _name(instance)}
+    for name, router in routers.items():
+        assert router["entryPoints"] == ["websecure"], name
+        assert router["tls"] == {}, name
+
+
+# --- the framework's own routers ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "origin", ["https://app.event.example.com", "https://play.other.test:8443"]
+)
+def test_the_framework_host_routes_the_api_and_the_frontend_and_never_internal(
+    db_session: Session, origin: str
+) -> None:
+    host = urlsplit(origin).hostname
+    assert host is not None
+    config = render_traefik_config(db_session, _settings(frontend_origin=origin))
+
+    assert _route(config, host, "/api/v1/auth/session") == "gf-api"
+    assert _route(config, host, "/api/v1") == "gf-api"
+    assert _route(config, host, "/") == "gf-frontend"
+    assert _route(config, host, "/challenges") == "gf-frontend"
+    assert _route(config, host, "/internal/traefik-config") is None
+    assert _route(config, host, "/internal/forward-auth") is None
+    assert _http_url(config, "gf-api") == "http://backend:8000"
+    assert _http_url(config, "gf-frontend") == "http://frontend:8080"
+
+
+def test_the_framework_routers_carry_the_allowlist_and_no_forward_auth(
+    db_session: Session,
+) -> None:
+    config = render_traefik_config(db_session, _settings())
+
+    for name in ("gf-api", "gf-frontend"):
+        assert config["http"]["routers"][name]["middlewares"] == [ALLOWLIST], name
+
+
+# --- rule 8: the catch-all ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("domain", ["event.example.com", "ctf.example.org"])
+def test_an_unmatched_host_under_the_event_domain_reaches_the_catch_all(
+    db_session: Session, domain: str
+) -> None:
+    run = _running(db_session)
+    game_host = f"ahab.{domain}"
+    instance = _game(db_session, run, hostname=game_host)
+    framework_host = f"app.{domain}"
+
+    config = render_traefik_config(
+        db_session, _settings(event_domain=domain, frontend_origin=f"https://{framework_host}")
+    )
+
+    assert _route(config, f"nosuch.{domain}", "/") == "gf-catch-all"
+    assert _route(config, f"NOSUCH.{domain.upper()}", "/") == "gf-catch-all"
+    assert _route(config, game_host, "/") == _name(instance)
+    assert _route(config, framework_host, "/internal/traefik-config") is None
+    assert _route(config, "nosuch.elsewhere.test", "/") is None
+
+
+def test_the_catch_all_answers_through_the_game_routers_own_chain(db_session: Session) -> None:
+    # Ruling Q1: the same forwardAuth, in front of noop@internal — the denial by construction.
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings())
+
+    catch_all = config["http"]["routers"]["gf-catch-all"]
+    game = config["http"]["routers"][_name(instance)]
+    assert game["middlewares"] == [ALLOWLIST, FORWARD_AUTH]
+    assert catch_all["middlewares"] == game["middlewares"]
+    assert catch_all["service"] == "noop@internal"
+    assert config["http"]["middlewares"][FORWARD_AUTH] == {
+        "forwardAuth": {
+            "address": "http://backend:8000/internal/forward-auth",
+            "authResponseHeaders": ["X-Team-Id", "X-User-Id"],
+        }
+    }
+
+
+# --- Step 3: GF_PROXY_SECRET ---------------------------------------------------------------------
+
+SECRET = "proxy-secret-0123456789-abcdefghij"
+OTHER_SECRET = "another-proxy-secret-9876543210-zyx"
+SECRET_HEADER = "X-Gameframework-Proxy-Secret"
+CONFIG_PATH = "/internal/traefik-config"
+
+
+@pytest.mark.parametrize("secret", [SECRET, OTHER_SECRET])
+def test_the_proxy_secret_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    monkeypatch.setenv("GF_PROXY_SECRET", secret)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.proxy_secret.get_secret_value() == secret
+
+
+def test_the_proxy_secret_has_no_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GF_PROXY_SECRET", raising=False)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("proxy_secret",)]
+
+
+def test_a_proxy_secret_of_exactly_32_printable_characters_is_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "a b~" + "x" * 28
+    monkeypatch.setenv("GF_PROXY_SECRET", secret)
+    assert Settings().proxy_secret.get_secret_value() == secret  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "x" * 31,
+        " " + "x" * 40,
+        "x" * 40 + " ",
+        "\t" + "x" * 40,
+        "x" * 40 + "\n",
+        " " * 40,
+        "x" * 20 + "é" + "x" * 20,
+        "x" * 20 + "\x01" + "x" * 20,
+    ],
+    ids=[
+        "31",
+        "leading",
+        "trailing",
+        "leading-tab",
+        "trailing-newline",
+        "blank",
+        "non-ascii",
+        "ctl",
+    ],
+)
+def test_a_proxy_secret_outside_the_agent_secrets_form_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    # Ruling Q6: the agent secret's form (orchestrator-agent-contract.md §2.1) — printable ASCII,
+    # at least 32 characters, no leading or trailing whitespace. The rule, never the value.
+    monkeypatch.setenv("GF_PROXY_SECRET", secret)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("proxy_secret",)]
+    assert secret not in str(excinfo.value)
+
+
+def test_the_proxy_secret_is_not_rendered(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GF_PROXY_SECRET", SECRET)
+    settings = Settings()  # type: ignore[call-arg]
+    assert SECRET not in repr(settings)
+    assert SECRET not in str(settings)
+
+
+# --- Step 3: frontend_origin is an origin --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "origin", ["https://app.event.example.com", "http://localhost:5173", "https://[2001:db8::1]"]
+)
+def test_an_origin_is_accepted(monkeypatch: pytest.MonkeyPatch, origin: str) -> None:
+    monkeypatch.setenv("GF_FRONTEND_ORIGIN", origin)
+    assert Settings().frontend_origin == origin  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "",
+        "app.event.example.com",
+        "https://",
+        "https://app.event.example.com/",
+        "https://app.event.example.com/app",
+        "https://app.event.example.com?next=1",
+        "https://app.event.example.com#top",
+        "https://app.event.example.com?",
+        "https://app.event.example.com#",
+        "https://user@app.event.example.com",
+        "https://user:pass@app.event.example.com",
+    ],
+    ids=[
+        "blank",
+        "no-scheme",
+        "no-host",
+        "root-path",
+        "path",
+        "query",
+        "fragment",
+        "empty-query",
+        "empty-fragment",
+        "user",
+        "user-password",
+    ],
+)
+def test_a_frontend_origin_that_is_not_an_origin_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    # Daniel's Step 3 ruling: scheme and host, no path, query or fragment. Each refusal its own
+    # case. The renderer publishes the framework under this host, and CORS compares the request's
+    # Origin header against the whole value, which never carries a path.
+    monkeypatch.setenv("GF_FRONTEND_ORIGIN", origin)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("frontend_origin",)]
+
+
+# --- Step 3: GET /internal/traefik-config --------------------------------------------------------
+
+
+@pytest.fixture
+def configured(db_session: Session) -> Iterator[list[Settings]]:
+    """The app's settings with a proxy secret this file chooses; a test may swap the value."""
+    holder = [_settings(proxy_secret=SecretStr(SECRET))]
+    app.dependency_overrides[get_settings] = lambda: holder[0]
+    try:
+        yield holder
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
+
+
+def _poll(client: TestClient, secret: str | None, request_id: str, method: str = "GET") -> Any:
+    headers = {REQUEST_ID_HEADER: request_id}
+    if secret is not None:
+        headers[SECRET_HEADER] = secret
+    return client.request(method, CONFIG_PATH, headers=headers)
+
+
+@pytest.mark.parametrize("secret", [SECRET, OTHER_SECRET])
+def test_a_poll_with_the_configured_secret_answers_the_rendered_configuration(
+    raw_client: TestClient, db_session: Session, configured: list[Settings], secret: str
+) -> None:
+    configured[0] = _settings(proxy_secret=SecretStr(secret))
+    run = _running(db_session)
+    _game(db_session, run, hostname="ahab.event.example.com")
+
+    response = _poll(raw_client, secret, "poll-ok")
+
+    assert response.status_code == 200
+    assert response.json() == render_traefik_config(db_session, configured[0])
+
+
+_REFUSED_GET = [
+    ("GET", None),
+    ("GET", ""),
+    ("GET", OTHER_SECRET),
+    ("GET", SECRET[:-1]),
+    ("GET", SECRET + "x"),
+    ("GET", SECRET.upper()),
+]
+# Daniel's Step 3 fold: any other method answers the same 404, with the secret or without it.
+_OTHER_METHODS = [
+    (method, presented)
+    for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+    for presented in (None, OTHER_SECRET, SECRET)
+]
+
+
+@pytest.mark.parametrize(
+    ("method", "presented"),
+    _REFUSED_GET + _OTHER_METHODS,
+    ids=[
+        "GET-missing",
+        "GET-empty",
+        "GET-other",
+        "GET-prefix",
+        "GET-extended",
+        "GET-case",
+        *(
+            f"{method}-{label}"
+            for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+            for label in ("missing", "wrong", "right")
+        ),
+    ],
+)
+def test_a_poll_without_the_secret_is_answered_as_an_unserved_path(
+    raw_client: TestClient, configured: list[Settings], method: str, presented: str | None
+) -> None:
+    # Daniel's Step 3 ruling: `404 route_not_found`, byte-identical to a path no route serves,
+    # missing and wrong alike — and for every method but GET whatever is presented. One request id
+    # for both, the only value that would otherwise differ. Against a route that does not exist the
+    # GET cases pass too — absence is what they imitate; the 200 above and the log line below are
+    # what bind the route.
+    refused = _poll(raw_client, presented, "poll-refused", method)
+    unserved = raw_client.request(
+        method, "/internal/no-such-route", headers={REQUEST_ID_HEADER: "poll-refused"}
+    )
+
+    assert refused.status_code == 404
+    if method != "HEAD":  # a HEAD response carries no body; its headers are compared below
+        assert refused.json()["code"] == "route_not_found"
+    assert refused.content == unserved.content
+    assert dict(refused.headers) == dict(unserved.headers)
+
+
+@pytest.mark.parametrize("presented", [None, OTHER_SECRET], ids=["missing", "wrong"])
+def test_a_refused_poll_is_logged_without_any_value(
+    raw_client: TestClient,
+    configured: list[Settings],
+    caplog: pytest.LogCaptureFixture,
+    presented: str | None,
+) -> None:
+    # Daniel's Step 3 ruling: a misconfigured Traefik shows up in the backend's log — the fact
+    # alone, never the configured secret or what was presented.
+    with caplog.at_level(logging.DEBUG):
+        _poll(raw_client, presented, "poll-logged")
+
+    refusals = [r for r in caplog.records if r.getMessage() == "traefik-config poll refused"]
+    assert [(r.name, r.levelno) for r in refusals] == [("gameframework.api.proxy", logging.WARNING)]
+    for record in caplog.records:
+        assert SECRET not in record.getMessage()
+        assert OTHER_SECRET not in record.getMessage()
+
+
+def test_an_accepted_poll_logs_no_refusal(
+    raw_client: TestClient, configured: list[Settings], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        response = _poll(raw_client, SECRET, "poll-quiet")
+    assert response.status_code == 200
+    assert not [r for r in caplog.records if "poll refused" in r.getMessage()]
+
+
+@pytest.mark.parametrize("presented", [SECRET, OTHER_SECRET, None], ids=["right", "wrong", "none"])
+def test_the_secret_is_compared_in_constant_time(
+    raw_client: TestClient,
+    configured: list[Settings],
+    monkeypatch: pytest.MonkeyPatch,
+    presented: str | None,
+) -> None:
+    # A timing difference is not observable from a unit test; what is, is that the comparison is
+    # hmac.compare_digest over the bytes of both values and nothing else decides — one call per
+    # poll, whatever was presented.
+    calls: list[tuple[bytes, bytes]] = []
+    real = hmac.compare_digest
+
+    def spy(a: bytes, b: bytes) -> bool:
+        calls.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(hmac, "compare_digest", spy)
+    _poll(raw_client, presented, "poll-timed")
+
+    assert calls == [((presented or "").encode(), SECRET.encode())]
+
+
+def test_the_route_is_kept_out_of_the_published_schema() -> None:
+    # Global Constraints: a proxy-internal route is excluded by include_in_schema=False, reported.
+    assert CONFIG_PATH not in create_app().openapi()["paths"]
+
+
+def test_the_configuration_is_reachable_through_no_router(db_session: Session) -> None:
+    # The document lists every hostname (ADR-0008): whatever host a request names, a request for
+    # the route reaches no router that forwards to the API. A game router forwards to the game, the
+    # catch-all to forward-auth's denial, and the framework host to nothing.
+    run = _running(db_session)
+    _game(db_session, run, hostname="ahab.event.example.com")
+    config = render_traefik_config(db_session, _settings())
+    services = config["http"]["services"]
+
+    to_api = {
+        name
+        for name, router in config["http"]["routers"].items()
+        if "backend:" in str(services.get(router["service"], {}))
+    }
+    assert to_api == {"gf-api"}
+    for host in ("app.event.example.com", "ahab.event.example.com", "nosuch.event.example.com"):
+        for path in (CONFIG_PATH, "/internal/forward-auth", "/internal/"):
+            assert _route(config, host, path) not in to_api, (host, path)
+    assert _route(config, "app.event.example.com", CONFIG_PATH) is None

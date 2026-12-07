@@ -26,6 +26,16 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    # The fixtures are test images, not shipped ones: their base-image bumps arrive as one PR,
+    # majors included.
+    groups:
+      fixtures:
+        patterns:
+          - "*"
+        update-types:
+          - major
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: /

@@ -266,8 +266,9 @@ def test_development_mounts_the_checkouts_source_into_the_dev_servers(
 def test_development_keeps_the_worker_and_the_migrations_on_the_production_image(
     stack: dict[str, Any], dev_stack: dict[str, Any], name: str
 ) -> None:
-    # The overlay takes the API and the frontend to their dev stages, and nothing else.
-    assert service(dev_stack, name)["build"] == service(stack, name)["build"]
+    # The overlay takes the API and the frontend to their dev stages, and nothing else. The worker
+    # builds nothing in either: it runs the migration's build.
+    assert service(dev_stack, name).get("build") == service(stack, name).get("build")
     assert service(dev_stack, name)["image"] == service(stack, name)["image"]
 
 
@@ -476,11 +477,11 @@ def test_the_agent_probes_the_proxy_over_the_network_they_alone_share(
 
 @pytest.mark.parametrize("name", ["backend", "worker", "migrate"])
 def test_the_backend_image_runs_its_production_target(stack: dict[str, Any], name: str) -> None:
-    # ADR-0021: one image, three start commands, separate containers — the shipped image.
-    svc, backend = service(stack, name), service(stack, "backend")
-    assert svc["build"]["target"] == "prod"
-    assert svc["build"] == backend["build"]
-    assert svc["image"] == backend["image"]
+    # ADR-0021: one image, three start commands, separate containers — the shipped image, built
+    # once, by the migration (the one-builder tests below).
+    migrate = service(stack, "migrate")
+    assert migrate["build"]["target"] == "prod"
+    assert service(stack, name)["image"] == migrate["image"]
 
 
 @pytest.mark.parametrize("name", ["backend", "worker", "migrate"])
@@ -605,7 +606,13 @@ def test_gf_data_dir_governs_no_container(host_value: str | None) -> None:
 
 
 def test_every_pulled_image_is_pinned_by_digest(stack: dict[str, Any]) -> None:
-    pulled = {name: svc["image"] for name, svc in stack["services"].items() if "build" not in svc}
+    # Not the names a service of the stack builds: the API and the worker run the migration's.
+    built = _builders(stack)
+    pulled = {
+        name: svc["image"]
+        for name, svc in stack["services"].items()
+        if "build" not in svc and svc["image"] not in built
+    }
     assert pulled  # db, traefik and the callback ingress are pulled
     for name, image in pulled.items():
         assert re.search(r"@sha256:[0-9a-f]{64}$", image), name
@@ -614,3 +621,70 @@ def test_every_pulled_image_is_pinned_by_digest(stack: dict[str, Any]) -> None:
 def test_the_frontend_is_its_own_nginx(stack: dict[str, Any]) -> None:
     # ADR-0021: the React build served by its own nginx — the Dockerfile's `prod` stage.
     assert service(stack, "frontend")["build"]["target"] == "prod"
+
+
+@pytest.mark.parametrize("which", ["production", "development"])
+def test_every_build_context_holds_the_dockerfile_it_names(
+    configs: dict[str, dict[str, Any]], which: str
+) -> None:
+    # An overlay that sets only a build's target inherits its context from the base file; where
+    # the base declares no build, the context falls back to the project directory, which holds no
+    # Dockerfile.
+    dockerfiles = {
+        name: Path(svc["build"]["context"]) / svc["build"].get("dockerfile", "Dockerfile")
+        for name, svc in configs[which]["services"].items()
+        if "build" in svc
+    }
+    assert dockerfiles
+    assert {name: str(path) for name, path in dockerfiles.items() if not path.is_file()} == {}
+
+
+# --- one builder per image name -------------------------------------------------------------
+#
+# Compose builds an image name once per service that declares a build for it, and the builds
+# differ. Compose 5.1.3 (CI's) then labels every container of that name with the digest of
+# whichever build its map iteration visits last, not the one the tag ended on, and the next `up`
+# reads the mismatch as an outdated image and recreates them: a frontend release recreated the API
+# and the worker (PR #81). One builder per name gives one build and one digest.
+
+
+def _builders(stack: dict[str, Any]) -> dict[str, list[str]]:
+    """Each image name a service of the stack builds, with the services that build it."""
+    builders: dict[str, list[str]] = {}
+    for name, svc in sorted(stack["services"].items()):
+        if "build" in svc and "image" in svc:
+            builders.setdefault(svc["image"], []).append(name)
+    return builders
+
+
+@pytest.fixture(scope="module")
+def configs(stack: dict[str, Any], dev_stack: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {"production": stack, "development": dev_stack}
+
+
+@pytest.mark.parametrize("which", ["production", "development"])
+def test_each_built_image_name_has_one_builder(
+    configs: dict[str, dict[str, Any]], which: str
+) -> None:
+    builders = _builders(configs[which])
+    assert builders  # the backend's images are built
+    assert {image: names for image, names in builders.items() if len(names) > 1} == {}
+
+
+@pytest.mark.parametrize("which", ["production", "development"])
+def test_every_reference_to_a_built_image_name_has_its_builder_in_the_same_config(
+    configs: dict[str, dict[str, Any]], which: str
+) -> None:
+    # A name built in either config is a local one, never pulled: where a config references it
+    # without building it, `up` on a fresh daemon has nothing to run, and on an old one runs a
+    # stale image. The overlay retargets the API's build — which is why the migration, not the
+    # API, builds the production image.
+    built = {image for config in configs.values() for image in _builders(config)}
+    stack = configs[which]
+    references = {
+        name: svc["image"]
+        for name, svc in stack["services"].items()
+        if "build" not in svc and svc.get("image") in built
+    }
+    builders = _builders(stack)
+    assert {name: image for name, image in references.items() if image not in builders} == {}

@@ -17,10 +17,13 @@ services:
       - dev-host
 
   # The dev stage's command is uvicorn with --reload, over the checkout's source. A tag of its
-  # own: the worker and the migration still build the production image, and one tag built from
-  # two stages would leave whichever built last running both.
+  # own: the worker and the migration still run the production image, and one tag built from
+  # two stages would leave whichever built last running both. The context is stated here because
+  # compose.yaml's API builds nothing (the migration is the backend image's one builder), so
+  # there is no build for this one to inherit it from.
   backend:
     build:
+      context: backend
       target: dev
     image: gameframework-backend:dev
     ports:

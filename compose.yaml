@@ -33,10 +33,6 @@ x-backend-environment: &backend-environment
   # GF_DATA_DIR is deliberately absent: the image fixes the container path and the data volume is
   # mounted there (backend/Dockerfile).
 
-x-backend-build: &backend-build
-  context: backend
-  target: prod
-
 services:
   db:
     image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
@@ -56,8 +52,15 @@ services:
 
   # The schema migrations, run to completion before the API and the worker start — so neither
   # ever serves or ticks against an unmigrated schema. Not always-on: it exits when done.
+  #
+  # The one builder of the backend image: the API and the worker name it by image alone. A name
+  # built by several services is built once per service, each build a different image, and Compose
+  # then labels the containers with a digest the tag need not carry — the next `up` recreates
+  # them. Not the API: the development overlay retargets the API's build to its dev stage.
   migrate:
-    build: *backend-build
+    build:
+      context: backend
+      target: prod
     image: gameframework-backend:local
     environment: *backend-environment
     command: ["alembic", "upgrade", "head"]
@@ -69,7 +72,6 @@ services:
 
   # The API, on the image's own command (uvicorn).
   backend:
-    build: *backend-build
     image: gameframework-backend:local
     environment: *backend-environment
     volumes:
@@ -92,7 +94,6 @@ services:
   # control plane alone: the agent joins it to each instance's management network by the
   # container name below (GF_AGENT_PEER_WORKER).
   worker:
-    build: *backend-build
     image: gameframework-backend:local
     container_name: &peer-worker gameframework-worker
     environment: *backend-environment

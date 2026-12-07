@@ -18,7 +18,8 @@ updates:
 
   # The images compose.yaml pulls rather than builds — PostgreSQL, Traefik, the callback ingress.
   # Minor and patch bumps arrive as one PR; a major stays its own, like every shipped dependency
-  # here (a PostgreSQL major is a data-directory upgrade, never a routine bump).
+  # here. PostgreSQL's majors are not proposed at all: a major needs a data-directory migration,
+  # never a routine bump, and the data model is on 17.
   - package-ecosystem: docker-compose
     directory: /
     target-branch: develop
@@ -27,6 +28,10 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    ignore:
+      - dependency-name: postgres
+        update-types:
+          - version-update:semver-major
     groups:
       compose-minor-patch:
         patterns:

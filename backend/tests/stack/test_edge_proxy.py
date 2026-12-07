@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from .compose_cli import COMPOSE_FILE, REQUIRED, compose
+from .compose_cli import COMPOSE_FILE, REQUIRED, compose, socket_gid
 
 # Carries curl; runs `sleep` as long as it is left alone. The ingress's pinned image.
 CLIENT_IMAGE = (
@@ -50,16 +50,6 @@ LOOPBACK = "127.0.0.1"
 
 def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
-
-
-def _socket_gid() -> str:
-    # The group that owns the socket as a container sees it: 0 on Docker Desktop, the docker
-    # group's id on most Linux hosts.
-    socket_path = "/var/run/docker.sock"
-    return docker(
-        "run", "--rm", "--entrypoint", "stat", "--volume", f"{socket_path}:{socket_path}",
-        CLIENT_IMAGE, "-c", "%g", socket_path,
-    ).stdout.strip()  # fmt: skip
 
 
 def _free_subnet() -> ipaddress.IPv4Network:
@@ -152,7 +142,7 @@ networks:
     name: {project}-probe
 """
     )
-    env = {**REQUIRED, "DOCKER_SOCKET_GID": _socket_gid()}
+    env = {**REQUIRED, "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE)}
     files = (COMPOSE_FILE, override)
     try:
         compose(

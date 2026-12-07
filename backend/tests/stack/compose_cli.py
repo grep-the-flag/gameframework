@@ -12,6 +12,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 COMPOSE_FILE = REPO / "compose.yaml"
 DEV_COMPOSE_FILE = REPO / "compose.dev.yaml"
+DOCKER_SOCKET = "/var/run/docker.sock"
+
+# ADR-0021, the component ledger: seven always-on services.
+LEDGER = {"traefik", "frontend", "backend", "worker", "agent", "db", "callback-ingress"}
+# Beside the ledger, and not always-on: the migrations run once, before the API and the worker.
+ONE_SHOT = {"migrate"}
 
 # Every variable the stack refuses to start without, each with a value of its form.
 REQUIRED = {
@@ -44,3 +50,16 @@ def compose(
     return subprocess.run(
         command, env=clean, capture_output=True, text=True, check=check, timeout=timeout
     )
+
+
+def socket_gid(image: str) -> str:
+    """The group that owns the Docker socket as a container sees it, read from inside `image`: 0 on
+    Docker Desktop, the docker group's id on most Linux hosts. What DOCKER_SOCKET_GID must be for
+    the agent to reach the socket on this daemon."""
+    return subprocess.run(
+        [
+            "docker", "run", "--rm", "--entrypoint", "stat",
+            "--volume", f"{DOCKER_SOCKET}:{DOCKER_SOCKET}", image, "-c", "%g", DOCKER_SOCKET,
+        ],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()  # fmt: skip

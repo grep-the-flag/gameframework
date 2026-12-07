@@ -9,7 +9,8 @@ missing CLI fails these tests rather than skipping them.
 
 The callback ingress's routing is bound against the running container in
 test_callback_ingress.py, and the edge proxy's health and the agent's recreation of it in
-test_edge_proxy.py; the stack up, the ledger and the management-network port scan are Step 4's.
+test_edge_proxy.py; the stack up, the ledger and the management-network port scan in
+tests/integration/test_stack.py (Step 4, H4).
 """
 
 import ipaddress
@@ -21,18 +22,21 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from .compose_cli import COMPOSE_FILE, DEV_COMPOSE_FILE, REPO, REQUIRED, compose
+from .compose_cli import (
+    COMPOSE_FILE,
+    DEV_COMPOSE_FILE,
+    DOCKER_SOCKET,
+    LEDGER,
+    ONE_SHOT,
+    REPO,
+    REQUIRED,
+    compose,
+)
 
 BACKEND_DOCKERFILE = REPO / "backend" / "Dockerfile"
 FRONTEND_DOCKERFILE = REPO / "frontend" / "Dockerfile"
 INGRESS_CONFIG = REPO / "callback-ingress" / "default.conf"
-DOCKER_SOCKET = "/var/run/docker.sock"
 BOTH_FILES = (COMPOSE_FILE, DEV_COMPOSE_FILE)
-
-# ADR-0021, the component ledger: seven always-on services.
-LEDGER = {"traefik", "frontend", "backend", "worker", "agent", "db", "callback-ingress"}
-# Beside the ledger, and not always-on: the migrations run once, before the API and the worker.
-ONE_SHOT = {"migrate"}
 
 # ADR-0021, the trust zones, as networks. The API is on no network but these three and on no
 # management network (those are per-instance, and the agent joins the worker alone to them);

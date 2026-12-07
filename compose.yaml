@@ -1,16 +1,19 @@
-# The stack of ADR-0021's component ledger: seven always-on services, plus the one or two
-# containers per minigame instance the orchestrator agent deploys at run time — those are never
-# declared here. backend/tests/stack/test_compose.py pins this file's shape.
+# The production stack of ADR-0021's component ledger: seven always-on services and the one-shot
+# migration run before them, plus the one or two containers per minigame instance the
+# orchestrator agent deploys at run time — those are never declared here. Traefik alone publishes
+# a port; the development host ports are compose.dev.yaml's. backend/tests/stack/ pins this
+# file's shape.
 #
 # Networks are the trust zones of ADR-0021:
 #   edge              Traefik, the frontend, the API
-#   control-plane     the API, the job worker, the agent, PostgreSQL
-#   callback-upstream the callback ingress and the API, and nothing else
+#   control-plane     the API, the job worker, the migration, the agent, PostgreSQL (internal)
+#   callback-upstream the callback ingress and the API, and nothing else (internal)
 # The per-instance management, callback, proxy and game networks are the agent's, created and
 # removed with each instance; the API joins none of them in any environment.
 
-# The API and the worker are one image with two start commands (ADR-0021), and the worker builds
-# the same Settings as the API (M3 Task 2), so both take this one environment.
+# The API, the worker and the migration are one image with three start commands (ADR-0021), and
+# the worker and alembic's env.py build the same Settings as the API (M3 Task 2), so all three
+# take this one environment.
 x-backend-environment: &backend-environment
   GF_DATABASE_URL: ${GF_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-gameframework}:${POSTGRES_PASSWORD:-gameframework}@db:5432/${POSTGRES_DB:-gameframework}}
   GF_FRONTEND_ORIGIN: ${GF_FRONTEND_ORIGIN:?set GF_FRONTEND_ORIGIN in .env}
@@ -30,7 +33,7 @@ x-backend-environment: &backend-environment
 
 x-backend-build: &backend-build
   context: backend
-  target: dev
+  target: prod
 
 services:
   db:
@@ -39,8 +42,6 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-gameframework}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gameframework}
       POSTGRES_DB: ${POSTGRES_DB:-gameframework}
-    ports:
-      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - dbdata:/var/lib/postgresql/data
     networks:
@@ -51,67 +52,82 @@ services:
       timeout: 3s
       retries: 10
 
+  # The schema migrations, run to completion before the API and the worker start — so neither
+  # ever serves or ticks against an unmigrated schema. Not always-on: it exits when done.
+  migrate:
+    build: *backend-build
+    image: gameframework-backend:local
+    environment: *backend-environment
+    command: ["alembic", "upgrade", "head"]
+    networks:
+      - control-plane
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # The API, on the image's own command (uvicorn).
   backend:
     build: *backend-build
-    image: gameframework-backend:dev
+    image: gameframework-backend:local
     environment: *backend-environment
-    command: sh -c "uv run alembic upgrade head && uv run uvicorn gameframework.main:app --host 0.0.0.0 --port 8000 --reload"
-    ports:
-      - "${BACKEND_PORT:-8000}:8000"
     volumes:
-      - ./backend/src:/app/src
-      - ./backend/alembic.ini:/app/alembic.ini
-      - ./backend/migrations:/app/migrations
       - appdata:/var/lib/gameframework
     networks:
       - edge
       - control-plane
       - callback-upstream
-    # Healthy once uvicorn answers, which is after the migrations of the same command: the worker
-    # waits on it, so it never ticks against an unmigrated schema.
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')"]
-      interval: 5s
-      timeout: 3s
-      retries: 30
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # The only job loop (ADR-0020), its own container from the API's image (ADR-0021). On the
   # control plane alone: the agent joins it to each instance's management network by the
   # container name below (GF_AGENT_PEER_WORKER).
   worker:
     build: *backend-build
-    image: gameframework-backend:dev
+    image: gameframework-backend:local
     container_name: &peer-worker gameframework-worker
     environment: *backend-environment
-    command: ["uv", "run", "python", "-m", "gameframework.worker"]
-    volumes:
-      - ./backend/src:/app/src
+    command: ["python", "-m", "gameframework.worker"]
     networks:
       - control-plane
     # worker.py ends the process on an unexpected error and leaves the restart to the runtime.
     restart: unless-stopped
     depends_on:
-      db:
-        condition: service_healthy
-      backend:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
-  # The games' one egress destination (ADR-0021). Its configuration and healthcheck are Step 2a's;
-  # the agent joins it to each instance's callback network by the container name below.
+  # The games' one egress destination (ADR-0021; contract §2.2): POST /api/v1/callback/solved to
+  # the API, everything else 404 (callback-ingress/default.conf). The agent joins it to each
+  # instance's callback network by the container name below, under the alias callback.host.
   callback-ingress:
     image: nginxinc/nginx-unprivileged:alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
     container_name: &peer-ingress gameframework-callback-ingress
+    volumes:
+      - ./callback-ingress/default.conf:/etc/nginx/conf.d/default.conf:ro
+    # The games call http://callback.<event_domain>/... — port 80, which the image's unprivileged
+    # user may bind only with this. Stated here rather than left to a daemon default.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    # The agent reports the ingress's health from this, and the preflight's callback check reads
+    # it (contract §6). It probes the loopback-only health listener, never the games' port.
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--output", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
     networks:
       - callback-upstream
 
-  # The edge (ADR-0008). No Docker socket, ever: its routes come from the backend over
-  # providers.http. Its static configuration is Step 3's.
+  # The edge (ADR-0008), and the only service that publishes a port: its static entrypoints,
+  # which are the agent's GF_AGENT_PROXY_STATIC_PORTS. No Docker socket, ever: its routes come
+  # from the backend over providers.http. Its static configuration is Step 3's.
   traefik:
     image: traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
     container_name: &peer-proxy gameframework-traefik
+    ports:
+      - "80:80"
+      - "443:443"
     networks:
       - edge
 
@@ -121,8 +137,6 @@ services:
     build:
       context: frontend
       target: prod
-    ports:
-      - "${FRONTEND_PORT:-5173}:8080"
     networks:
       - edge
 
@@ -157,7 +171,10 @@ services:
 
 networks:
   edge: {}
+  # Internal: nothing on the control plane needs a route out — the agent pulls images through the
+  # daemon, not the network — and nothing outside reaches PostgreSQL or the agent through it.
   control-plane:
+    internal: true
     ipam:
       config:
         - subnet: 10.213.0.0/24

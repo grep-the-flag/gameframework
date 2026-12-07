@@ -47,9 +47,16 @@ FROM base AS prod
 # why src/ is copied here too, at the same path the builder used.
 COPY --from=builder /app/.venv /app/.venv
 COPY src/ src/
+# The migrations ship with the code they migrate: the stack's one-shot `migrate` service runs
+# `alembic upgrade head` from this image (compose.yaml).
+COPY alembic.ini ./
+COPY migrations/ migrations/
 RUN groupadd --gid 10001 appuser \
     && useradd --no-create-home --uid 10001 --gid appuser appuser \
     && chown -R appuser:appuser /app "$GF_DATA_DIR"
+# Declared after the chown, which a volume declared earlier would discard: a run without Compose
+# keeps the signing key on an anonymous volume, never on the container's writable layer.
+VOLUME /var/lib/gameframework
 ENV PATH="/app/.venv/bin:${PATH}"
 USER appuser
 CMD ["uvicorn", "gameframework.main:app", "--host", "0.0.0.0", "--port", "8000"]

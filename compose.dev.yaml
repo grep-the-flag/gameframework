@@ -1,0 +1,27 @@
+# The development overlay: compose.yaml's production stack, plus the host ports a developer's
+# host-side runs need — the backend test suite's PostgreSQL, the API, the frontend. Never part of
+# an installation. Start it with:
+#
+#   docker compose -f compose.yaml -f compose.dev.yaml up --build
+#
+# backend/tests/stack/test_compose.py pins the merged shape.
+
+services:
+  db:
+    ports:
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    # The control plane is internal, and a port published on an internal network reaches nothing:
+    # PostgreSQL's host port goes through a network of its own, with no other member.
+    networks:
+      - dev-host
+
+  backend:
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+
+  frontend:
+    ports:
+      - "${FRONTEND_PORT:-5173}:8080"
+
+networks:
+  dev-host: {}

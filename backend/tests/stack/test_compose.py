@@ -1,45 +1,37 @@
-"""The shape of the stack `compose.yaml` declares (M3-Task-Plan.md Task 5 Step 2).
+"""The shape of the stack `compose.yaml` declares, and of the development overlay
+`compose.dev.yaml` (M3-Task-Plan.md Task 5 Step 2).
 
 Every assertion reads the configuration `docker compose config` resolves, never the YAML text:
-interpolation, the `:?` guards and the YAML anchors are Compose's semantics, and a parser of
-our own standing in for them would test itself (the harness-stands-in standard). The
-environment is controlled completely — an empty `--env-file` keeps a developer's `.env` out,
-and the subprocess inherits none of the `GF_*` values `conftest.py` sets — so a variable is
-present only because a test supplied it. `docker compose config` needs the Docker CLI and no
-daemon; a missing CLI fails these tests rather than skipping them.
+interpolation, the `:?` guards, the YAML anchors and the merge of the two files are Compose's
+semantics, and a parser of our own standing in for them would test itself (the
+harness-stands-in standard). `docker compose config` needs the Docker CLI and no daemon; a
+missing CLI fails these tests rather than skipping them.
 
-The live half — the stack up, the ledger, the management-network port scan — is Step 4's.
+The callback ingress's routing is bound against the running container in
+test_callback_ingress.py; the stack up, the ledger and the management-network port scan are
+Step 4's.
 """
 
 import ipaddress
 import json
-import os
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[3]
-COMPOSE_FILE = REPO / "compose.yaml"
+from .compose_cli import COMPOSE_FILE, DEV_COMPOSE_FILE, REPO, REQUIRED, compose
+
 BACKEND_DOCKERFILE = REPO / "backend" / "Dockerfile"
+INGRESS_CONFIG = REPO / "callback-ingress" / "default.conf"
 DOCKER_SOCKET = "/var/run/docker.sock"
+BOTH_FILES = (COMPOSE_FILE, DEV_COMPOSE_FILE)
 
-# Every variable the stack refuses to start without, each with a value of its form.
-REQUIRED = {
-    "GF_FRONTEND_ORIGIN": "https://app.event.test",
-    "GF_COOKIE_DOMAIN": "event.test",
-    "GF_PLAYER_TCP_HOST": "tcp.event.test",
-    "GF_EVENT_DOMAIN": "event.test",
-    "GF_TCP_PORT_RANGE": "20000-20099",
-    "GF_AGENT_SECRET": "s" * 40,
-    "DOCKER_SOCKET_GID": "991",
-}
-
-# ADR-0021, the component ledger: seven always-on services, and nothing else in the file.
+# ADR-0021, the component ledger: seven always-on services.
 LEDGER = {"traefik", "frontend", "backend", "worker", "agent", "db", "callback-ingress"}
+# Beside the ledger, and not always-on: the migrations run once, before the API and the worker.
+ONE_SHOT = {"migrate"}
 
 # ADR-0021, the trust zones, as networks. The API is on no network but these three and on no
 # management network (those are per-instance, and the agent joins the worker alone to them);
@@ -49,42 +41,30 @@ NETWORKS = {
     "frontend": {"edge"},
     "backend": {"edge", "control-plane", "callback-upstream"},
     "worker": {"control-plane"},
+    "migrate": {"control-plane"},
     "agent": {"control-plane"},
     "db": {"control-plane"},
     "callback-ingress": {"callback-upstream"},
 }
+ZONES = {"edge", "control-plane", "callback-upstream"}
+# The development overlay's one addition to the zones: a network PostgreSQL's host port is
+# published through, because a port published on an internal network reaches nothing.
+DEV_HOST = "dev-host"
 
 
-def compose_config(env: dict[str, str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    clean = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/"), **env}
-    return subprocess.run(
-        [
-            "docker",
-            "compose",
-            "--project-directory",
-            str(REPO),
-            "-f",
-            str(COMPOSE_FILE),
-            "--env-file",
-            os.devnull,
-            "config",
-            "--format",
-            "json",
-        ],
-        env=clean,
-        capture_output=True,
-        text=True,
-        check=check,
-    )
-
-
-def config(**overrides: str) -> dict[str, Any]:
-    return json.loads(compose_config({**REQUIRED, **overrides}).stdout)
+def config(*, files: tuple[Path, ...] = (COMPOSE_FILE,), **overrides: str) -> dict[str, Any]:
+    result = compose("config", "--format", "json", env={**REQUIRED, **overrides}, files=files)
+    return json.loads(result.stdout)
 
 
 @pytest.fixture(scope="module")
 def stack() -> dict[str, Any]:
     return config()
+
+
+@pytest.fixture(scope="module")
+def dev_stack() -> dict[str, Any]:
+    return config(files=BOTH_FILES)
 
 
 def service(stack: dict[str, Any], name: str) -> dict[str, Any]:
@@ -95,11 +75,29 @@ def environment(stack: dict[str, Any], name: str) -> dict[str, str]:
     return service(stack, name).get("environment") or {}
 
 
+def published(stack: dict[str, Any]) -> dict[str, list[tuple[str, str, int]]]:
+    """Each publishing service's ports as (host address, host port, container port)."""
+    return {
+        name: [(p.get("host_ip", ""), p["published"], p["target"]) for p in svc["ports"]]
+        for name, svc in stack["services"].items()
+        if svc.get("ports")
+    }
+
+
+def proxy_static_ports(stack: dict[str, Any]) -> list[int]:
+    value = environment(stack, "agent")["GF_AGENT_PROXY_STATIC_PORTS"]
+    return [int(part) for part in value.split(",")]
+
+
 # --- the ledger and the zones -------------------------------------------------------------
 
 
-def test_the_stack_is_the_seven_services_of_the_ledger(stack: dict[str, Any]) -> None:
-    assert set(stack["services"]) == LEDGER
+def test_the_stack_is_the_ledger_and_the_one_shot_migration(stack: dict[str, Any]) -> None:
+    assert set(stack["services"]) == LEDGER | ONE_SHOT
+
+
+def test_the_development_overlay_adds_no_service(dev_stack: dict[str, Any]) -> None:
+    assert set(dev_stack["services"]) == LEDGER | ONE_SHOT
 
 
 @pytest.mark.parametrize("name", sorted(NETWORKS))
@@ -110,15 +108,67 @@ def test_each_service_is_on_exactly_its_zone_networks(stack: dict[str, Any], nam
 def test_the_stack_declares_exactly_the_zone_networks(stack: dict[str, Any]) -> None:
     # No `default` network: a service declaring none would land on one shared with every
     # other such service, which is the zone table's opposite.
-    assert set(stack["networks"]) == {"edge", "control-plane", "callback-upstream"}
+    assert set(stack["networks"]) == ZONES
 
 
-def test_the_callback_upstream_is_internal_and_the_edge_is_not(stack: dict[str, Any]) -> None:
-    # The ingress's only other networks are the per-instance callback networks, all internal, so
-    # with this one internal too the games' one egress destination has no route out itself.
-    # The edge publishes the installation's ports, which an internal network cannot.
-    assert stack["networks"]["callback-upstream"].get("internal") is True
-    assert not stack["networks"]["edge"].get("internal")
+def test_only_the_edge_is_not_internal(stack: dict[str, Any]) -> None:
+    # The control plane and the ingress's upstream reach nothing outside the stack; the ingress's
+    # only other networks are the per-instance callback networks, all internal, so the games'
+    # one egress destination has no route out itself. The edge publishes Traefik's ports, which
+    # an internal network cannot.
+    internal = {name for name, net in stack["networks"].items() if net.get("internal")}
+    assert internal == {"control-plane", "callback-upstream"}
+
+
+@pytest.mark.parametrize("name", sorted(NETWORKS))
+def test_development_moves_only_postgresql_onto_a_published_network(
+    dev_stack: dict[str, Any], name: str
+) -> None:
+    expected = NETWORKS[name] | ({DEV_HOST} if name == "db" else set())
+    assert set(service(dev_stack, name).get("networks") or {}) == expected
+
+
+def test_the_development_network_is_not_internal(dev_stack: dict[str, Any]) -> None:
+    assert set(dev_stack["networks"]) == ZONES | {DEV_HOST}
+    assert not dev_stack["networks"][DEV_HOST].get("internal")
+    assert dev_stack["networks"]["control-plane"].get("internal") is True
+
+
+# --- publication ----------------------------------------------------------------------------
+
+
+def test_production_publishes_traefik_alone_on_its_static_ports(stack: dict[str, Any]) -> None:
+    # The edge is the installation's one way in. Traefik's ports are the agent's static ports
+    # (contract §5.6), each published as itself.
+    ports = proxy_static_ports(stack)
+    assert published(stack) == {"traefik": [("", str(port), port) for port in ports]}
+
+
+def test_development_publishes_the_host_side_ports(
+    stack: dict[str, Any], dev_stack: dict[str, Any]
+) -> None:
+    assert published(dev_stack) == {
+        "db": [("127.0.0.1", "5432", 5432)],
+        "backend": [("", "8000", 8000)],
+        "frontend": [("", "5173", 8080)],
+        "traefik": published(stack)["traefik"],
+    }
+
+
+def test_the_development_ports_follow_their_variables() -> None:
+    # A second source value: the defaults above are the variables', not constants.
+    ports = published(
+        config(
+            files=BOTH_FILES,
+            POSTGRES_BIND_ADDRESS="127.0.0.2",
+            POSTGRES_PORT="55432",
+            BACKEND_PORT="58000",
+            FRONTEND_PORT="55173",
+        )
+    )
+    assert ports["db"] == [("127.0.0.2", "55432", 5432)]
+    assert ports["backend"] == [("", "58000", 8000)]
+    assert ports["frontend"] == [("", "55173", 8080)]
 
 
 # --- the Docker socket ----------------------------------------------------------------------
@@ -185,8 +235,7 @@ def test_each_peer_names_its_service_container(
 
 
 def test_the_agent_declares_its_proxy_static_ports(stack: dict[str, Any]) -> None:
-    value = environment(stack, "agent")["GF_AGENT_PROXY_STATIC_PORTS"]
-    ports = [int(part) for part in value.split(",")]
+    ports = proxy_static_ports(stack)
     assert ports and all(1 <= port <= 65535 for port in ports)
 
 
@@ -206,28 +255,83 @@ def test_one_agent_secret_reaches_all_three_holders(secret: str) -> None:
         assert environment(stack, name)["GF_AGENT_SECRET"] == secret, name
 
 
-# --- the worker -----------------------------------------------------------------------------
+# --- the backend image: API, worker, migrations ---------------------------------------------
 
 
-def test_the_worker_runs_the_backend_image(stack: dict[str, Any]) -> None:
-    # ADR-0021: one image, a different start command, a separate container.
-    worker, backend = service(stack, "worker"), service(stack, "backend")
-    assert worker["image"] == backend["image"]
-    assert worker["build"] == backend["build"]
-    assert worker["command"][-3:] == ["python", "-m", "gameframework.worker"]
+@pytest.mark.parametrize("name", ["backend", "worker", "migrate"])
+def test_the_backend_image_runs_its_production_target(stack: dict[str, Any], name: str) -> None:
+    # ADR-0021: one image, three start commands, separate containers — the shipped image.
+    svc, backend = service(stack, name), service(stack, "backend")
+    assert svc["build"]["target"] == "prod"
+    assert svc["build"] == backend["build"]
+    assert svc["image"] == backend["image"]
 
 
-def test_the_worker_carries_every_setting_the_api_does(stack: dict[str, Any]) -> None:
-    # Task 2: the worker builds the same `Settings` as the API, so a setting the API is given and
-    # the worker is not fails the worker at boot. Bound as a whole, so a setting added to the API
-    # tomorrow fails here.
+@pytest.mark.parametrize("name", ["backend", "worker", "migrate"])
+def test_the_backend_image_runs_from_its_own_code(stack: dict[str, Any], name: str) -> None:
+    # The production image carries its source and its migrations; a bind mount from the
+    # checkout would run whatever the working tree holds instead.
+    binds = [v for v in service(stack, name).get("volumes") or [] if v["type"] == "bind"]
+    assert binds == []
+
+
+def test_the_api_runs_the_image_command(stack: dict[str, Any]) -> None:
+    # The prod stage's CMD: uvicorn without --reload. An override here is how a dev server
+    # would reach production.
+    assert service(stack, "backend").get("command") is None
+
+
+def test_the_worker_runs_the_job_loop(stack: dict[str, Any]) -> None:
+    assert service(stack, "worker")["command"] == ["python", "-m", "gameframework.worker"]
+
+
+def test_the_migrations_run_once_before_the_api_and_the_worker(stack: dict[str, Any]) -> None:
+    migrate = service(stack, "migrate")
+    assert migrate["command"] == ["alembic", "upgrade", "head"]
+    assert migrate.get("restart", "no") == "no"
+    assert migrate["depends_on"]["db"]["condition"] == "service_healthy"
+    for name in ("backend", "worker"):
+        dependency = service(stack, name)["depends_on"]["migrate"]
+        assert dependency["condition"] == "service_completed_successfully", name
+
+
+@pytest.mark.parametrize("name", ["worker", "migrate"])
+def test_each_backend_process_carries_every_setting_the_api_does(
+    stack: dict[str, Any], name: str
+) -> None:
+    # Task 2: the worker builds the same `Settings` as the API, and so does alembic's env.py —
+    # a setting the API is given and they are not fails them at boot. Bound as a whole, so a
+    # setting added to the API tomorrow fails here.
     backend = {k: v for k, v in environment(stack, "backend").items() if k.startswith("GF_")}
-    worker = {k: v for k, v in environment(stack, "worker").items() if k.startswith("GF_")}
-    assert worker == backend
+    other = {k: v for k, v in environment(stack, name).items() if k.startswith("GF_")}
+    assert other == backend
 
 
-def test_the_worker_publishes_nothing(stack: dict[str, Any]) -> None:
-    assert not service(stack, "worker").get("ports")
+# --- the callback ingress -------------------------------------------------------------------
+
+
+def test_the_ingress_runs_the_repository_configuration_read_only(stack: dict[str, Any]) -> None:
+    volumes = service(stack, "callback-ingress").get("volumes") or []
+    binds = [v for v in volumes if v["type"] == "bind"]
+    assert [(v["source"], v["target"], v.get("read_only")) for v in binds] == [
+        (str(INGRESS_CONFIG), "/etc/nginx/conf.d/default.conf", True)
+    ]
+    assert INGRESS_CONFIG.is_file()
+
+
+def test_the_ingress_defines_a_healthcheck(stack: dict[str, Any]) -> None:
+    # Contract §6: the agent reports the ingress's health from the runtime's healthcheck status,
+    # `none` without one — and the preflight's callback check reads it.
+    healthcheck = service(stack, "callback-ingress").get("healthcheck") or {}
+    assert not healthcheck.get("disable")
+    assert healthcheck.get("test", [""])[0] in ("CMD", "CMD-SHELL")
+
+
+def test_the_ingress_may_bind_port_80_unprivileged(stack: dict[str, Any]) -> None:
+    # The games' callback URL is http://callback.<event_domain>/... (api-surface.md §2.9): port
+    # 80, from an image that runs as an unprivileged user. Stated, not left to a daemon default.
+    sysctls = service(stack, "callback-ingress").get("sysctls")
+    assert sysctls == {"net.ipv4.ip_unprivileged_port_start": "0"}
 
 
 # --- the guards -----------------------------------------------------------------------------
@@ -236,7 +340,7 @@ def test_the_worker_publishes_nothing(stack: dict[str, Any]) -> None:
 @pytest.mark.parametrize("variable", sorted(REQUIRED))
 def test_a_required_variable_refuses_the_stack_by_name(variable: str) -> None:
     env = {k: v for k, v in REQUIRED.items() if k != variable}
-    result = compose_config(env, check=False)
+    result = compose("config", env=env, check=False)
     assert result.returncode != 0
     assert f"required variable {variable} is missing" in result.stderr
 
@@ -254,6 +358,12 @@ def _image_data_dir() -> str:
     found = re.findall(r"^ENV GF_DATA_DIR=(\S+)$", BACKEND_DOCKERFILE.read_text(), re.MULTILINE)
     assert len(found) == 1, found
     return found[0]
+
+
+def test_the_image_declares_its_data_directory_a_volume() -> None:
+    # A run without Compose still keeps the signing key off the container's writable layer.
+    volumes = re.findall(r"^VOLUME (\S+)$", BACKEND_DOCKERFILE.read_text(), re.MULTILINE)
+    assert volumes == [_image_data_dir()]
 
 
 def test_the_data_volume_is_mounted_at_the_path_the_image_fixes(stack: dict[str, Any]) -> None:
@@ -287,6 +397,4 @@ def test_every_pulled_image_is_pinned_by_digest(stack: dict[str, Any]) -> None:
 
 def test_the_frontend_is_its_own_nginx(stack: dict[str, Any]) -> None:
     # ADR-0021: the React build served by its own nginx — the Dockerfile's `prod` stage.
-    frontend = service(stack, "frontend")
-    assert frontend["build"]["target"] == "prod"
-    assert [port["target"] for port in frontend.get("ports") or []] == [8080]
+    assert service(stack, "frontend")["build"]["target"] == "prod"

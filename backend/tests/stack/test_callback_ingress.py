@@ -39,6 +39,10 @@ STUB_API = """\
 server {
     listen 8000;
     location / {
+        # A paused run answers 503 (SDK contract §4.3): asked for by a header, for one test.
+        if ($http_x_stub_status = "503") {
+            return 503 "api paused";
+        }
         set $line "upstream $request_method $request_uri $http_content_length";
         return 200 "$line xff=$http_x_forwarded_for";
     }
@@ -72,6 +76,8 @@ def ingress(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, str]
         "ingress": f"{project}-ingress",
         "api": f"{project}-api",
         "game": f"{project}-game",
+        # A second game with an address of its own, for the rate limit, which is per address.
+        "burst": f"{project}-burst",
         "callback": f"{project}-callback",
     }
     workdir = tmp_path_factory.mktemp("ingress")
@@ -94,13 +100,14 @@ def ingress(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, str]
         )  # fmt: skip
         docker("network", "create", "--internal", names["callback"])
         docker("network", "connect", "--alias", ALIAS, names["callback"], names["ingress"])
-        docker(
-            "run", "--detach", "--name", names["game"], "--network", names["callback"],
-            "--dns-search", ".", "--entrypoint", "sleep", image, "600",
-        )  # fmt: skip
+        for client in ("game", "burst"):
+            docker(
+                "run", "--detach", "--name", names[client], "--network", names["callback"],
+                "--dns-search", ".", "--entrypoint", "sleep", image, "600",
+            )  # fmt: skip
         yield names
     finally:
-        docker("rm", "--force", names["game"], names["api"], check=False)
+        docker("rm", "--force", names["game"], names["burst"], names["api"], check=False)
         compose(
             "down", "--volumes", "--remove-orphans",
             env=REQUIRED, files=files, project=project, check=False,
@@ -243,3 +250,46 @@ def test_the_health_listener_is_not_reachable_from_a_game(ingress: dict[str, str
         f"http://{ALIAS}:8081/healthz", check=False,
     )  # fmt: skip
     assert result.returncode == 7
+
+
+# Daniel's ruling (Task 5 Step 2a): `limit_req` per source address on the solved route, rate
+# 5r/s, burst 50, nodelay, and excess answered 503 — which SDK contract §4.3 tells a game to retry
+# with backoff — with Retry-After.
+BURST = 50
+SENT = 80
+
+
+def test_a_burst_of_solved_callbacks_passes_and_the_excess_is_503_with_retry_after(
+    ingress: dict[str, str],
+) -> None:
+    # All at once, from one address: the burst and the one request the rate allows pass, and every
+    # other is refused 503 with Retry-After, never forwarded. A token or two may refill while the
+    # requests are in flight.
+    request = [
+        "--silent", "--output", "/dev/null", "--request", "POST", "--data-binary", TOKEN_BODY,
+        "--write-out", "%{http_code} %header{retry-after}\\n", f"http://{ALIAS}{SOLVED}",
+    ]  # fmt: skip
+    command = ["curl", "--parallel", "--parallel-immediate", "--parallel-max", str(SENT)]
+    for index in range(SENT):
+        command += [*(["--next"] if index else []), *request]
+    lines = docker("exec", ingress["burst"], *command).stdout.splitlines()
+    outcomes = [tuple(line.split(" ", 1)) for line in lines]
+    assert len(outcomes) == SENT
+    passed = [outcome for outcome in outcomes if outcome[0] == "200"]
+    refused = [outcome for outcome in outcomes if outcome[0] != "200"]
+    assert BURST + 1 <= len(passed) <= BURST + 3, outcomes
+    assert passed == [("200", "")] * len(passed)
+    assert refused == [("503", "1")] * len(refused)
+
+
+def test_a_503_the_api_answers_itself_passes_through_as_it_is(
+    ingress: dict[str, str],
+) -> None:
+    # A paused run's 503 is the API's, with its own body: the throttle's Retry-After is not added
+    # to it, and the ingress does not replace it.
+    output = docker(
+        "exec", ingress["game"], "curl", "--silent", "--request", "POST",
+        "--header", "X-Stub-Status: 503", "--data-binary", TOKEN_BODY,
+        "--write-out", "\\n%{http_code} [%header{retry-after}]", f"http://{ALIAS}{SOLVED}",
+    ).stdout  # fmt: skip
+    assert output == "api paused\n503 []"

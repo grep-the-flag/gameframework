@@ -8,6 +8,7 @@ client classifies the way the job runner branches.
 """
 
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import httpx
 import pytest
@@ -86,11 +87,18 @@ AGENT_PEERS = {
     "peer_ingress": "gf-callback-ingress",
     "peer_proxy": "gf-proxy",
 }
+# Contract §5.6 and §11: where the agent reaches the proxy. No command here reaches it.
+AGENT_PROXY: dict[str, Any] = {"proxy_probe_network": "gf-proxy-probe", "proxy_ping_port": 8080}
 
 
 @pytest.fixture
 def orchestrator(fake: FakeAgent) -> Iterator[HttpOrchestrator]:
-    settings = AgentSettings(secret=SECRET, proxy_static_ports=[80, 443], **AGENT_PEERS)  # type: ignore[arg-type]
+    settings = AgentSettings(
+        secret=SECRET,  # type: ignore[arg-type]
+        proxy_static_ports=[80, 443],
+        **AGENT_PEERS,
+        **AGENT_PROXY,
+    )
     app = create_app(settings, driver=FakeAgentDriver(fake))
     http = TestClient(app, base_url="http://agent.test", raise_server_exceptions=False)
     yield HttpOrchestrator(http, SecretStr(SECRET))
@@ -162,7 +170,12 @@ def test_the_seven_commands_go_through_the_real_agent(
 
 def test_a_wrong_secret_is_a_permanent_401_from_the_agent(fake: FakeAgent) -> None:
     app = create_app(
-        AgentSettings(secret=SECRET, proxy_static_ports=[80], **AGENT_PEERS),  # type: ignore[arg-type]
+        AgentSettings(
+            secret=SECRET,  # type: ignore[arg-type]
+            proxy_static_ports=[80],
+            **AGENT_PEERS,
+            **AGENT_PROXY,
+        ),
         driver=FakeAgentDriver(fake),
     )
     http = TestClient(app, base_url="http://agent.test", raise_server_exceptions=False)

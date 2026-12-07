@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS, DeployInstanceRequest
 from gfagent.driver import DryDriver
-from gfagent.driver_docker import DockerDriver, Peers, _pull_problem  # pyright: ignore[reportPrivateUsage]
+from gfagent.driver_docker import DockerDriver, Peers, ProxySettings, _pull_problem  # pyright: ignore[reportPrivateUsage]
 from gfagent.main import create_app
 
 from .conftest import (
@@ -54,11 +54,8 @@ def test_the_default_app_runs_the_dry_driver_and_its_answer_is_audited(
     ]
 
 
-# The commands the Docker driver builds in later steps of Task 4, and the four that no task of
-# Part A names yet. Until a command is built its answer is the dry driver's: never a success.
 PEERS = Peers(worker="gf-worker", ingress="gf-callback-ingress", proxy="gf-proxy")
-# `apply_proxy_entrypoints` moved to Task 5 Step 3; the other six are built.
-NOT_BUILT_YET = ["apply_proxy_entrypoints"]
+PROXY = ProxySettings(network="gf-proxy-probe", ping_port=8080)
 
 
 def _no_daemon_at_construction() -> DockerClient:
@@ -71,21 +68,6 @@ def _no_daemon_at_the_first_request() -> DockerClient:
     return docker.DockerClient(base_url="unix:///nonexistent/docker.sock", version="1.43")
 
 
-@pytest.mark.parametrize("command", NOT_BUILT_YET)
-def test_a_command_the_docker_driver_does_not_build_yet_is_503_and_asks_no_daemon(
-    command: str,
-) -> None:
-    def never_asked() -> DockerClient:
-        raise AssertionError("the daemon was asked about a command that is not built")
-
-    request = COMMANDS[command].request_model.model_validate(
-        BODIES[command], context={"reserved_ports": frozenset(PROXY_STATIC_PORTS)}
-    )
-    with pytest.raises(ProblemError) as excinfo:
-        asyncio.run(DockerDriver(never_asked, peers=PEERS).execute(command, request))
-    assert (excinfo.value.status, excinfo.value.code) == (503, "runtime_unavailable")
-
-
 @pytest.mark.parametrize(
     "factory",
     [_no_daemon_at_construction, _no_daemon_at_the_first_request],
@@ -96,7 +78,7 @@ def test_an_absent_daemon_is_runtime_unavailable_not_a_crash(
 ) -> None:
     # Transient (§7): the agent can be up before its daemon, and a daemon that goes away is
     # one that comes back.
-    driver = DockerDriver(factory, peers=PEERS)
+    driver = DockerDriver(factory, peers=PEERS, proxy=PROXY)
     request = DeployInstanceRequest.model_validate(
         BODIES["deploy_instance"], context={"reserved_ports": frozenset(PROXY_STATIC_PORTS)}
     )

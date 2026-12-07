@@ -8,6 +8,8 @@
 #   edge              Traefik, the frontend, the API
 #   control-plane     the API, the job worker, the migration, the agent, PostgreSQL (internal)
 #   callback-upstream the callback ingress and the API, and nothing else (internal)
+# Beside them, proxy-probe: the agent and Traefik alone, for the agent's probes of the proxy it
+# recreates (orchestrator-agent-contract.md §5.6) (internal).
 # The per-instance management, callback, proxy and game networks are the agent's, created and
 # removed with each instance; the API joins none of them in any environment.
 
@@ -119,17 +121,42 @@ services:
     networks:
       - callback-upstream
 
-  # The edge (ADR-0008), and the only service that publishes a port: its static entrypoints,
-  # which are the agent's GF_AGENT_PROXY_STATIC_PORTS. No Docker socket, ever: its routes come
-  # from the backend over providers.http. Its static configuration is Step 3's.
+  # The edge (ADR-0008), and the only service that publishes a port. No Docker socket, ever: its
+  # routes come from the backend over providers.http (the dynamic configuration is M3 Task 6).
+  #
+  # The static configuration is this command line and nothing else. The agent recreates this
+  # container with a run's TCP entrypoints added as gf-tcp-<port> flags (contract §5.6), and
+  # Traefik reads exactly one static source: once a flag is given, a configuration file and
+  # TRAEFIK_* variables are not read at all. Every entrypoint declared here is one of the agent's
+  # GF_AGENT_PROXY_STATIC_PORTS, which no run's TCP entrypoint may take.
   traefik:
     image: traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
     container_name: &peer-proxy gameframework-traefik
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      # The ping, which the healthcheck below and the agent's probe ask (contract §5.6 step 2).
+      # Never published: the agent reaches it over proxy-probe.
+      - --entrypoints.traefik.address=:8080
+      - --ping=true
+      - --ping.entrypoint=traefik
+      - --providers.http.endpoint=http://backend:8000/internal/traefik-config
+      # No release check and no usage report from the edge: an installation's outbound traffic
+      # is its operator's.
+      - --global.checknewversion=false
+      - --global.sendanonymoususage=false
     ports:
       - "80:80"
       - "443:443"
+    # What the agent reports as the proxy's health (contract §6): healthy on an empty route set.
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
     networks:
       - edge
+      - proxy-probe
 
   # The React build served by its own nginx (ADR-0021), so a frontend release never restarts the
   # backend.
@@ -158,8 +185,12 @@ services:
       # A specific address, never every interface (contract §1, §11): the one it is given below.
       GF_AGENT_LISTEN_HOST: &agent-address 10.213.0.10
       # The proxy's static entrypoint ports, which no run's TCP entrypoint may take (contract
-      # §5.6). They must equal Traefik's static entrypoints, which Step 3 declares.
-      GF_AGENT_PROXY_STATIC_PORTS: "80,443"
+      # §5.6): every entrypoint Traefik's command line declares, its ping's included.
+      GF_AGENT_PROXY_STATIC_PORTS: "80,443,8080"
+      # Where the agent reaches the proxy for its ping and its connect probes (contract §5.6,
+      # §11): the traefik entrypoint's port, over the network the two of them alone share.
+      GF_AGENT_PROXY_PING_PORT: "8080"
+      GF_AGENT_PROXY_PROBE_NETWORK: &proxy-probe gameframework-proxy-probe
       GF_AGENT_PEER_WORKER: *peer-worker
       GF_AGENT_PEER_INGRESS: *peer-ingress
       GF_AGENT_PEER_PROXY: *peer-proxy
@@ -168,6 +199,7 @@ services:
     networks:
       control-plane:
         ipv4_address: *agent-address
+      proxy-probe: {}
 
 networks:
   edge: {}
@@ -181,6 +213,11 @@ networks:
   # The ingress's only route to the API. Internal: the ingress needs no way out, and the API
   # reaches the world over the edge.
   callback-upstream:
+    internal: true
+  # The agent and Traefik alone (contract §5.6). A fixed name, because the agent is configured with
+  # it, like the peers' container names: one stack per Docker daemon.
+  proxy-probe:
+    name: *proxy-probe
     internal: true
 
 volumes:

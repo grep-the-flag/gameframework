@@ -36,7 +36,7 @@ from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS, DeployInstanceRequest
-from gfagent.driver_docker import DockerDriver, Peers
+from gfagent.driver_docker import DockerDriver, Peers, ProxySettings
 from gfagent.main import create_app
 from gfagent.responses import DeployInstanceResponse
 
@@ -52,6 +52,9 @@ from .harness import (
 )
 
 pytestmark = pytest.mark.integration
+
+# The proxy's probe settings: these tests run no command that reaches the proxy.
+PROXY = ProxySettings(network="gf-proxy-probe", ping_port=8080)
 
 Filters = dict[str, str | list[str] | bool]
 
@@ -275,6 +278,7 @@ def _driver(
     return DockerDriver(
         lambda: client,
         peers=stand_ins.peers,
+        proxy=PROXY,
         settle_seconds=settle_seconds,
         stop_grace_seconds=stop_grace_seconds,
     )
@@ -1359,7 +1363,7 @@ def test_a_peer_that_does_not_exist_is_peer_unavailable_and_leaves_nothing(
         ingress=stand_ins.peers.ingress,
         proxy=stand_ins.peers.proxy,
     )
-    driver = DockerDriver(lambda: docker_client, peers=nobody, settle_seconds=0.5)
+    driver = DockerDriver(lambda: docker_client, peers=nobody, proxy=PROXY, settle_seconds=0.5)
     with pytest.raises(ProblemError) as refused:
         asyncio.run(driver.execute("deploy_instance", _request(body)))
     assert (refused.value.status, refused.value.code) == (503, "peer_unavailable")
@@ -2384,7 +2388,7 @@ def test_the_services_are_observed_by_the_runtimes_healthcheck_and_the_proxys_fl
         peers = Peers(
             worker=stand_ins.peers.worker, ingress=str(ingress.name), proxy=str(proxy.name)
         )
-        services = _observed(DockerDriver(lambda: docker_client, peers=peers)).services
+        services = _observed(DockerDriver(lambda: docker_client, peers=peers, proxy=PROXY)).services
         assert (services.proxy.handle, services.proxy.state, services.proxy.health) == (
             proxy.name,
             "running",
@@ -2408,7 +2412,7 @@ def test_a_service_without_a_healthcheck_or_a_container_is_observed_as_such(
 ) -> None:
     nobody = f"gf-test-nobody-{uuid.uuid4().hex[:8]}"
     peers = Peers(worker=stand_ins.peers.worker, ingress=stand_ins.peers.ingress, proxy=nobody)
-    services = _observed(DockerDriver(lambda: docker_client, peers=peers)).services
+    services = _observed(DockerDriver(lambda: docker_client, peers=peers, proxy=PROXY)).services
     assert (services.callback_ingress.state, services.callback_ingress.health) == (
         "running",
         "none",

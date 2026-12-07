@@ -1,0 +1,258 @@
+"""The edge proxy and the agent that recreates it, running (M3-Task-Plan.md Task 5 Step 3).
+
+Both are the stack's own: `docker compose up` of the `traefik` and `agent` services from
+compose.yaml, so Traefik's command line, healthcheck and networks and the agent's image, user,
+socket group and settings are the ones production runs. An override gives the test project names
+of its own — container names, the probe network, a control-plane subnet nobody else holds — so it
+never collides with a stack on the same daemon, and publishes on loopback only. Nothing else of
+the stack runs: Traefik polls an API that is not there, which is the empty route set it must be
+healthy against.
+
+The agent is called the way the backend calls it, from a container on the control plane, and it
+probes the proxy from its own container over the probe network: this is where the agent's socket
+prober is bound against the real proxy.
+"""
+
+import ipaddress
+import json
+import secrets
+import socket
+import subprocess
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from .compose_cli import COMPOSE_FILE, REQUIRED, compose
+
+# Carries curl; runs `sleep` as long as it is left alone. The ingress's pinned image.
+CLIENT_IMAGE = (
+    "nginxinc/nginx-unprivileged:alpine@sha256:"
+    "b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
+)
+RUN_ID = "9b0c2d4e-6f81-4a3b-8c5d-7e9f1a2b3c4d"
+LOOPBACK = "127.0.0.1"
+
+
+def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
+
+
+def _socket_gid() -> str:
+    # The group that owns the socket as a container sees it: 0 on Docker Desktop, the docker
+    # group's id on most Linux hosts.
+    socket_path = "/var/run/docker.sock"
+    return docker(
+        "run", "--rm", "--entrypoint", "stat", "--volume", f"{socket_path}:{socket_path}",
+        CLIENT_IMAGE, "-c", "%g", socket_path,
+    ).stdout.strip()  # fmt: skip
+
+
+def _free_subnet() -> ipaddress.IPv4Network:
+    """A /24 under 10.214.0.0/16 that no network on this daemon overlaps."""
+    names = docker("network", "ls", "--quiet").stdout.split()
+    held: list[ipaddress.IPv4Network] = []
+    for network in json.loads(docker("network", "inspect", *names).stdout):
+        for entry in (network.get("IPAM") or {}).get("Config") or []:
+            if "Subnet" in entry and ":" not in entry["Subnet"]:
+                held.append(ipaddress.IPv4Network(entry["Subnet"]))
+    for candidate in ipaddress.IPv4Network("10.214.0.0/16").subnets(new_prefix=24):
+        if not any(candidate.overlaps(other) for other in held):
+            return candidate
+    raise AssertionError("no free /24 under 10.214.0.0/16")
+
+
+def _free_ports(count: int) -> list[int]:
+    sockets = [socket.socket() for _ in range(count)]
+    try:
+        for sock in sockets:
+            sock.bind((LOOPBACK, 0))
+        return sorted(sock.getsockname()[1] for sock in sockets)
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+class Stack:
+    def __init__(self, project: str, proxy: str, agent_address: str, client: str) -> None:
+        self.project = project
+        self.proxy = proxy
+        self.agent_address = agent_address
+        self.client = client
+
+    def inspect_proxy(self) -> dict[str, Any]:
+        return json.loads(docker("inspect", self.proxy).stdout)[0]
+
+    def command(self, name: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """A command to the agent, as the backend sends it: over the control plane, with the
+        shared secret."""
+        output = docker(
+            "exec", self.client, "curl", "--silent", "--max-time", "120",
+            "--header", f"Authorization: Bearer {REQUIRED['GF_AGENT_SECRET']}",
+            "--header", "Content-Type: application/json", "--data-binary", json.dumps(body),
+            "--write-out", "\n%{http_code}",
+            f"http://{self.agent_address}:8000/v1/commands/{name}",
+        ).stdout  # fmt: skip
+        text, _, status = output.rpartition("\n")
+        return int(status), json.loads(text)
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+    project = f"gftest-edge-{secrets.token_hex(4)}"
+    subnet = _free_subnet()
+    agent_address = str(subnet.network_address + 10)
+    proxy = f"{project}-traefik"
+    client = f"{project}-client"
+    override = tmp_path_factory.mktemp("edge") / "override.yaml"
+    override.write_text(
+        f"""\
+services:
+  traefik:
+    container_name: {proxy}
+    ports: !override
+      - "{LOOPBACK}::80"
+      - "{LOOPBACK}::443"
+  agent:
+    environment:
+      GF_AGENT_LISTEN_HOST: "{agent_address}"
+      GF_AGENT_PEER_WORKER: {project}-worker
+      GF_AGENT_PEER_INGRESS: {project}-ingress
+      GF_AGENT_PEER_PROXY: {proxy}
+      GF_AGENT_PROXY_PROBE_NETWORK: {project}-probe
+      GF_AGENT_PROXY_BIND_ADDRESS: "{LOOPBACK}"
+    networks:
+      control-plane:
+        ipv4_address: "{agent_address}"
+networks:
+  control-plane:
+    ipam:
+      config: !override
+        - subnet: "{subnet}"
+  proxy-probe:
+    name: {project}-probe
+"""
+    )
+    env = {**REQUIRED, "DOCKER_SOCKET_GID": _socket_gid()}
+    files = (COMPOSE_FILE, override)
+    try:
+        compose(
+            "up", "--detach", "--build", "--wait", "--wait-timeout", "120", "traefik", "agent",
+            env=env, files=files, project=project, timeout=600,
+        )  # fmt: skip
+        docker(
+            "run", "--detach", "--name", client, "--network", f"{project}_control-plane",
+            "--entrypoint", "sleep", CLIENT_IMAGE, "600",
+        )  # fmt: skip
+        ready = Stack(project, proxy, agent_address, client)
+        deadline = time.monotonic() + 60
+        while docker(
+            "exec", client, "curl", "--silent", "--fail", "--max-time", "2",
+            f"http://{agent_address}:8000/v1/health", check=False,
+        ).returncode != 0:  # fmt: skip
+            assert time.monotonic() < deadline, "the agent never answered its health route"
+            time.sleep(1)
+        yield ready
+    finally:
+        docker("rm", "--force", client, check=False)
+        compose(
+            "down", "--volumes", "--remove-orphans",
+            env=env, files=files, project=project, check=False, timeout=300,
+        )  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def ports() -> list[int]:
+    return _free_ports(2)
+
+
+@pytest.fixture(scope="module")
+def applied(stack: Stack, ports: list[int]) -> tuple[int, dict[str, Any]]:
+    return stack.command("apply_proxy_entrypoints", {"run_id": RUN_ID, "ports": ports})
+
+
+def test_the_proxy_is_healthy_against_an_empty_route_set(stack: Stack) -> None:
+    # Contract §6: the runtime's healthcheck status, which the agent reports. No route exists:
+    # the backend that would render them is not running.
+    state = stack.inspect_proxy()["State"]
+    assert (state.get("Health") or {}).get("Status") == "healthy"
+
+
+def test_the_agent_recreates_the_stacks_proxy_with_a_runs_entrypoints(
+    stack: Stack, ports: list[int], applied: tuple[int, dict[str, Any]]
+) -> None:
+    # The ping answered and every connect was accepted, both from the agent's container over the
+    # probe network.
+    assert applied == (
+        200,
+        {
+            "run_id": RUN_ID,
+            "recreated": True,
+            "proxy": {"handle": stack.proxy, "state": "running", "healthy": True},
+            "configured": ports,
+            "bound": ports,
+            "missing": [],
+        },
+    )
+
+
+def test_each_entrypoint_is_published_and_answers_from_the_host(
+    stack: Stack, ports: list[int], applied: tuple[int, dict[str, Any]]
+) -> None:
+    assert applied[0] == 200
+    bindings = stack.inspect_proxy()["HostConfig"]["PortBindings"]
+    for port in ports:
+        assert bindings[f"{port}/tcp"] == [{"HostIp": LOOPBACK, "HostPort": str(port)}]
+        with socket.create_connection((LOOPBACK, port), timeout=5):
+            pass
+
+
+def test_the_recreated_proxy_is_still_the_stacks_traefik(
+    stack: Stack, applied: tuple[int, dict[str, Any]]
+) -> None:
+    # Compose's labels came across, so the stack still owns it: `ps` lists it as the service.
+    assert applied[0] == 200
+    listed = compose(
+        "ps", "--format", "json", "traefik",
+        env={**REQUIRED, "DOCKER_SOCKET_GID": "0"}, project=stack.project,
+    ).stdout  # fmt: skip
+    rows = [json.loads(line) for line in listed.splitlines() if line.strip()]
+    assert [(row["Name"], row["State"]) for row in rows] == [(stack.proxy, "running")]
+
+
+def test_the_observed_state_reports_the_entrypoints_and_the_proxys_health(
+    stack: Stack, ports: list[int], applied: tuple[int, dict[str, Any]]
+) -> None:
+    assert applied[0] == 200
+    deadline = time.monotonic() + 60
+    while True:
+        status, observed = stack.command(
+            "query_observed_state", {"instance_ids": [], "image_refs": []}
+        )
+        proxy = observed["services"]["proxy"]
+        if proxy["health"] == "healthy" or time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    assert status == 200
+    assert proxy == {
+        "handle": stack.proxy,
+        "state": "running",
+        "health": "healthy",
+        "configured_entrypoints": ports,
+    }
+
+
+def test_the_same_set_again_recreates_nothing_and_is_verified(
+    stack: Stack, ports: list[int], applied: tuple[int, dict[str, Any]]
+) -> None:
+    assert applied[0] == 200
+    before = stack.inspect_proxy()["Id"]
+    status, body = stack.command("apply_proxy_entrypoints", {"run_id": RUN_ID, "ports": ports})
+    assert stack.inspect_proxy()["Id"] == before
+    assert (status, body["recreated"], body["proxy"]["healthy"], body["bound"]) == (
+        200,
+        False,
+        True,
+        ports,
+    )

@@ -25,6 +25,9 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GF_AGENT_PEER_WORKER", "gf-worker")
     monkeypatch.setenv("GF_AGENT_PEER_INGRESS", "gf-callback-ingress")
     monkeypatch.setenv("GF_AGENT_PEER_PROXY", "gf-proxy")
+    monkeypatch.setenv("GF_AGENT_PROXY_PROBE_NETWORK", "gf-proxy-probe")
+    monkeypatch.setenv("GF_AGENT_PROXY_PING_PORT", "8080")
+    monkeypatch.delenv("GF_AGENT_PROXY_BIND_ADDRESS", raising=False)
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
     monkeypatch.delenv("GF_AGENT_STOP_GRACE_SECONDS", raising=False)
     for command in DEADLINES:
@@ -302,3 +305,89 @@ def test_a_malformed_stop_grace_is_refused(monkeypatch: pytest.MonkeyPatch, valu
     with pytest.raises(ValidationError) as excinfo:
         Settings()  # type: ignore[call-arg]
     assert [error["loc"] for error in excinfo.value.errors()] == [("stop_grace_seconds",)]
+
+
+# --- the proxy: its probe network, its ping, the address its entrypoints bind on (§5.6, §11) ----
+
+PROXY_REQUIRED = {
+    "proxy_probe_network": "GF_AGENT_PROXY_PROBE_NETWORK",
+    "proxy_ping_port": "GF_AGENT_PROXY_PING_PORT",
+}
+
+
+@pytest.mark.parametrize(("field", "variable"), PROXY_REQUIRED.items())
+def test_the_probe_network_and_the_ping_port_have_no_default(
+    monkeypatch: pytest.MonkeyPatch, field: str, variable: str
+) -> None:
+    # A default is a network or a port the stack may not have, found out at the first start.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.delenv(variable)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [(field,)]
+
+
+@pytest.mark.parametrize("value", ["gf-proxy-probe", "stack_probe.1"])
+def test_the_probe_network_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PROXY_PROBE_NETWORK", value)
+    assert Settings().proxy_probe_network == value  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "  ", "x", "has space", "-leading", "a/b"])
+def test_the_probe_network_must_be_a_network_name(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PROXY_PROBE_NETWORK", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("proxy_probe_network",)]
+
+
+@pytest.mark.parametrize(("value", "port"), [("8080", 8080), ("1", 1), ("65535", 65535)])
+def test_the_ping_port_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str, port: int
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PROXY_PING_PORT", value)
+    assert Settings().proxy_ping_port == port  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "0", "65536", "-1", "http"])
+def test_a_malformed_ping_port_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PROXY_PING_PORT", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("proxy_ping_port",)]
+
+
+def test_the_entrypoints_bind_on_every_interface_by_default() -> None:
+    # Contract §11: "default every interface" — Docker's blank host address, which is what an
+    # unqualified published port of the stack's own carries.
+    assert make_settings().proxy_bind_address == ""
+
+
+@pytest.mark.parametrize("value", ["127.0.0.1", "192.0.2.10", "0.0.0.0", "::", "fd00::7"])
+def test_the_bind_address_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PROXY_BIND_ADDRESS", value)
+    assert Settings().proxy_bind_address == value  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["localhost", "10.0.0", "10.0.0.1:80", " 10.0.0.1", "any"])
+def test_a_bind_address_that_is_not_an_address_is_refused(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # The runtime binds an address, never a name: a name would be found out at the first
+    # recreate, with the edge already stopped.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PROXY_BIND_ADDRESS", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("proxy_bind_address",)]

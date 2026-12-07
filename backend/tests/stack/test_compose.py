@@ -8,8 +8,8 @@ harness-stands-in standard). `docker compose config` needs the Docker CLI and no
 missing CLI fails these tests rather than skipping them.
 
 The callback ingress's routing is bound against the running container in
-test_callback_ingress.py; the stack up, the ledger and the management-network port scan are
-Step 4's.
+test_callback_ingress.py, and the edge proxy's health and the agent's recreation of it in
+test_edge_proxy.py; the stack up, the ledger and the management-network port scan are Step 4's.
 """
 
 import ipaddress
@@ -24,6 +24,7 @@ import pytest
 from .compose_cli import COMPOSE_FILE, DEV_COMPOSE_FILE, REPO, REQUIRED, compose
 
 BACKEND_DOCKERFILE = REPO / "backend" / "Dockerfile"
+FRONTEND_DOCKERFILE = REPO / "frontend" / "Dockerfile"
 INGRESS_CONFIG = REPO / "callback-ingress" / "default.conf"
 DOCKER_SOCKET = "/var/run/docker.sock"
 BOTH_FILES = (COMPOSE_FILE, DEV_COMPOSE_FILE)
@@ -37,15 +38,18 @@ ONE_SHOT = {"migrate"}
 # management network (those are per-instance, and the agent joins the worker alone to them);
 # PostgreSQL is on the control plane only; the agent is on no game-facing network.
 NETWORKS = {
-    "traefik": {"edge"},
+    "traefik": {"edge", "proxy-probe"},
     "frontend": {"edge"},
     "backend": {"edge", "control-plane", "callback-upstream"},
     "worker": {"control-plane"},
     "migrate": {"control-plane"},
-    "agent": {"control-plane"},
+    "agent": {"control-plane", "proxy-probe"},
     "db": {"control-plane"},
     "callback-ingress": {"callback-upstream"},
 }
+# Contract §5.6: the agent reaches the proxy for its ping and its connect probes over a network of
+# their own, beside the zones.
+PROBE = "proxy-probe"
 ZONES = {"edge", "control-plane", "callback-upstream"}
 # The development overlay's one addition to the zones: a network PostgreSQL's host port is
 # published through, because a port published on an internal network reaches nothing.
@@ -108,7 +112,7 @@ def test_each_service_is_on_exactly_its_zone_networks(stack: dict[str, Any], nam
 def test_the_stack_declares_exactly_the_zone_networks(stack: dict[str, Any]) -> None:
     # No `default` network: a service declaring none would land on one shared with every
     # other such service, which is the zone table's opposite.
-    assert set(stack["networks"]) == ZONES
+    assert set(stack["networks"]) == ZONES | {PROBE}
 
 
 def test_only_the_edge_is_not_internal(stack: dict[str, Any]) -> None:
@@ -117,7 +121,7 @@ def test_only_the_edge_is_not_internal(stack: dict[str, Any]) -> None:
     # one egress destination has no route out itself. The edge publishes Traefik's ports, which
     # an internal network cannot.
     internal = {name for name, net in stack["networks"].items() if net.get("internal")}
-    assert internal == {"control-plane", "callback-upstream"}
+    assert internal == {"control-plane", "callback-upstream", PROBE}
 
 
 @pytest.mark.parametrize("name", sorted(NETWORKS))
@@ -129,7 +133,7 @@ def test_development_moves_only_postgresql_onto_a_published_network(
 
 
 def test_the_development_network_is_not_internal(dev_stack: dict[str, Any]) -> None:
-    assert set(dev_stack["networks"]) == ZONES | {DEV_HOST}
+    assert set(dev_stack["networks"]) == ZONES | {PROBE, DEV_HOST}
     assert not dev_stack["networks"][DEV_HOST].get("internal")
     assert dev_stack["networks"]["control-plane"].get("internal") is True
 
@@ -137,20 +141,24 @@ def test_the_development_network_is_not_internal(dev_stack: dict[str, Any]) -> N
 # --- publication ----------------------------------------------------------------------------
 
 
-def test_production_publishes_traefik_alone_on_its_static_ports(stack: dict[str, Any]) -> None:
-    # The edge is the installation's one way in. Traefik's ports are the agent's static ports
-    # (contract §5.6), each published as itself.
-    ports = proxy_static_ports(stack)
-    assert published(stack) == {"traefik": [("", str(port), port) for port in ports]}
+def test_production_publishes_traefik_alone_on_its_web_entrypoints(stack: dict[str, Any]) -> None:
+    # The edge is the installation's one way in: Traefik's static entrypoints, each published as
+    # itself, except the one its ping answers on, which the agent reaches over the probe network
+    # and nothing reaches from the host.
+    ping = environment(stack, "agent").get("GF_AGENT_PROXY_PING_PORT")
+    web = [port for port in proxy_static_ports(stack) if str(port) != ping]
+    assert web
+    assert published(stack) == {"traefik": [("", str(port), port) for port in web]}
 
 
 def test_development_publishes_the_host_side_ports(
     stack: dict[str, Any], dev_stack: dict[str, Any]
 ) -> None:
+    # The frontend's port is the Vite dev server's, which the dev stage runs.
     assert published(dev_stack) == {
         "db": [("127.0.0.1", "5432", 5432)],
         "backend": [("", "8000", 8000)],
-        "frontend": [("", "5173", 8080)],
+        "frontend": [("", "5173", 5173)],
         "traefik": published(stack)["traefik"],
     }
 
@@ -168,7 +176,71 @@ def test_the_development_ports_follow_their_variables() -> None:
     )
     assert ports["db"] == [("127.0.0.2", "55432", 5432)]
     assert ports["backend"] == [("", "58000", 8000)]
-    assert ports["frontend"] == [("", "55173", 8080)]
+    assert ports["frontend"] == [("", "55173", 5173)]
+
+
+# --- the development servers ----------------------------------------------------------------
+
+DEV_SERVERS = {
+    "backend": (BACKEND_DOCKERFILE, REPO / "backend" / "src"),
+    "frontend": (FRONTEND_DOCKERFILE, REPO / "frontend" / "src"),
+}
+
+
+def _stage_command(dockerfile: Path, stage: str) -> list[str]:
+    """The CMD of one stage of a Dockerfile, in its exec form."""
+    stages = re.split(r"^FROM \S+ AS (\S+)$", dockerfile.read_text(), flags=re.MULTILINE)
+    body = dict(zip(stages[1::2], stages[2::2], strict=True))[stage]
+    commands = re.findall(r"^CMD (\[.*\])$", body, re.MULTILINE)
+    assert len(commands) == 1, commands
+    return json.loads(commands[0])
+
+
+@pytest.mark.parametrize("name", sorted(DEV_SERVERS))
+def test_development_runs_the_api_and_the_frontend_from_their_dev_stages(
+    dev_stack: dict[str, Any], name: str
+) -> None:
+    # The dev stage's own command is the dev server: no override in the overlay.
+    svc = service(dev_stack, name)
+    assert svc["build"]["target"] == "dev"
+    assert svc.get("command") is None
+
+
+def test_the_dev_stages_reload() -> None:
+    # uvicorn's --reload, and Vite's dev server, which reloads by default (`npm run dev` = vite).
+    assert "--reload" in _stage_command(BACKEND_DOCKERFILE, "dev")
+    assert _stage_command(FRONTEND_DOCKERFILE, "dev")[:3] == ["npm", "run", "dev"]
+
+
+@pytest.mark.parametrize("name", sorted(DEV_SERVERS))
+def test_development_mounts_the_checkouts_source_into_the_dev_servers(
+    dev_stack: dict[str, Any], name: str
+) -> None:
+    # The source a reload picks up is the working tree's, read-only: a dev server reads the
+    # checkout and writes nothing into it.
+    binds = [v for v in service(dev_stack, name).get("volumes") or [] if v["type"] == "bind"]
+    assert [(v["source"], v["target"], v.get("read_only")) for v in binds] == [
+        (str(DEV_SERVERS[name][1]), "/app/src", True)
+    ]
+
+
+@pytest.mark.parametrize("name", ["worker", "migrate"])
+def test_development_keeps_the_worker_and_the_migrations_on_the_production_image(
+    stack: dict[str, Any], dev_stack: dict[str, Any], name: str
+) -> None:
+    # The overlay takes the API and the frontend to their dev stages, and nothing else.
+    assert service(dev_stack, name)["build"] == service(stack, name)["build"]
+    assert service(dev_stack, name)["image"] == service(stack, name)["image"]
+
+
+def test_no_image_name_is_built_from_two_stages(dev_stack: dict[str, Any]) -> None:
+    # The API's dev build and the worker's production build under one tag would leave whichever
+    # built last running both.
+    targets: dict[str, set[str]] = {}
+    for svc in dev_stack["services"].values():
+        if "build" in svc and "image" in svc:
+            targets.setdefault(svc["image"], set()).add(svc["build"]["target"])
+    assert all(len(stages) == 1 for stages in targets.values()), targets
 
 
 # --- the Docker socket ----------------------------------------------------------------------
@@ -253,6 +325,91 @@ def test_one_agent_secret_reaches_all_three_holders(secret: str) -> None:
     stack = config(GF_AGENT_SECRET=secret)
     for name in ("agent", "backend", "worker"):
         assert environment(stack, name)["GF_AGENT_SECRET"] == secret, name
+
+
+# --- the edge proxy -------------------------------------------------------------------------
+
+_ENTRYPOINT = re.compile(r"--entrypoints\.([\w-]+)\.address=:(\d+)", re.IGNORECASE)
+
+
+def proxy_flags(stack: dict[str, Any]) -> list[str]:
+    return service(stack, "traefik").get("command") or []
+
+
+def proxy_entrypoints(stack: dict[str, Any]) -> dict[str, int]:
+    found = [_ENTRYPOINT.fullmatch(flag) for flag in proxy_flags(stack)]
+    return {match.group(1): int(match.group(2)) for match in found if match}
+
+
+def test_the_proxys_static_configuration_is_its_command_line_alone(stack: dict[str, Any]) -> None:
+    # Contract §5.6 and F7: the agent recreates the proxy with its TCP entrypoints as flags, and
+    # Traefik reads one static source — with a flag given, a configuration file or TRAEFIK_*
+    # variables are not read at all. So every static setting is a flag, and there is no file.
+    traefik = service(stack, "traefik")
+    assert proxy_flags(stack)
+    assert all(flag.startswith("--") for flag in proxy_flags(stack))
+    assert not traefik.get("volumes")
+    assert not any(key.startswith("TRAEFIK_") for key in traefik.get("environment") or {})
+
+
+def test_the_proxy_takes_its_routes_from_the_backend_alone(stack: dict[str, Any]) -> None:
+    # ADR-0008/0021: providers.http polling /internal/traefik-config — no Docker provider, which
+    # would need the socket, and no other provider beside it.
+    providers = {
+        flag.split(".")[1].split("=")[0].lower()
+        for flag in proxy_flags(stack)
+        if flag.lower().startswith("--providers.")
+    }
+    assert providers == {"http"}
+    endpoint = [f for f in proxy_flags(stack) if f.lower().startswith("--providers.http.endpoint=")]
+    assert endpoint == ["--providers.http.endpoint=http://backend:8000/internal/traefik-config"]
+    assert "edge" in service(stack, "backend")["networks"]
+
+
+def test_the_proxys_static_entrypoints_are_the_agents_static_ports(stack: dict[str, Any]) -> None:
+    # Contract §5.6 and §11: `port_reserved` refuses a run's TCP port that one of the proxy's own
+    # entrypoints binds — every one Traefik declares, so none can collide with a gf-tcp one.
+    entrypoints = proxy_entrypoints(stack)
+    assert not any(name.lower().startswith("gf-tcp-") for name in entrypoints)
+    assert sorted(entrypoints.values()) == sorted(proxy_static_ports(stack))
+
+
+def test_the_proxy_answers_its_ping_where_the_agent_pings_it(stack: dict[str, Any]) -> None:
+    # Contract §5.6 step 2: the agent waits for the proxy's ping, on the port its configuration
+    # names (§11), over the probe network.
+    flags = [flag.lower() for flag in proxy_flags(stack)]
+    assert "--ping=true" in flags
+    assert "--ping.entrypoint=traefik" in flags
+    ping = environment(stack, "agent").get("GF_AGENT_PROXY_PING_PORT")
+    assert ping == str(proxy_entrypoints(stack).get("traefik"))
+
+
+def test_the_proxy_reports_its_health_through_its_ping(stack: dict[str, Any]) -> None:
+    # Contract §6: the observed state reports the runtime's healthcheck status, `none` without
+    # one. Healthy against an empty route set is bound live, in test_edge_proxy.py.
+    healthcheck = service(stack, "traefik").get("healthcheck") or {}
+    assert healthcheck.get("test") == ["CMD", "traefik", "healthcheck", "--ping"]
+
+
+def test_the_proxy_never_calls_home(stack: dict[str, Any]) -> None:
+    # Traefik checks for new releases from the edge by default; an installation decides its own
+    # outbound traffic.
+    flags = [flag.lower() for flag in proxy_flags(stack)]
+    assert "--global.checknewversion=false" in flags
+    assert "--global.sendanonymoususage=false" in flags
+
+
+def test_the_agent_probes_the_proxy_over_the_network_they_alone_share(
+    stack: dict[str, Any],
+) -> None:
+    # Contract §5.6: a static network joined by the agent and the proxy alone, created by the
+    # stack, named in the agent's configuration (§11).
+    members = {
+        name for name, svc in stack["services"].items() if PROBE in (svc.get("networks") or {})
+    }
+    assert members == {"agent", "traefik"}
+    name = stack["networks"][PROBE]["name"]
+    assert environment(stack, "agent").get("GF_AGENT_PROXY_PROBE_NETWORK") == name
 
 
 # --- the backend image: API, worker, migrations ---------------------------------------------

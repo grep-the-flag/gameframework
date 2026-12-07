@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 
-from gfagent.driver_docker import DockerDriver, Peers
+from gfagent.driver_docker import DockerDriver, Peers, ProxySettings
 
 from .conftest import SECRET
 
@@ -27,6 +27,9 @@ def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> UvicornSpy:
     monkeypatch.setenv("GF_AGENT_PEER_WORKER", "gf-worker")
     monkeypatch.setenv("GF_AGENT_PEER_INGRESS", "gf-callback-ingress")
     monkeypatch.setenv("GF_AGENT_PEER_PROXY", "gf-proxy")
+    monkeypatch.setenv("GF_AGENT_PROXY_PROBE_NETWORK", "gf-proxy-probe")
+    monkeypatch.setenv("GF_AGENT_PROXY_PING_PORT", "8080")
+    monkeypatch.delenv("GF_AGENT_PROXY_BIND_ADDRESS", raising=False)
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
     return spy
 
@@ -159,3 +162,31 @@ def test_the_server_hands_the_driver_its_peers_and_its_settle_period(
     assert app.state.driver.peers == Peers(worker=worker, ingress=ingress, proxy=proxy)
     assert app.state.driver.settle_seconds == float(settle)
     assert app.state.driver.stop_grace_seconds == float(settle)
+
+
+@pytest.mark.parametrize(
+    ("network", "ping", "bind", "deadline"),
+    [("probe-1", "8080", "127.0.0.1", "30"), ("probe-two", "18082", "", "75.5")],
+)
+def test_the_server_hands_the_driver_its_proxy_settings_and_the_applys_deadline(
+    uvicorn_run: UvicornSpy,
+    monkeypatch: pytest.MonkeyPatch,
+    network: str,
+    ping: str,
+    bind: str,
+    deadline: str,
+) -> None:
+    # Contract §5.6 and §11: the probe network, the ping's port and the bind address reach the
+    # driver, and so does the command's deadline, which bounds the driver's wait for the ping.
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_PROXY_PROBE_NETWORK", network)
+    monkeypatch.setenv("GF_AGENT_PROXY_PING_PORT", ping)
+    monkeypatch.setenv("GF_AGENT_PROXY_BIND_ADDRESS", bind)
+    monkeypatch.setenv("GF_AGENT_APPLY_PROXY_ENTRYPOINTS_DEADLINE_SECONDS", deadline)
+    main()
+    [(app, _)] = uvicorn_run.calls
+    driver = app.state.driver
+    assert driver.proxy == ProxySettings(network=network, ping_port=int(ping), bind_address=bind)
+    assert driver.proxy_deadline_seconds == float(deadline)

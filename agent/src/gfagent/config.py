@@ -10,9 +10,10 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 _SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
 
 
-# What Docker accepts as a container name: the two ends of an identity the stack gives, so
-# a blank value, a path or a name with a space is no container.
+# What Docker accepts as a container's or a network's name: the two ends of an identity the stack
+# gives, so a blank value, a path or a name with a space names nothing.
 ContainerName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")]
+NetworkName = ContainerName
 
 
 class Settings(BaseSettings):
@@ -42,6 +43,14 @@ class Settings(BaseSettings):
     peer_worker: ContainerName
     peer_ingress: ContainerName
     peer_proxy: ContainerName
+    # Contract §5.6 and §11: the network the stack gives the agent and the proxy alone, over which
+    # the agent asks the proxy's ping and probes its entrypoints, and the port the ping answers
+    # on. No default, for the reason the peers have none.
+    proxy_probe_network: NetworkName
+    proxy_ping_port: Annotated[int, Field(ge=1, le=65535)]
+    # Contract §5.6 and §11: the host address a run's entrypoint ports are published on, default
+    # every interface — Docker's blank host address, as the stack's own unqualified ports carry.
+    proxy_bind_address: str = ""
     # Contract §5.1 step 8: how long a started container is watched before the deploy counts it
     # as started. The contract's default; `nan` and `inf` would never settle or never watch.
     settle_seconds: float = Field(default=3.0, ge=0, allow_inf_nan=False)
@@ -78,6 +87,15 @@ class Settings(BaseSettings):
     def _parse_proxy_static_ports(cls, value: Any) -> Any:
         if isinstance(value, str):
             return [int(part) for part in value.split(",") if part.strip()]
+        return value
+
+    @field_validator("proxy_bind_address")
+    @classmethod
+    def _bind_address_is_an_address(cls, value: str) -> str:
+        # The runtime publishes on an address, never a name, and a wrong one is found out with the
+        # edge already stopped: refused here, at startup.
+        if value:
+            ipaddress.ip_address(value)
         return value
 
     @field_validator("listen_host")

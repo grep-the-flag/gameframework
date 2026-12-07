@@ -20,12 +20,13 @@ the stack refuses to start without them and names the one missing.
 component ledger (ADR-0021), and a one-shot `migrate` that runs the
 database migrations before the API and the worker start. Only Traefik
 publishes a port. `compose.dev.yaml` adds the host ports a development
-machine needs:
+machine needs, and runs the API and the frontend as dev servers that
+reload from the checkout's `src/`:
 
 - `db` — Postgres 17, on `localhost:5432` (the backend test suite's)
-- `backend` — FastAPI, on `localhost:8000` (health check: `GET /api/v1/health`)
-- `frontend` — the built frontend served by nginx, on `localhost:5173`
-- `worker` — the job worker, from the backend image
+- `backend` — FastAPI with `--reload`, on `localhost:8000` (health check: `GET /api/v1/health`)
+- `frontend` — the Vite dev server, on `localhost:5173`
+- `worker` — the job worker, from the production backend image (rebuild to pick up a change)
 - `agent` — the orchestrator agent, the only service with Docker access
 - `traefik` — the edge proxy, on ports 80 and 443
 - `callback-ingress` — the minigames' one egress destination
@@ -39,8 +40,9 @@ Stop everything with `docker compose down`.
 
 - **One stack per Docker daemon.** The worker, the callback ingress and
   Traefik have fixed container names — the agent finds them by those
-  names (`GF_AGENT_PEER_*`) — so a second stack on the same daemon
-  collides with the first.
+  names (`GF_AGENT_PEER_*`) — and so does the network the agent probes
+  Traefik over (`gameframework-proxy-probe`, `GF_AGENT_PROXY_PROBE_NETWORK`),
+  so a second stack on the same daemon collides with the first.
 - **The control-plane subnet is fixed** at `10.213.0.0/24`, with the
   agent at `10.213.0.10`, in `compose.yaml`. If it overlaps a network the
   host already routes, change the subnet and the agent's address there,

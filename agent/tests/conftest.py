@@ -81,6 +81,8 @@ def make_settings(**overrides: Any) -> Settings:
         "peer_worker": "gf-worker",
         "peer_ingress": "gf-callback-ingress",
         "peer_proxy": "gf-proxy",
+        "proxy_probe_network": "gf-proxy-probe",
+        "proxy_ping_port": 8080,
     }
     return Settings(**{**values, **overrides})  # type: ignore[arg-type]
 

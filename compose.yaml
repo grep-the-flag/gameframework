@@ -35,7 +35,7 @@ x-backend-environment: &backend-environment
 
 services:
   db:
-    image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-gameframework}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gameframework}

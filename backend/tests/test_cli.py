@@ -12,10 +12,12 @@ underlying engine reaches the exact same physical database as the
 database, session or client.
 """
 
+import ipaddress
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -38,6 +40,8 @@ def _settings(data_dir: Path) -> Settings:
         player_tcp_host="event.example.com",
         event_domain="event.example.com",
         tcp_port_range=(20000, 29999),
+        player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
+        proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
     )
 
 

@@ -1,0 +1,200 @@
+"""The edge proxy's dynamic configuration (api-surface.md §2.3, ADR-0008), rendered on every poll of
+`GET /internal/traefik-config` from the rows that are already the source of truth for every value
+in it: `minigame_instance` and `minigame_port` (data-model.md §3.15/§3.16), the manifest in the
+local store for the port a web surface listens on (§3.26), and four settings.
+
+What it publishes, all of it on explicitly named entrypoints — a router naming none attaches to
+every entrypoint, the ping's included:
+
+- the framework's own routers on the host of `frontend_origin`: `/api/v1` to the API, everything
+  else to the frontend, and `/internal/` to nothing at all;
+- one HTTP router per instance of the current run whose `hostname` is non-null, to the container
+  serving the web surface — the companion when the manifest declares `companion.http_port`, the
+  main container otherwise (ADR-0022) — behind forward-auth (ADR-0008 rule 4);
+- one TCP router per live port row of that run while it is `running`, none while it is `paused`
+  (ADR-0008, "A paused run publishes no TCP routers"), to the container the row names;
+- the catch-all for every other host under the event domain, behind the same forward-auth in front
+  of `noop@internal`, so that an unknown host is answered by the very denial an unauthorized one
+  gets (rule 8);
+- the player-network allowlist on every one of them (rule 7).
+
+Only the run that is `running` or `paused` is rendered — the single-run rule makes it at most one.
+A `created` run has instance rows and live ports but no entrypoints yet, and a `finished` run in its
+grace period may share hostnames with the next one (unique per run only, §3.15).
+
+The HTTP routers sit on `websecure` alone with `tls: {}`, and nothing sits on `web`: the session
+cookie is `Secure`, so the HTTP tier can only ever authorize over TLS. These choices, the
+framework's routers and the catch-all's mechanism are Daniel's rulings on Task 6 (M3-Task-Plan.md).
+"""
+
+import logging
+import re
+from typing import Any
+from urllib.parse import urlsplit
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from gameframework.config import Settings
+from gameframework.db.models.authoring import Challenge
+from gameframework.db.models.runs import EventRun, RunStatus
+from gameframework.db.models.runtime import MinigameInstance, MinigamePort
+from gameframework.services.definitions import pinned_resolver
+
+logger = logging.getLogger(__name__)
+
+# The stack's own addresses on the edge network (compose.yaml): the API's service name at
+# uvicorn's port, the frontend's at nginx-unprivileged's.
+_API_URL = "http://backend:8000"
+_FRONTEND_URL = "http://frontend:8080"
+_FORWARD_AUTH_ADDRESS = f"{_API_URL}/internal/forward-auth"
+# The identity headers forward-auth answers with (api-surface.md §2.3).
+_IDENTITY_HEADERS = ["X-Team-Id", "X-User-Id"]
+
+_ENTRYPOINTS = ["websecure"]
+_ALLOWLIST = "gf-player-network"
+_FORWARD_AUTH = "gf-forward-auth"
+_GAME_CHAIN = [_ALLOWLIST, _FORWARD_AUTH]
+_ACTIVE = (RunStatus.running, RunStatus.paused)
+
+
+def _handle(instance: MinigameInstance, role: str) -> str:
+    """A container's handle, which is also its alias on its proxy network
+    (orchestrator-agent-contract.md §3.2): derived from the row, no call to the agent."""
+    return f"gf-{instance.id.hex}-{role}"
+
+
+def _http_router(rule: str, middlewares: list[str], service: str) -> dict[str, Any]:
+    return {
+        "rule": rule,
+        "entryPoints": list(_ENTRYPOINTS),
+        "tls": {},
+        "middlewares": list(middlewares),
+        "service": service,
+    }
+
+
+def _load_balancer(key: str, value: str) -> dict[str, Any]:
+    return {"loadBalancer": {"servers": [{key: value}]}}
+
+
+def _web_surface(manifest: dict[str, Any]) -> tuple[str, int]:
+    """The container serving the web surface and its port (data-model.md §3.15): the companion
+    when the manifest declares `companion.http_port`, the main container's `http.port` otherwise."""
+    companion: dict[str, Any] = manifest.get("companion") or {}
+    if "http_port" in companion:
+        return "companion", int(companion["http_port"])
+    return "main", int(manifest["http"]["port"])
+
+
+def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
+    framework_host = urlsplit(settings.frontend_origin).hostname
+    # Settings refuses an origin without a host at startup (`_frontend_origin_is_an_origin`).
+    assert framework_host is not None
+    allowlist = {"ipAllowList": {"sourceRange": [str(settings.player_network_cidr)]}}
+    unknown_host = rf"(?i)^[^.]+\.{re.escape(settings.event_domain)}$"
+
+    http_routers: dict[str, Any] = {
+        "gf-api": _http_router(
+            f"Host(`{framework_host}`) && PathPrefix(`/api/v1`)", [_ALLOWLIST], "gf-api"
+        ),
+        "gf-frontend": _http_router(
+            f"Host(`{framework_host}`) && !PathPrefix(`/api/v1`) && !PathPrefix(`/internal/`)",
+            [_ALLOWLIST],
+            "gf-frontend",
+        ),
+        "gf-catch-all": {
+            **_http_router(
+                f"HostRegexp(`{unknown_host}`) && !Host(`{framework_host}`)",
+                _GAME_CHAIN,
+                "noop@internal",
+            ),
+            # Below every other router: it answers only what nothing else matched.
+            "priority": 1,
+        },
+    }
+    http_services: dict[str, Any] = {
+        "gf-api": _load_balancer("url", _API_URL),
+        "gf-frontend": _load_balancer("url", _FRONTEND_URL),
+    }
+    tcp_routers: dict[str, Any] = {}
+    tcp_services: dict[str, Any] = {}
+
+    run = db.execute(select(EventRun).where(EventRun.status.in_(_ACTIVE))).scalar_one_or_none()
+    if run is not None:
+        instances = (
+            db.execute(
+                select(MinigameInstance)
+                .where(MinigameInstance.event_run_id == run.id)
+                .order_by(MinigameInstance.minigame_id)
+            )
+            .scalars()
+            .all()
+        )
+        challenges = (
+            db.execute(
+                select(Challenge).where(Challenge.event_definition_id == run.event_definition_id)
+            )
+            .scalars()
+            .all()
+        )
+        resolver = pinned_resolver(db, list(challenges))
+        for instance in instances:
+            if instance.hostname is None:
+                continue
+            manifest = resolver.resolve(instance.minigame_id, "")
+            if manifest is None:
+                # No manifest, no port to route to: the host falls to the catch-all and is refused,
+                # and the rest of the run stays routed.
+                logger.warning(
+                    "minigame instance %s (%s): its pinned artifact is not in the local store; "
+                    "no HTTP router rendered",
+                    instance.id,
+                    instance.minigame_id,
+                )
+                continue
+            role, port = _web_surface(manifest)
+            name = f"gf-{instance.id.hex}"
+            http_routers[name] = _http_router(f"Host(`{instance.hostname}`)", _GAME_CHAIN, name)
+            http_services[name] = _load_balancer("url", f"http://{_handle(instance, role)}:{port}")
+
+        if run.status is RunStatus.running:
+            rows = db.execute(
+                select(MinigamePort, MinigameInstance)
+                .join(MinigameInstance, MinigamePort.minigame_instance_id == MinigameInstance.id)
+                .where(MinigameInstance.event_run_id == run.id, MinigamePort.released_at.is_(None))
+                .order_by(MinigamePort.host_port)
+            ).all()
+            for port_row, instance in rows:
+                # orchestrator-agent-contract.md §5.6: the agent names the entrypoint gf-tcp-<port>,
+                # the name this renderer gives the router.
+                name = f"gf-tcp-{port_row.host_port}"
+                tcp_routers[name] = {
+                    "rule": "HostSNI(`*`)",
+                    "entryPoints": [name],
+                    "middlewares": [_ALLOWLIST],
+                    "service": name,
+                }
+                address = f"{_handle(instance, port_row.container.value)}:{port_row.container_port}"
+                tcp_services[name] = _load_balancer("address", address)
+
+    return {
+        "http": {
+            "routers": http_routers,
+            "middlewares": {
+                _ALLOWLIST: allowlist,
+                _FORWARD_AUTH: {
+                    "forwardAuth": {
+                        "address": _FORWARD_AUTH_ADDRESS,
+                        "authResponseHeaders": list(_IDENTITY_HEADERS),
+                    }
+                },
+            },
+            "services": http_services,
+        },
+        "tcp": {
+            "routers": tcp_routers,
+            "middlewares": {_ALLOWLIST: allowlist},
+            "services": tcp_services,
+        },
+    }

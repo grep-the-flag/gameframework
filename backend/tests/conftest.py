@@ -67,6 +67,13 @@ os.environ.setdefault("GF_EVENT_DOMAIN", "event.example.com")
 # than fail silently. It is required because an operator who never chose one
 # has opened no firewall rule for it.
 os.environ.setdefault("GF_TCP_PORT_RANGE", "20000-29999")
+# player_network_cidr has no default either (M3 Task 6, ADR-0008 rule 7, data-model.md §3.16):
+# every route the proxy publishes accepts this one network as its source, and a guessed value would
+# accept a network players are not on. RFC 5737's TEST-NET-1, which no real player network is.
+os.environ.setdefault("GF_PLAYER_NETWORK_CIDR", "192.0.2.0/24")
+# proxy_secret has no default either (M3 Task 6): the route it guards lists every minigame hostname.
+# A test value of the agent secret's form, never a deployment's.
+os.environ.setdefault("GF_PROXY_SECRET", "test-proxy-secret-0123456789-abcdef")
 
 import uuid
 from collections.abc import Iterator

@@ -23,6 +23,9 @@ x-backend-environment: &backend-environment
   GF_PLAYER_TCP_HOST: ${GF_PLAYER_TCP_HOST:?set GF_PLAYER_TCP_HOST in .env}
   GF_EVENT_DOMAIN: ${GF_EVENT_DOMAIN:?set GF_EVENT_DOMAIN in .env}
   GF_TCP_PORT_RANGE: ${GF_TCP_PORT_RANGE:?set GF_TCP_PORT_RANGE in .env}
+  # The one network every route the edge publishes accepts (ADR-0008 rule 7); no default, like
+  # GF_FRONTEND_ORIGIN.
+  GF_PLAYER_NETWORK_CIDR: ${GF_PLAYER_NETWORK_CIDR:?set GF_PLAYER_NETWORK_CIDR in .env}
   # `:-`, not `:?`: the vault fails closed at use, not at boot, and a blank key reads as an
   # absent one (M2 Task 17).
   GF_VAULT_KEY: ${GF_VAULT_KEY:-}
@@ -30,6 +33,9 @@ x-backend-environment: &backend-environment
   # control plane, where it listens on its fixed address (below) at uvicorn's port.
   GF_AGENT_URL: http://agent:8000
   GF_AGENT_SECRET: ${GF_AGENT_SECRET:?set GF_AGENT_SECRET in .env}
+  # The secret Traefik sends on every poll of /internal/traefik-config (ADR-0008), the one the
+  # proxy's providers.http flag below carries; the backend compares the two (M3 Task 6).
+  GF_PROXY_SECRET: ${GF_PROXY_SECRET:?set GF_PROXY_SECRET in .env}
   # GF_DATA_DIR is deliberately absent: the image fixes the container path and the data volume is
   # mounted there (backend/Dockerfile).
 

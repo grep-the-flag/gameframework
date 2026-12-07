@@ -366,6 +366,16 @@ def test_one_agent_secret_reaches_all_three_holders(secret: str) -> None:
         assert environment(stack, name)["GF_AGENT_SECRET"] == secret, name
 
 
+@pytest.mark.parametrize("cidr", ["198.51.100.0/24", "2001:db8:7::/48"])
+def test_the_player_network_reaches_every_backend_process(cidr: str) -> None:
+    # M3 Task 6: the renderer's allowlist source (ADR-0008 rule 7). Two values, so the variable and
+    # not a constant is what each process carries; its `:?` guard is
+    # test_a_required_variable_refuses_the_stack_by_name's row.
+    stack = config(GF_PLAYER_NETWORK_CIDR=cidr)
+    for name in ("backend", "worker", "migrate"):
+        assert environment(stack, name)["GF_PLAYER_NETWORK_CIDR"] == cidr, name
+
+
 # --- the edge proxy -------------------------------------------------------------------------
 
 _ENTRYPOINT = re.compile(r"--entrypoints\.([\w-]+)\.address=:(\d+)", re.IGNORECASE)
@@ -448,6 +458,16 @@ def test_the_proxy_sends_the_proxy_secret_on_every_poll(secret: str) -> None:
     flags = proxy_flags(config(GF_PROXY_SECRET=secret))
     headers = [flag for flag in flags if flag.lower().startswith("--providers.http.headers.")]
     assert headers == [f"--providers.http.headers.{SECRET_HEADER}={secret}"]
+
+
+@pytest.mark.parametrize("secret", ["q" * 40, "r" * 48])
+def test_the_proxy_and_the_backend_hold_one_proxy_secret(secret: str) -> None:
+    # M3 Task 6: the backend compares the poll's header against the same GF_PROXY_SECRET Traefik
+    # sends. Two values, so both ends are bound to the variable and not to each other by chance.
+    stack = config(GF_PROXY_SECRET=secret)
+    assert f"--providers.http.headers.{SECRET_HEADER}={secret}" in proxy_flags(stack)
+    for name in ("backend", "worker", "migrate"):
+        assert environment(stack, name)["GF_PROXY_SECRET"] == secret, name
 
 
 def test_the_entrypoints_bind_address_is_the_agents_default_unless_set(

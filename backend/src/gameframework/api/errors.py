@@ -180,7 +180,10 @@ _ROUTING_CODES = {404: "route_not_found", 405: "method_not_allowed"}
 
 async def http_exception_handler(request: Request, exc: Exception) -> Response:
     """The `HTTPException`s the framework itself raises (api-surface.md §1).
-    No app code raises one, so every one reaching this handler is the
+    One app route raises one too, on purpose: `GET /internal/traefik-config`
+    refuses a poll without the proxy secret with the very `404` routing
+    raises for a path no route serves, so the two answers are one rendering
+    (`api/proxy.py`). Every other one reaching this handler is the
     framework's:
 
     - `404` / `405` come from routing: no route serves the path

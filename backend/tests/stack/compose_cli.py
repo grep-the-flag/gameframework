@@ -18,6 +18,9 @@ DOCKER_SOCKET = "/var/run/docker.sock"
 LEDGER = {"traefik", "frontend", "backend", "worker", "agent", "db", "callback-ingress"}
 # Beside the ledger, and not always-on: the migrations run once, before the API and the worker.
 ONE_SHOT = {"migrate"}
+# Daniel's ruling (Task 5 Step 4): every always-on service but the worker declares a healthcheck,
+# and the ledger reads it. The worker listens on nothing; it is checked directly.
+HEALTHCHECKED = LEDGER - {"worker"}
 
 # Every variable the stack refuses to start without, each with a value of its form.
 REQUIRED = {

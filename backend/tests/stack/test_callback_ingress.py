@@ -27,6 +27,9 @@ import pytest
 
 from .compose_cli import COMPOSE_FILE, REQUIRED, compose
 
+# Live against the daemon: run by CI's integration job, never by backend-test.
+pytestmark = pytest.mark.integration
+
 SOLVED = "/api/v1/callback/solved"
 # The alias the agent joins the ingress under: `callback.host`, `callback.<event_domain>`
 # (contract §5.1; api-surface.md §2.9).

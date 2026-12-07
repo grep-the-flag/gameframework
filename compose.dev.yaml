@@ -28,10 +28,13 @@ services:
     volumes:
       - ./backend/src:/app/src:ro
 
-  # The dev stage's command is Vite's dev server, over the checkout's source.
+  # The dev stage's command is Vite's dev server, over the checkout's source. Its own healthcheck:
+  # the server is on 5173, and the dev image carries wget, not curl.
   frontend:
     build:
       target: dev
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--output-document", "/dev/null", "http://127.0.0.1:5173/"]
     ports:
       - "${FRONTEND_PORT:-5173}:5173"
     volumes:

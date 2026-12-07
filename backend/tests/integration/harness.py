@@ -15,8 +15,7 @@ Around the stack, three things it does not hold:
   deploys only an image the runtime holds under a pulled digest (orchestrator-agent-contract.md
   §3.5), and that is the path a catalog image takes;
 - a client on the control plane, which calls the agent the way the backend and the worker do —
-  with the shared secret, at the agent's fixed address — and is joined to the edge as well, to
-  reach the frontend;
+  with the shared secret, at the agent's fixed address;
 - whatever a test puts on an instance's networks, which the test removes again.
 
 Compose 2.24 or later is required (Daniel's ruling, Task 5 Step 4); an older one fails the harness
@@ -145,15 +144,6 @@ class Stack:
     def inspect(self, container: str) -> dict[str, Any]:
         return json.loads(docker("inspect", container).stdout)[0]
 
-    def get(self, url: str) -> tuple[int, str]:
-        """A GET from the client, which is on the control plane and the edge."""
-        output = docker(
-            "exec", self.client, "curl", "--silent", "--max-time", "10",
-            "--write-out", "\n%{http_code}", url, check=False,
-        ).stdout  # fmt: skip
-        body, _, status = output.rpartition("\n")
-        return int(status or 0), body
-
     def command(self, name: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """A command to the agent, as the backend and the worker send it: over the control plane,
         with the shared secret."""
@@ -178,6 +168,7 @@ def production_stack() -> Generator[Stack]:
     env = {**REQUIRED, "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE)}
     resolved = json.loads(compose("config", "--format", "json", env=env).stdout)
     agent_address = resolved["services"]["agent"]["networks"]["control-plane"]["ipv4_address"]
+    images: dict[str, str] = {}
     try:
         ensure_present(REGISTRY_IMAGE)
         ensure_present(PYTHON_IMAGE)
@@ -186,7 +177,9 @@ def production_stack() -> Generator[Stack]:
             REGISTRY_IMAGE,
         )  # fmt: skip
         wait_for_registry()
-        images = {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
+        images.update(
+            {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
+        )
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -197,15 +190,7 @@ def production_stack() -> Generator[Stack]:
             "run", "--detach", "--name", client, "--network", f"{project}_control-plane",
             "--entrypoint", "sleep", CLIENT_IMAGE, "7200",
         )  # fmt: skip
-        docker("network", "connect", f"{project}_edge", client)
-        stack = Stack(project, env, up, agent_address, client, images)
-        # Neither the API nor the agent has a healthcheck in the stack, so `--wait` returns when
-        # their processes exist, not when they answer.
-        deadline = time.monotonic() + 120
-        for url in ("http://backend:8000/api/v1/health", f"http://{agent_address}:8000/v1/health"):
-            while stack.get(url)[0] != 200 and time.monotonic() < deadline:
-                time.sleep(1)  # past the deadline, the liveness tests say which one is missing
-        yield stack
+        yield Stack(project, env, up, agent_address, client, images)
     finally:
         docker("rm", "--force", client, check=False)
         compose(
@@ -213,6 +198,9 @@ def production_stack() -> Generator[Stack]:
             env=env, files=(COMPOSE_FILE,), project=project, check=False, timeout=600,
         )  # fmt: skip
         docker("rm", "--force", "--volumes", registry, check=False)
+        # What the agent's preload pulled, so that nothing of a run stays on the daemon.
+        for reference in images.values():
+            docker("image", "rm", reference, check=False)
 
 
 def pair_web_body(images: dict[str, str]) -> dict[str, Any]:

@@ -10,7 +10,8 @@ missing CLI fails these tests rather than skipping them.
 The callback ingress's routing is bound against the running container in
 test_callback_ingress.py, and the edge proxy's health and the agent's recreation of it in
 test_edge_proxy.py; the stack up, the ledger and the management-network port scan in
-tests/integration/test_stack.py (Step 4, H4).
+tests/integration/test_stack.py (Step 4, H4). Those three run under the `integration` marker, in
+CI's integration job; this module needs no daemon and runs in backend-test.
 """
 
 import ipaddress
@@ -26,6 +27,7 @@ from .compose_cli import (
     COMPOSE_FILE,
     DEV_COMPOSE_FILE,
     DOCKER_SOCKET,
+    HEALTHCHECKED,
     LEDGER,
     ONE_SHOT,
     REPO,
@@ -106,6 +108,38 @@ def test_the_stack_is_the_ledger_and_the_one_shot_migration(stack: dict[str, Any
 
 def test_the_development_overlay_adds_no_service(dev_stack: dict[str, Any]) -> None:
     assert set(dev_stack["services"]) == LEDGER | ONE_SHOT
+
+
+def _healthchecked(stack: dict[str, Any]) -> set[str]:
+    return {
+        name
+        for name, svc in stack["services"].items()
+        if (svc.get("healthcheck") or {}).get("test") and not svc["healthcheck"].get("disable")
+    }
+
+
+def test_every_always_on_service_but_the_worker_has_a_healthcheck(stack: dict[str, Any]) -> None:
+    assert _healthchecked(stack) == HEALTHCHECKED
+
+
+def test_the_development_overlay_keeps_every_healthcheck(dev_stack: dict[str, Any]) -> None:
+    assert _healthchecked(dev_stack) == HEALTHCHECKED
+
+
+def test_the_development_frontend_is_checked_on_its_dev_server(
+    stack: dict[str, Any], dev_stack: dict[str, Any]
+) -> None:
+    # The dev stage serves on Vite's port, not nginx's; the production check would fail there.
+    assert "http://127.0.0.1:8080/" in service(stack, "frontend")["healthcheck"]["test"]
+    assert "http://127.0.0.1:5173/" in service(dev_stack, "frontend")["healthcheck"]["test"]
+
+
+def test_the_agents_healthcheck_asks_the_address_it_listens_on(stack: dict[str, Any]) -> None:
+    # The agent listens on one specific address (contract §11): a check on loopback would never
+    # answer. The check reads the same setting the listener does.
+    test = " ".join(service(stack, "agent")["healthcheck"]["test"])
+    assert "os.environ['GF_AGENT_LISTEN_HOST']" in test
+    assert "127.0.0.1" not in test
 
 
 @pytest.mark.parametrize("name", sorted(NETWORKS))

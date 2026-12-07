@@ -26,6 +26,9 @@ import pytest
 
 from .compose_cli import COMPOSE_FILE, REQUIRED, compose, socket_gid
 
+# Live against the daemon: run by CI's integration job, never by backend-test.
+pytestmark = pytest.mark.integration
+
 # Carries curl; runs `sleep` as long as it is left alone. The ingress's pinned image.
 CLIENT_IMAGE = (
     "nginxinc/nginx-unprivileged:alpine@sha256:"

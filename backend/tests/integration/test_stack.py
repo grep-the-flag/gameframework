@@ -28,7 +28,7 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
-from ..stack.compose_cli import LEDGER, ONE_SHOT, REPO
+from ..stack.compose_cli import HEALTHCHECKED, LEDGER, ONE_SHOT, REPO
 from .harness import (
     MANAGEMENT_PORT,
     PYTHON_IMAGE,
@@ -42,8 +42,6 @@ from .harness import (
 pytestmark = pytest.mark.integration
 
 BACKEND = REPO / "backend"
-# The services compose.yaml gives a healthcheck; the rest are asked for their own health below.
-HEALTHCHECKED = {"db", "callback-ingress", "traefik"}
 # Fixed by the image (backend/Dockerfile), which the data volume is mounted on.
 DATA_DIR = "/var/lib/gameframework"
 # Every container a frontend release must leave alone (ADR-0021: "every frontend fix becomes a
@@ -102,21 +100,8 @@ def test_the_stack_is_the_ledger_each_running_and_the_migration_completed(stack:
     assert observed == expected, stack.up.stderr
 
 
-def test_the_api_answers_its_health_route(stack: Stack) -> None:
-    assert stack.get("http://backend:8000/api/v1/health") == (200, '{"status":"ok"}')
-
-
-def test_the_agent_answers_its_health_route(stack: Stack) -> None:
-    assert stack.get(f"http://{stack.agent_address}:8000/v1/health") == (200, '{"status":"ok"}')
-
-
-def test_the_frontend_serves_the_build(stack: Stack) -> None:
-    status, page = stack.get("http://frontend:8080/")
-    assert status == 200
-    assert '<div id="root">' in page
-
-
 def test_the_worker_runs_its_loop_without_a_restart(stack: Stack) -> None:
+    # The one always-on service without a healthcheck: it listens on nothing.
     worker = stack.inspect(stack.container("worker"))
     logs = docker("logs", worker["Name"].lstrip("/")).stderr
     assert (worker["State"]["Status"], worker["RestartCount"]) == ("running", 0)

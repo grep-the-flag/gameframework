@@ -74,6 +74,12 @@ services:
     environment: *backend-environment
     volumes:
       - appdata:/var/lib/gameframework
+    # The API's own health route, from inside its container: the ledger's "healthy" for the API.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
     networks:
       - edge
       - control-plane
@@ -167,6 +173,12 @@ services:
     build:
       context: frontend
       target: prod
+    # The build served, from inside the container: nginx-unprivileged listens on 8080.
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--output", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
     networks:
       - edge
 
@@ -202,6 +214,13 @@ services:
       GF_AGENT_PEER_PROXY: *peer-proxy
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+    # The agent's health route on the one address it listens on, read from its own setting inside
+    # the container, so that the check and the listener cannot name two addresses.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(f\"http://{os.environ['GF_AGENT_LISTEN_HOST']}:8000/v1/health\", timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
     networks:
       control-plane:
         ipv4_address: *agent-address

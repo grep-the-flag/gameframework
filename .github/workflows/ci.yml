@@ -65,8 +65,10 @@ jobs:
 
   # H4 (M3-Task-Plan.md): the production stack — compose.yaml alone — brought up on the runner's
   # daemon, the fixture images built and pushed to a local registry and preloaded through the
-  # agent by digest, and asserted running (backend/tests/integration/). Coverage is backend-test's
-  # gate: these tests drive containers, not the package in-process.
+  # agent by digest, and asserted running (backend/tests/integration/); and the live tests of the
+  # callback ingress and the edge proxy (backend/tests/stack/). Everything under the `integration`
+  # marker, which backend-test deselects. Coverage is backend-test's gate: these tests drive
+  # containers, not the package in-process.
   integration:
     runs-on: ubuntu-latest
     defaults:

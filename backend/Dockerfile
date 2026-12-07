@@ -6,6 +6,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV UV_LINK_MODE=copy
+# The container's data directory is the image's, not the operator's: compose.yaml mounts the
+# data volume at exactly this path, and GF_DATA_DIR in .env governs only runs outside a
+# container (Backlog, the GF_DATA_DIR double-duty fix). One value per meaning — the host path a
+# developer runs against and the path the volume appears at inside the container are no longer
+# chosen by the same string. Created here so that an empty named volume mounted on it takes the
+# directory's ownership (prod, below).
+ENV GF_DATA_DIR=/var/lib/gameframework
+RUN mkdir -p "$GF_DATA_DIR"
 COPY pyproject.toml uv.lock ./
 
 FROM base AS dev
@@ -41,7 +49,7 @@ COPY --from=builder /app/.venv /app/.venv
 COPY src/ src/
 RUN groupadd --gid 10001 appuser \
     && useradd --no-create-home --uid 10001 --gid appuser appuser \
-    && chown -R appuser:appuser /app
+    && chown -R appuser:appuser /app "$GF_DATA_DIR"
 ENV PATH="/app/.venv/bin:${PATH}"
 USER appuser
 CMD ["uvicorn", "gameframework.main:app", "--host", "0.0.0.0", "--port", "8000"]

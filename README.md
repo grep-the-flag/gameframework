@@ -12,11 +12,18 @@ cp .env.example .env
 docker compose up --build
 ```
 
-This starts three services:
+Set the required values `.env.example` marks before the first start;
+the stack refuses to start without them and names the one missing.
+
+This starts the seven services of the component ledger (ADR-0021):
 
 - `db` — Postgres 17, on `localhost:5432`
 - `backend` — FastAPI, on `localhost:8000` (health check: `GET /api/v1/health`)
-- `frontend` — Vite dev server, on `localhost:5173`
+- `worker` — the job worker, from the backend image
+- `agent` — the orchestrator agent, the only service with Docker access
+- `frontend` — the built frontend served by nginx, on `localhost:5173`
+- `traefik` — the edge proxy
+- `callback-ingress` — the minigames' one egress destination
 
 Stop everything with `docker compose down`.
 

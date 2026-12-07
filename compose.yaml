@@ -1,3 +1,37 @@
+# The stack of ADR-0021's component ledger: seven always-on services, plus the one or two
+# containers per minigame instance the orchestrator agent deploys at run time — those are never
+# declared here. backend/tests/stack/test_compose.py pins this file's shape.
+#
+# Networks are the trust zones of ADR-0021:
+#   edge              Traefik, the frontend, the API
+#   control-plane     the API, the job worker, the agent, PostgreSQL
+#   callback-upstream the callback ingress and the API, and nothing else
+# The per-instance management, callback, proxy and game networks are the agent's, created and
+# removed with each instance; the API joins none of them in any environment.
+
+# The API and the worker are one image with two start commands (ADR-0021), and the worker builds
+# the same Settings as the API (M3 Task 2), so both take this one environment.
+x-backend-environment: &backend-environment
+  GF_DATABASE_URL: ${GF_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-gameframework}:${POSTGRES_PASSWORD:-gameframework}@db:5432/${POSTGRES_DB:-gameframework}}
+  GF_FRONTEND_ORIGIN: ${GF_FRONTEND_ORIGIN:?set GF_FRONTEND_ORIGIN in .env}
+  GF_COOKIE_DOMAIN: ${GF_COOKIE_DOMAIN:?set GF_COOKIE_DOMAIN in .env}
+  GF_PLAYER_TCP_HOST: ${GF_PLAYER_TCP_HOST:?set GF_PLAYER_TCP_HOST in .env}
+  GF_EVENT_DOMAIN: ${GF_EVENT_DOMAIN:?set GF_EVENT_DOMAIN in .env}
+  GF_TCP_PORT_RANGE: ${GF_TCP_PORT_RANGE:?set GF_TCP_PORT_RANGE in .env}
+  # `:-`, not `:?`: the vault fails closed at use, not at boot, and a blank key reads as an
+  # absent one (M2 Task 17).
+  GF_VAULT_KEY: ${GF_VAULT_KEY:-}
+  # The agent's address is the stack's own, not an operator's choice: its service name on the
+  # control plane, where it listens on its fixed address (below) at uvicorn's port.
+  GF_AGENT_URL: http://agent:8000
+  GF_AGENT_SECRET: ${GF_AGENT_SECRET:?set GF_AGENT_SECRET in .env}
+  # GF_DATA_DIR is deliberately absent: the image fixes the container path and the data volume is
+  # mounted there (backend/Dockerfile).
+
+x-backend-build: &backend-build
+  context: backend
+  target: dev
+
 services:
   db:
     image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
@@ -9,6 +43,8 @@ services:
       - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - dbdata:/var/lib/postgresql/data
+    networks:
+      - control-plane
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gameframework}"]
       interval: 5s
@@ -16,18 +52,9 @@ services:
       retries: 10
 
   backend:
-    build:
-      context: backend
-      target: dev
-    environment:
-      GF_DATABASE_URL: ${GF_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-gameframework}:${POSTGRES_PASSWORD:-gameframework}@db:5432/${POSTGRES_DB:-gameframework}}
-      GF_FRONTEND_ORIGIN: ${GF_FRONTEND_ORIGIN:?set GF_FRONTEND_ORIGIN in .env}
-      GF_DATA_DIR: ${GF_DATA_DIR:?set GF_DATA_DIR in .env}
-      GF_COOKIE_DOMAIN: ${GF_COOKIE_DOMAIN:?set GF_COOKIE_DOMAIN in .env}
-      GF_PLAYER_TCP_HOST: ${GF_PLAYER_TCP_HOST:?set GF_PLAYER_TCP_HOST in .env}
-      GF_EVENT_DOMAIN: ${GF_EVENT_DOMAIN:?set GF_EVENT_DOMAIN in .env}
-      GF_TCP_PORT_RANGE: ${GF_TCP_PORT_RANGE:?set GF_TCP_PORT_RANGE in .env}
-      GF_VAULT_KEY: ${GF_VAULT_KEY:-}
+    build: *backend-build
+    image: gameframework-backend:dev
+    environment: *backend-environment
     command: sh -c "uv run alembic upgrade head && uv run uvicorn gameframework.main:app --host 0.0.0.0 --port 8000 --reload"
     ports:
       - "${BACKEND_PORT:-8000}:8000"
@@ -35,19 +62,109 @@ services:
       - ./backend/src:/app/src
       - ./backend/alembic.ini:/app/alembic.ini
       - ./backend/migrations:/app/migrations
-      - appdata:${GF_DATA_DIR}
+      - appdata:/var/lib/gameframework
+    networks:
+      - edge
+      - control-plane
+      - callback-upstream
+    # Healthy once uvicorn answers, which is after the migrations of the same command: the worker
+    # waits on it, so it never ticks against an unmigrated schema.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
     depends_on:
       db:
         condition: service_healthy
 
+  # The only job loop (ADR-0020), its own container from the API's image (ADR-0021). On the
+  # control plane alone: the agent joins it to each instance's management network by the
+  # container name below (GF_AGENT_PEER_WORKER).
+  worker:
+    build: *backend-build
+    image: gameframework-backend:dev
+    container_name: &peer-worker gameframework-worker
+    environment: *backend-environment
+    command: ["uv", "run", "python", "-m", "gameframework.worker"]
+    volumes:
+      - ./backend/src:/app/src
+    networks:
+      - control-plane
+    # worker.py ends the process on an unexpected error and leaves the restart to the runtime.
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+
+  # The games' one egress destination (ADR-0021). Its configuration and healthcheck are Step 2a's;
+  # the agent joins it to each instance's callback network by the container name below.
+  callback-ingress:
+    image: nginxinc/nginx-unprivileged:alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
+    container_name: &peer-ingress gameframework-callback-ingress
+    networks:
+      - callback-upstream
+
+  # The edge (ADR-0008). No Docker socket, ever: its routes come from the backend over
+  # providers.http. Its static configuration is Step 3's.
+  traefik:
+    image: traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
+    container_name: &peer-proxy gameframework-traefik
+    networks:
+      - edge
+
+  # The React build served by its own nginx (ADR-0021), so a frontend release never restarts the
+  # backend.
   frontend:
     build:
       context: frontend
-      target: dev
+      target: prod
     ports:
-      - "${FRONTEND_PORT:-5173}:5173"
+      - "${FRONTEND_PORT:-5173}:8080"
+    networks:
+      - edge
+
+  # The sole holder of Docker access (ADR-0021). Non-root and non-privileged: uid 10001, every
+  # capability dropped, and the socket reached through its group alone (DOCKER_SOCKET_GID).
+  agent:
+    build:
+      context: agent
+      target: prod
+    user: "10001:10001"
+    group_add:
+      - "${DOCKER_SOCKET_GID:?set DOCKER_SOCKET_GID in .env}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      GF_AGENT_SECRET: ${GF_AGENT_SECRET:?set GF_AGENT_SECRET in .env}
+      # A specific address, never every interface (contract §1, §11): the one it is given below.
+      GF_AGENT_LISTEN_HOST: &agent-address 10.213.0.10
+      # The proxy's static entrypoint ports, which no run's TCP entrypoint may take (contract
+      # §5.6). They must equal Traefik's static entrypoints, which Step 3 declares.
+      GF_AGENT_PROXY_STATIC_PORTS: "80,443"
+      GF_AGENT_PEER_WORKER: *peer-worker
+      GF_AGENT_PEER_INGRESS: *peer-ingress
+      GF_AGENT_PEER_PROXY: *peer-proxy
     volumes:
-      - ./frontend/src:/app/src
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      control-plane:
+        ipv4_address: *agent-address
+
+networks:
+  edge: {}
+  control-plane:
+    ipam:
+      config:
+        - subnet: 10.213.0.0/24
+  # The ingress's only route to the API. Internal: the ingress needs no way out, and the API
+  # reaches the world over the edge.
+  callback-upstream:
+    internal: true
 
 volumes:
   dbdata:

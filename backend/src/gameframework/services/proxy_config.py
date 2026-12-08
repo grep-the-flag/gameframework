@@ -16,7 +16,12 @@ every entrypoint, the ping's included:
 - the catch-all for every other host under the event domain, behind the same forward-auth in front
   of `noop@internal`, so that an unknown host is answered by the very denial an unauthorized one
   gets (rule 8);
-- the player-network allowlist on every one of them (rule 7).
+- the player-network allowlist on every one of them (rule 7);
+- the owned plugin (rules 2, 5 and 6, deploy/traefik-plugin/) on every HTTP router, as two
+  instances: `game` mode — strip the framework's cookies, filter `Set-Cookie`, refuse `/internal/`
+  — last on a game's router and the catch-all, after the forward-auth that reads the session
+  cookie it strips; `framework` mode — the `/internal/` refusal alone — on the framework's own
+  routers, whose login sets that cookie. Daniel's ruling on Task 7.
 
 Only the run that is `running` or `paused` is rendered — the single-run rule makes it at most one.
 A `created` run has instance rows and live ports but no entrypoints yet, and a `finished` run in its
@@ -27,6 +32,7 @@ cookie is `Secure`, so the HTTP tier can only ever authorize over TLS. These cho
 framework's routers and the catch-all's mechanism are Daniel's rulings on Task 6 (M3-Task-Plan.md).
 """
 
+import copy
 import logging
 import re
 from typing import Any
@@ -54,7 +60,20 @@ _IDENTITY_HEADERS = ["X-Team-Id", "X-User-Id"]
 _ENTRYPOINTS = ["websecure"]
 _ALLOWLIST = "gf-player-network"
 _FORWARD_AUTH = "gf-forward-auth"
-_GAME_CHAIN = [_ALLOWLIST, _FORWARD_AUTH]
+
+# The owned plugin, by the name compose.yaml's --experimental.localplugins flag loads it under, and
+# its two instances, one per mode. The plugin has no default mode: an instance naming none serves
+# nothing.
+TRAEFIK_PLUGIN = "gf-hygiene"
+GAME_HYGIENE = "gf-hygiene-game"
+FRAMEWORK_HYGIENE = "gf-hygiene-framework"
+HYGIENE_MIDDLEWARES: dict[str, Any] = {
+    GAME_HYGIENE: {"plugin": {TRAEFIK_PLUGIN: {"mode": "game"}}},
+    FRAMEWORK_HYGIENE: {"plugin": {TRAEFIK_PLUGIN: {"mode": "framework"}}},
+}
+
+_GAME_CHAIN = [_ALLOWLIST, _FORWARD_AUTH, GAME_HYGIENE]
+_FRAMEWORK_CHAIN = [_ALLOWLIST, FRAMEWORK_HYGIENE]
 _ACTIVE = (RunStatus.running, RunStatus.paused)
 
 
@@ -96,11 +115,11 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
 
     http_routers: dict[str, Any] = {
         "gf-api": _http_router(
-            f"Host(`{framework_host}`) && PathPrefix(`/api/v1`)", [_ALLOWLIST], "gf-api"
+            f"Host(`{framework_host}`) && PathPrefix(`/api/v1`)", _FRAMEWORK_CHAIN, "gf-api"
         ),
         "gf-frontend": _http_router(
             f"Host(`{framework_host}`) && !PathPrefix(`/api/v1`) && !PathPrefix(`/internal/`)",
-            [_ALLOWLIST],
+            _FRAMEWORK_CHAIN,
             "gf-frontend",
         ),
         "gf-catch-all": {
@@ -189,6 +208,7 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                         "authResponseHeaders": list(_IDENTITY_HEADERS),
                     }
                 },
+                **copy.deepcopy(HYGIENE_MIDDLEWARES),
             },
             "services": http_services,
         },

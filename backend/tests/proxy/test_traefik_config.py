@@ -15,6 +15,12 @@ Daniel's rulings (Task 6 Step 1 report) settle what the documents leave open:
 - Q5: only the run that is `running` or `paused` is rendered; its HTTP routers in both, its TCP
   routers only while `running`.
 
+Daniel's ruling on Task 7 (Step 2 report) adds the owned plugin (ADR-0008 rules 2, 5 and 6) to
+every HTTP router, as two instances of it: `game` mode, all three rules, on a game's router and the
+catch-all, after forward-auth — which reads the session cookie the plugin strips; `framework` mode,
+the `/internal/` refusal alone, on the framework's own routers, where the API's login sets the
+session cookie. The frontend router keeps its `!PathPrefix(/internal/)` matcher beside it.
+
 Which router a request reaches is asserted through `_route`, a reading of the rule subset this
 renderer emits under Traefik's selection (the highest priority wins, a router without one takes its
 rule's length). It refuses any other matcher rather than guess at it. The live binding of this
@@ -59,6 +65,11 @@ ALLOWLIST = "gf-player-network"
 # challenge.order_num is unique per definition, and a run here may hold several games.
 _ORDER = itertools.count(1)
 FORWARD_AUTH = "gf-forward-auth"
+# The owned plugin, by the name compose.yaml's --experimental.localplugins flag loads it under, and
+# its two instances.
+PLUGIN = "gf-hygiene"
+GAME_HYGIENE = "gf-hygiene-game"
+FRAMEWORK_HYGIENE = "gf-hygiene-framework"
 
 
 # --- fixtures ------------------------------------------------------------------------------------
@@ -483,13 +494,15 @@ def test_the_framework_host_routes_the_api_and_the_frontend_and_never_internal(
     assert _http_url(config, "gf-frontend") == "http://frontend:8080"
 
 
-def test_the_framework_routers_carry_the_allowlist_and_no_forward_auth(
+def test_the_framework_routers_carry_the_allowlist_and_the_internal_refusal_and_no_forward_auth(
     db_session: Session,
 ) -> None:
     config = render_traefik_config(db_session, _settings())
 
     for name in ("gf-api", "gf-frontend"):
-        assert config["http"]["routers"][name]["middlewares"] == [ALLOWLIST], name
+        assert config["http"]["routers"][name]["middlewares"] == [ALLOWLIST, FRAMEWORK_HYGIENE], (
+            name
+        )
 
 
 # --- rule 8: the catch-all ------------------------------------------------------------------------
@@ -524,7 +537,7 @@ def test_the_catch_all_answers_through_the_game_routers_own_chain(db_session: Se
 
     catch_all = config["http"]["routers"]["gf-catch-all"]
     game = config["http"]["routers"][_name(instance)]
-    assert game["middlewares"] == [ALLOWLIST, FORWARD_AUTH]
+    assert game["middlewares"] == [ALLOWLIST, FORWARD_AUTH, GAME_HYGIENE]
     assert catch_all["middlewares"] == game["middlewares"]
     assert catch_all["service"] == "noop@internal"
     assert config["http"]["middlewares"][FORWARD_AUTH] == {
@@ -533,6 +546,43 @@ def test_the_catch_all_answers_through_the_game_routers_own_chain(db_session: Se
             "authResponseHeaders": ["X-Team-Id", "X-User-Id"],
         }
     }
+
+
+# --- ADR-0008 rules 2, 5 and 6: the owned plugin on every HTTP router ----------------------------
+
+
+def test_the_owned_plugin_is_rendered_once_per_mode(db_session: Session) -> None:
+    # The mode has no default in the plugin: an instance that names none serves nothing.
+    config = render_traefik_config(db_session, _settings())
+
+    middlewares = config["http"]["middlewares"]
+    assert middlewares[GAME_HYGIENE] == {"plugin": {PLUGIN: {"mode": "game"}}}
+    assert middlewares[FRAMEWORK_HYGIENE] == {"plugin": {PLUGIN: {"mode": "framework"}}}
+
+
+def test_every_http_router_carries_the_owned_plugin_in_the_mode_its_route_needs(
+    db_session: Session,
+) -> None:
+    # A game's router and the catch-all strip and filter, and last: forward-auth before the plugin
+    # reads the session cookie the plugin then strips. The framework's routers refuse /internal/
+    # and leave its own cookies alone. A TCP router has no HTTP to carry it.
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    config = render_traefik_config(db_session, _settings())
+
+    routers = config["http"]["routers"]
+    assert set(routers) == {"gf-api", "gf-frontend", "gf-catch-all", _name(instance)}
+    for name in ("gf-catch-all", _name(instance)):
+        assert routers[name]["middlewares"][-1] == GAME_HYGIENE, name
+        assert FRAMEWORK_HYGIENE not in routers[name]["middlewares"], name
+    for name in ("gf-api", "gf-frontend"):
+        assert routers[name]["middlewares"][-1] == FRAMEWORK_HYGIENE, name
+        assert GAME_HYGIENE not in routers[name]["middlewares"], name
+    for name, router in config["tcp"]["routers"].items():
+        assert router["middlewares"] == [ALLOWLIST], name
+    assert set(config["tcp"]["middlewares"]) == {ALLOWLIST}
 
 
 # --- Step 3: GF_PROXY_SECRET ---------------------------------------------------------------------

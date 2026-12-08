@@ -16,7 +16,21 @@ updates:
         update-types:
           - version-update:semver-major
 
-  # The images compose.yaml pulls rather than builds — PostgreSQL, Traefik, the callback ingress.
+  # The edge proxy's Traefik, pinned in the plugin's Dockerfile. The Go toolchain beside it is not
+  # proposed at all: it is bumped by hand together with Traefik, to the release Traefik is built
+  # with (deploy/traefik-plugin/Dockerfile).
+  - package-ecosystem: docker
+    directory: /deploy/traefik-plugin
+    target-branch: develop
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    ignore:
+      - dependency-name: golang
+
+  # The images compose.yaml pulls rather than builds — PostgreSQL and the callback ingress.
   # Minor and patch bumps arrive as one PR; a major stays its own, like every shipped dependency
   # here. PostgreSQL's majors are not proposed at all: a major needs a data-directory migration,
   # never a routine bump, and the data model is on 17.

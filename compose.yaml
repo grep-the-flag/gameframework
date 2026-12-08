@@ -142,8 +142,15 @@ services:
   # Traefik reads exactly one static source: once a flag is given, a configuration file and
   # TRAEFIK_* variables are not read at all. Every entrypoint declared here is one of the agent's
   # GF_AGENT_PROXY_STATIC_PORTS, which no run's TCP entrypoint may take.
+  #
+  # The image is the pinned Traefik with the owned plugin (ADR-0008) built in, both from
+  # deploy/traefik-plugin/: its Dockerfile pins the Traefik release by digest, so the plugin ships
+  # and is pinned with the files that load it, and the agent's recreation carries it as it carries
+  # the image.
   traefik:
-    image: traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
+    build:
+      context: deploy/traefik-plugin
+      target: proxy
     container_name: &peer-proxy gameframework-traefik
     command:
       - --entrypoints.web.address=:80
@@ -157,6 +164,9 @@ services:
       # The shared secret /internal/traefik-config requires (ADR-0008), on every poll. A flag,
       # because a flag is the static source Traefik reads; the agent carries it over unread.
       - --providers.http.headers.X-Gameframework-Proxy-Secret=${GF_PROXY_SECRET:?set GF_PROXY_SECRET in .env}
+      # The owned plugin (ADR-0008 rules 2, 5 and 6), by the module the image carries; every
+      # router of the configuration the backend renders names it, in one of its two modes.
+      - --experimental.localplugins.gf-hygiene.modulename=github.com/grep-the-flag/gameframework/deploy/traefik-plugin
       # No release check and no usage report from the edge: an installation's outbound traffic
       # is its operator's.
       - --global.checknewversion=false

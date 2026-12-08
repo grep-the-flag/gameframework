@@ -60,10 +60,12 @@ class TraefikSection(BaseModel):
 
 class TraefikConfig(BaseModel):
     http: TraefikSection
-    tcp: TraefikSection
+    # Absent without a TCP router (services/proxy_config.py): Traefik refuses an empty map.
+    tcp: TraefikSection | None = None
 
 
-@router.get("/internal/traefik-config", include_in_schema=False)
+# exclude_none: an absent tcp section is left out, never served as null.
+@router.get("/internal/traefik-config", include_in_schema=False, response_model_exclude_none=True)
 def traefik_config(
     request: Request,
     db: DbSession = Depends(get_session),

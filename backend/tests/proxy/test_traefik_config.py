@@ -39,7 +39,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import pytest
@@ -408,7 +408,9 @@ def test_a_paused_run_renders_no_tcp_router_and_keeps_its_http_routers(
 
     config = render_traefik_config(db_session, _settings())
 
-    assert set(config["tcp"]["routers"]) == tcp_routers
+    # No TCP router, no tcp section at all (Traefik refuses an empty map, below).
+    assert (set(config["tcp"]["routers"]) if "tcp" in config else set()) == tcp_routers
+    assert ("tcp" in config) is bool(tcp_routers)
     assert _routers_of(config, instance) == [_name(instance)]
 
 
@@ -448,8 +450,63 @@ def test_without_a_running_or_paused_run_no_game_is_routed(db_session: Session) 
     config = render_traefik_config(db_session, _settings())
 
     assert _routers_of(config, instance) == []
-    assert config["tcp"]["routers"] == {}
+    assert "tcp" not in config
     assert set(config["http"]["routers"]) == {"gf-api", "gf-frontend", "gf-catch-all"}
+
+
+def _no_run(db_session: Session) -> None:
+    pass
+
+
+def _run_with(status: RunStatus, *, tcp: bool) -> Callable[[Session], None]:
+    def build(db_session: Session) -> None:
+        instance = _game(
+            db_session, _running(db_session, status), hostname="ahab.event.example.com"
+        )
+        if tcp:
+            make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    return build
+
+
+_SCENARIOS: dict[str, Callable[[Session], None]] = {
+    "no-run": _no_run,
+    "created": _run_with(RunStatus.created, tcp=True),
+    "running-without-tcp": _run_with(RunStatus.running, tcp=False),
+    "running-with-tcp": _run_with(RunStatus.running, tcp=True),
+    "paused": _run_with(RunStatus.paused, tcp=True),
+    "finished": _run_with(RunStatus.finished, tcp=True),
+}
+
+
+def _empty_maps(value: Any, at: str = "") -> list[str]:
+    if isinstance(value, dict):
+        found = [at or "/"] if not value else []
+        for key, item in cast(dict[str, Any], value).items():
+            found += _empty_maps(item, f"{at}/{key}")
+        return found
+    if isinstance(value, list):
+        return [
+            p
+            for i, item in enumerate(cast(list[Any], value))
+            for p in _empty_maps(item, f"{at}/{i}")
+        ]
+    return []
+
+
+@pytest.mark.parametrize("scenario", list(_SCENARIOS))
+def test_no_rendered_document_contains_an_empty_map(db_session: Session, scenario: str) -> None:
+    # Traefik v3.8.0 refuses the whole document over one empty map — "routers cannot be a standalone
+    # element (type map[string]*dynamic.TCPRouter)" — and then serves no route at all, the
+    # catch-all's included (found live, Task 8 Step 3). An empty `tls: {}` is the one exception
+    # Traefik reads as "TLS with the defaults", and it is a router's option, not a map of elements.
+    _SCENARIOS[scenario](db_session)
+
+    config = render_traefik_config(db_session, _settings())
+
+    empty = [at for at in _empty_maps(config) if not at.endswith("/tls")]
+    assert empty == []
+    assert ("tcp" in config) is (scenario == "running-with-tcp")
 
 
 # --- rule 7: the player network on every published router ----------------------------------------

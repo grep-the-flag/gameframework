@@ -13,7 +13,8 @@ every entrypoint, the ping's included:
   main container otherwise (ADR-0022) — behind forward-auth (ADR-0008 rule 4), which a headers
   middleware hands the proxy secret and a second one takes it back from (Task 8);
 - one TCP router per live port row of that run while it is `running`, none while it is `paused`
-  (ADR-0008, "A paused run publishes no TCP routers"), to the container the row names;
+  (ADR-0008, "A paused run publishes no TCP routers"), to the container the row names — and no
+  `tcp` section at all without one, because Traefik refuses an empty map;
 - the catch-all for every other host under the event domain, behind the same forward-auth in front
   of `noop@internal`, so that an unknown host is answered by the very denial an unauthorized one
   gets (rule 8);
@@ -228,7 +229,7 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 address = f"{_handle(instance, port_row.container.value)}:{port_row.container_port}"
                 tcp_services[name] = _load_balancer("address", address)
 
-    return {
+    config: dict[str, Any] = {
         "http": {
             "routers": http_routers,
             "middlewares": {
@@ -240,9 +241,14 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
             },
             "services": http_services,
         },
-        "tcp": {
+    }
+    # Traefik v3.8.0 refuses the whole document over an empty map ("routers cannot be a standalone
+    # element") and then serves no route at all, so without a TCP router there is no tcp section:
+    # its allowlist exists for TCP routers alone (Daniel's ruling, Task 8 Step 3).
+    if tcp_routers:
+        config["tcp"] = {
             "routers": tcp_routers,
             "middlewares": {_ALLOWLIST: allowlist},
             "services": tcp_services,
-        },
-    }
+        }
+    return config

@@ -239,6 +239,8 @@ jobs:
       id-token: write
       attestations: write
     strategy:
+      # One component's failure never cancels another's signing or attestation.
+      fail-fast: false
       matrix:
         # The same images as docker-build, built the same way (its comment).
         component: [backend, agent, frontend, proxy]

@@ -855,6 +855,58 @@ def test_a_frontend_origin_that_is_not_an_origin_is_refused_at_startup(
     assert [error["loc"] for error in excinfo.value.errors()] == [("frontend_origin",)]
 
 
+# --- event_domain is a lowercase DNS name (Task 8) --------------------------------------------
+
+
+@pytest.mark.parametrize("domain", ["event.example.com", "ctf-2026.example.org", "a1.b-2.c3"])
+def test_a_lowercase_dns_name_is_accepted_as_the_event_domain(
+    monkeypatch: pytest.MonkeyPatch, domain: str
+) -> None:
+    monkeypatch.setenv("GF_EVENT_DOMAIN", domain)
+    assert Settings().event_domain == domain  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "",
+        "Event.example.com",
+        "EVENT.EXAMPLE.COM",
+        ".event.example.com",
+        "event.example.com.",
+        "event..example.com",
+        "ev_ent.example.com",
+        " event.example.com",
+        "event.example.com:443",
+        "*.event.example.com",
+        "événement.example.com",
+    ],
+    ids=[
+        "blank",
+        "uppercase-label",
+        "all-uppercase",
+        "leading-dot",
+        "trailing-dot",
+        "empty-label",
+        "underscore",
+        "whitespace",
+        "port",
+        "wildcard",
+        "non-ascii",
+    ],
+)
+def test_an_event_domain_that_is_not_a_lowercase_dns_name_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, domain: str
+) -> None:
+    # Daniel's ruling (Task 8): instance hostnames are `<label>.<event_domain>` as stored, and
+    # forward-auth compares the lowercased host Traefik routed — a mixed-case domain would deny
+    # every team. Labels of [a-z0-9-], no leading or trailing dot; each refusal its own case.
+    monkeypatch.setenv("GF_EVENT_DOMAIN", domain)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("event_domain",)]
+
+
 # --- Step 3: GET /internal/traefik-config --------------------------------------------------------
 
 

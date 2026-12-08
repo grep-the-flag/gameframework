@@ -14,6 +14,7 @@ the routes that need it).
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import NoReturn
 
 from fastapi import Depends, Request, Response
 from sqlalchemy.orm import Session as DbSession
@@ -37,21 +38,64 @@ from gameframework.services.sessions import (
     cookie_domain,
     decode_token,
     renew_token,
+    revoke_presented_sessions,
     verify_csrf_token,
 )
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def count_named_cookies(cookie_header: str, name: str) -> int:
-    """How many cookies named `name` the `Cookie` header carries. Public because
-    `/internal/forward-auth` refuses two session cookies too, on the same count."""
-    count = 0
+def named_cookie_values(cookie_header: str, name: str) -> list[str]:
+    """The value of every cookie named `name` the `Cookie` header carries, in order. Public
+    because `/internal/forward-auth` refuses two session cookies too, and revokes them alike."""
+    values: list[str] = []
     for part in cookie_header.split(";"):
-        key, _, _ = part.strip().partition("=")
+        key, _, value = part.strip().partition("=")
         if key == name:
-            count += 1
-    return count
+            values.append(value)
+    return values
+
+
+def _expiry_for_every_cookie_carried(request: Request) -> list[tuple[str, str]]:
+    """A `Set-Cookie` expiring the session's name for every cookie this request can have carried
+    (Daniel's ruling, M3 Task 8 Step 3): every `Domain` that is the request's host or a parent of
+    it down to two labels, times `Path` `/` and every prefix of the request's path at a segment
+    boundary, with and without the trailing slash — each with the attributes the `__Secure-`
+    prefix needs. Nothing in the `Cookie` header says which `Domain` or `Path` a value came from,
+    so the server addresses all of them."""
+    labels = (request.url.hostname or "").lower().rstrip(".").split(".")
+    domains = [".".join(labels[start:]) for start in range(max(1, len(labels) - 1))]
+    paths = ["/"]
+    prefix = ""
+    for segment in request.url.path.split("/")[1:]:
+        if not segment:
+            continue
+        prefix += f"/{segment}"
+        paths += [prefix, f"{prefix}/"]
+    scratch = Response()
+    for domain in domains:
+        for path in paths:
+            scratch.delete_cookie(
+                SESSION_COOKIE_NAME,
+                path=path,
+                domain=f".{domain}",
+                httponly=True,
+                secure=True,
+                samesite="lax",
+            )
+    return [("set-cookie", value) for value in scratch.headers.getlist("set-cookie")]
+
+
+def refuse_ambiguous_session(
+    request: Request, db: DbSession, settings: Settings, values: list[str]
+) -> NoReturn:
+    """More than one session cookie means no session (ADR-0007): every presented session that
+    verifies is revoked, and the `401` expires every cookie of the name the request can have
+    carried — so no value survives as the browser's only session."""
+    revoke_presented_sessions(db, values, settings)
+    raise ProblemError(
+        401, "session_cookie_ambiguous", headers=_expiry_for_every_cookie_carried(request)
+    )
 
 
 def set_session_cookie(response: Response, token: str, settings: Settings) -> None:
@@ -136,7 +180,7 @@ def check_restricted_allowlist(auth: AuthContext, request: Request) -> None:
 
 
 def resolve_optional_session(
-    request: Request, response: Response, db: DbSession, settings: Settings
+    request: Request, db: DbSession, settings: Settings
 ) -> AuthContext | None:
     """`GET /auth/csrf` is the one route outside `current_session` that
     still reads the session cookie (ADR-0007 "Session model" — "public,
@@ -152,12 +196,10 @@ def resolve_optional_session(
     it still raises for the ambiguous-cookie case, exactly as
     `current_session` does.
     """
-    cookie_header = request.headers.get("cookie", "")
-    count = count_named_cookies(cookie_header, SESSION_COOKIE_NAME)
-    if count > 1:
-        expire_session_cookie(response, settings)
-        raise ProblemError(401, "session_cookie_ambiguous")
-    if count == 0:
+    values = named_cookie_values(request.headers.get("cookie", ""), SESSION_COOKIE_NAME)
+    if len(values) > 1:
+        refuse_ambiguous_session(request, db, settings, values)
+    if not values:
         return None
     token = request.cookies[SESSION_COOKIE_NAME]
 
@@ -265,12 +307,10 @@ def current_session(*roles: Role) -> Callable[..., AuthContext]:
         settings: Settings = Depends(get_settings),
     ) -> AuthContext:
         # (1) exactly one cookie of the session's name.
-        cookie_header = request.headers.get("cookie", "")
-        count = count_named_cookies(cookie_header, SESSION_COOKIE_NAME)
-        if count > 1:
-            expire_session_cookie(response, settings)
-            raise ProblemError(401, "session_cookie_ambiguous")
-        if count == 0:
+        values = named_cookie_values(request.headers.get("cookie", ""), SESSION_COOKIE_NAME)
+        if len(values) > 1:
+            refuse_ambiguous_session(request, db, settings, values)
+        if not values:
             raise ProblemError(401, "session_required")
         token = request.cookies[SESSION_COOKIE_NAME]
 

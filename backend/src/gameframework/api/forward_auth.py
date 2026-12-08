@@ -47,7 +47,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 from starlette.routing import Route
 
-from gameframework.api.deps import count_named_cookies
+from gameframework.api.deps import named_cookie_values
 from gameframework.api.errors import ProblemError
 from gameframework.api.proxy import Unserved, require_proxy_secret
 from gameframework.config import Settings, get_settings
@@ -59,7 +59,12 @@ from gameframework.db.models.runs import EventParticipation, RunStatus
 from gameframework.db.models.runtime import MinigameInstance
 from gameframework.db.session import get_session
 from gameframework.services.runs import resolve_current_run
-from gameframework.services.sessions import SESSION_COOKIE_NAME, InvalidSessionToken, decode_token
+from gameframework.services.sessions import (
+    SESSION_COOKIE_NAME,
+    InvalidSessionToken,
+    decode_token,
+    revoke_presented_sessions,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -91,10 +96,13 @@ class ForwardAuthGranted(BaseModel):
 def _authorize(request: Request, db: DbSession, settings: Settings) -> tuple[uuid.UUID, User] | str:
     """The caller's team and user when the request may reach its host; otherwise the reason it may
     not, for the log."""
-    count = count_named_cookies(request.headers.get("cookie", ""), SESSION_COOKIE_NAME)
-    if count == 0:
+    values = named_cookie_values(request.headers.get("cookie", ""), SESSION_COOKIE_NAME)
+    if not values:
         return "session_missing"
-    if count > 1:
+    if len(values) > 1:
+        # Revoked as the API revokes them (ADR-0007), but the denial stays the one 403 without
+        # Set-Cookie: the expiry is the API's, on the player's next call.
+        revoke_presented_sessions(db, values, settings)
         return "session_ambiguous"
     try:
         claims = decode_token(request.cookies[SESSION_COOKIE_NAME], settings)

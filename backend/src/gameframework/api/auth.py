@@ -278,7 +278,7 @@ def get_csrf(
     renewal: the route is public, it is a read, and renewal belongs to
     the authenticated pipeline this route deliberately does not run.
     """
-    auth = resolve_optional_session(request, response, db, settings)
+    auth = resolve_optional_session(request, db, settings)
 
     binding: str | None = None
     if auth is not None:

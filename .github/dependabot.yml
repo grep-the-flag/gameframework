@@ -5,8 +5,6 @@ updates:
       - /backend
       - /agent
       - /frontend
-      # The edge proxy's Traefik and the plugin's Go toolchain, both pinned in its Dockerfile.
-      - /deploy/traefik-plugin
     target-branch: develop
     schedule:
       interval: weekly
@@ -17,6 +15,20 @@ updates:
       - dependency-name: node
         update-types:
           - version-update:semver-major
+
+  # The edge proxy's Traefik, pinned in the plugin's Dockerfile. The Go toolchain beside it is not
+  # proposed at all: it is bumped by hand together with Traefik, to the release Traefik is built
+  # with (deploy/traefik-plugin/Dockerfile).
+  - package-ecosystem: docker
+    directory: /deploy/traefik-plugin
+    target-branch: develop
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    ignore:
+      - dependency-name: golang
 
   # The images compose.yaml pulls rather than builds — PostgreSQL and the callback ingress.
   # Minor and patch bumps arrive as one PR; a major stays its own, like every shipped dependency

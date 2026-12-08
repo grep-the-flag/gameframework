@@ -3,6 +3,8 @@
 
 # The Go toolchain: the release the pinned Traefik below is built with. CI's traefik-plugin-test
 # builds this stage and runs gofmt, go vet and go test in it, exactly as they run locally.
+# Bumped by hand, never by Dependabot (.github/dependabot.yml ignores golang here): together with
+# Traefik, to the Go release that Traefik is built with (`traefik version` prints it).
 FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS toolchain
 
 # The stack's edge proxy (compose.yaml): Traefik with the plugin where its local-plugin loader looks

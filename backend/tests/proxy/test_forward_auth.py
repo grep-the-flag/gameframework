@@ -19,6 +19,10 @@ request's Host under that name (its documentation's "Forward-Request Headers"), 
 `trustForwardHeader: false` sets it from the request rather than from anything the client sent.
 That half is Traefik's, bound in test_traefik_config.py and live in tests/stack/; this file binds
 that the backend decides on that header and on no other a client can make Traefik copy through.
+Traefik copies the Host as the client spelled it and routes on its canonical form, so the backend
+compares that form too: whitespace and a port stripped, lowercased, one trailing dot dropped
+(Traefik v3.8.0, request_decorator.go:39 and 50-64, domains.go:56-57, muxer.go:47,
+matcher.go:119-124).
 
 The fixture world runs two games. Game B's rows are created before game A's, so an implementation
 taking the run's first instance, challenge or team takes the wrong one (the precedence-fixture
@@ -28,6 +32,7 @@ standard, M2 Task 19).
 import hmac
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -142,10 +147,14 @@ def _token(
     return jwt.encode(claims, signing_key, algorithm="HS256")  # pyright: ignore[reportUnknownMemberType]
 
 
+# One X-Forwarded-Host value, several (each its own header line), or none.
+Hosts = str | list[str] | None
+
+
 def _ask(
     client: TestClient,
     cookie: str | None,
-    host: str | None,
+    host: Hosts,
     *,
     request_id: str = "forward-auth",
     secret: str | None = SECRET,
@@ -155,14 +164,14 @@ def _ask(
 ) -> Any:
     """A call as Traefik makes it: the proxy secret the headers middleware set, the client's
     Cookie header copied through, and the routed host as X-Forwarded-Host."""
-    headers = {REQUEST_ID_HEADER: request_id}
+    headers = [(REQUEST_ID_HEADER, request_id)]
     if secret is not None:
-        headers[SECRET_HEADER] = secret
+        headers.append((SECRET_HEADER, secret))
     if cookie is not None:
-        headers["Cookie"] = cookie
-    if host is not None:
-        headers["X-Forwarded-Host"] = host
-    headers.update(extra or {})
+        headers.append(("Cookie", cookie))
+    for value in [host] if isinstance(host, str) else host or []:
+        headers.append(("X-Forwarded-Host", value))
+    headers.extend((extra or {}).items())
     return client.request(method, path, headers=headers)
 
 
@@ -195,6 +204,39 @@ def test_a_session_whose_team_has_this_hosts_challenge_active_gets_its_identity(
     assert response.headers["X-User-Id"] == str(player.id)
 
 
+# Spellings Traefik's Host matcher routes to a game's router: it matches the canonical host —
+# whitespace and port stripped, lowercased (request_decorator.go:39, 50-64; domains.go:56-57) — and
+# accepts one trailing dot (muxer.go:47). forwardAuth copies the Host as the client sent it.
+SPELLINGS: dict[str, Callable[[str], str]] = {
+    "uppercase": str.upper,
+    "port": lambda host: f"{host}:443",
+    "trailing-dot": lambda host: f"{host}.",
+    "all-three": lambda host: f"{host.upper()}.:8443",
+    "whitespace": lambda host: f" {host} ",
+}
+
+
+@pytest.mark.parametrize("spelling", list(SPELLINGS))
+def test_every_spelling_traefik_routes_is_authorized_for_the_right_team_only(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    spelling: str,
+) -> None:
+    spell = SPELLINGS[spelling]
+    cookie = _session(_token(db_session, world.player_a))
+
+    own = _ask(raw_client, cookie, spell(HOST_A))
+    other = _ask(raw_client, cookie, spell(HOST_B))
+
+    assert own.status_code == 200
+    assert own.headers["X-Team-Id"] == str(world.team_a.id)
+    assert own.headers["X-User-Id"] == str(world.player_a.id)
+    # Rule 4 holds in every spelling: game B's host, spelled the same way, stays refused.
+    assert other.status_code == 403
+
+
 # --- 403: every denial, one answer ------------------------------------------------------------
 
 DENIAL_DETAIL = "This request is not authorized."
@@ -212,31 +254,31 @@ def _set_run(db_session: Session, world: World, status: RunStatus) -> None:
     db_session.commit()
 
 
-def _deny_missing(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_missing(db: Session, w: World) -> tuple[str | None, Hosts]:
     return None, HOST_A
 
 
-def _deny_two_cookies_first_authorized(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_two_cookies_first_authorized(db: Session, w: World) -> tuple[str | None, Hosts]:
     # Player A is authorized for host A: taking the first cookie would allow.
     a, b = _token(db, w.player_a), _token(db, w.player_b)
     return f"{_session(a)}; {_session(b)}", HOST_A
 
 
-def _deny_two_cookies_last_authorized(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_two_cookies_last_authorized(db: Session, w: World) -> tuple[str | None, Hosts]:
     # Player B is authorized for host B: taking the last cookie would allow.
     a, b = _token(db, w.player_a), _token(db, w.player_b)
     return f"{_session(a)}; {_session(b)}", HOST_B
 
 
-def _deny_forged(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_forged(db: Session, w: World) -> tuple[str | None, Hosts]:
     return _session(_token(db, w.player_a, key=b"k" * 32)), HOST_A
 
 
-def _deny_expired(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_expired(db: Session, w: World) -> tuple[str | None, Hosts]:
     return _session(_token(db, w.player_a, expires_in=timedelta(seconds=-60))), HOST_A
 
 
-def _deny_revoked(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_revoked(db: Session, w: World) -> tuple[str | None, Hosts]:
     token = _token(db, w.player_a)
     sid = jwt.decode(token, options={"verify_signature": False})["sid"]  # pyright: ignore[reportUnknownMemberType]
     row = db.get(SessionModel, uuid.UUID(sid))
@@ -245,61 +287,68 @@ def _deny_revoked(db: Session, w: World) -> tuple[str | None, str | None]:
     return _session(token), HOST_A
 
 
-def _deny_restricted(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_restricted(db: Session, w: World) -> tuple[str | None, Hosts]:
     return _session(_token(db, w.player_a, restricted=True)), HOST_A
 
 
-def _deny_staff(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_staff(db: Session, w: World) -> tuple[str | None, Hosts]:
     # Staff hold no participation, so no team (api-surface.md §2.3, "Staff cannot open a minigame").
     admin = make_user(db, role=Role.admin)
     return _session(_token(db, admin)), HOST_A
 
 
-def _deny_teamless(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_teamless(db: Session, w: World) -> tuple[str | None, Hosts]:
     player = make_user(db)
     make_participation(db, user=player, run=w.run)
     return _session(_token(db, player)), HOST_A
 
 
-def _deny_paused(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_paused(db: Session, w: World) -> tuple[str | None, Hosts]:
     _set_run(db, w, RunStatus.paused)
     return _session(_token(db, w.player_a)), HOST_A
 
 
-def _deny_finished(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_finished(db: Session, w: World) -> tuple[str | None, Hosts]:
     _set_run(db, w, RunStatus.finished)
     return _session(_token(db, w.player_a)), HOST_A
 
 
 def _deny_state(state: TeamChallengeState) -> Any:
-    def build(db: Session, w: World) -> tuple[str | None, str | None]:
+    def build(db: Session, w: World) -> tuple[str | None, Hosts]:
         _set_state(db, w, state)
         return _session(_token(db, w.player_a)), HOST_A
 
     return build
 
 
-def _deny_none_active_other_team_active_on_host(
-    db: Session, w: World
-) -> tuple[str | None, str | None]:
+def _deny_none_active_other_team_active_on_host(db: Session, w: World) -> tuple[str | None, Hosts]:
     # Team A has nothing active; team B has game B active. "Some team's challenge is active for
     # this host" must not stand in for "this team's".
     _set_state(db, w, TeamChallengeState.startable)
     return _session(_token(db, w.player_a)), HOST_B
 
 
-def _deny_other_games_host(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_other_games_host(db: Session, w: World) -> tuple[str | None, Hosts]:
     # Rule 4: team A's challenge is active, and host B is a real instance of this run — the wrong
     # answer is a different row from the right one, not an absent one.
     return _session(_token(db, w.player_a)), HOST_B
 
 
-def _deny_unknown_host(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_unknown_host(db: Session, w: World) -> tuple[str | None, Hosts]:
     return _session(_token(db, w.player_a)), UNKNOWN_HOST
 
 
-def _deny_no_forwarded_host(db: Session, w: World) -> tuple[str | None, str | None]:
+def _deny_no_forwarded_host(db: Session, w: World) -> tuple[str | None, Hosts]:
     return _session(_token(db, w.player_a)), None
+
+
+def _deny_host(host: Hosts) -> Any:
+    """Player A, authorized for host A, asking with a host value no Traefik route produces."""
+
+    def build(db: Session, w: World) -> tuple[str | None, Hosts]:
+        return _session(_token(db, w.player_a)), host
+
+    return build
 
 
 # (scenario, the reason the backend logs). The reason vocabulary is the log's alone.
@@ -324,6 +373,14 @@ DENIALS = [
     ("other-games-host", _deny_other_games_host, "host_not_authorized"),
     ("unknown-host", _deny_unknown_host, "host_not_authorized"),
     ("no-forwarded-host", _deny_no_forwarded_host, "host_not_authorized"),
+    # Canonicalization drops one trailing dot, as Traefik's Host matcher accepts one; not two.
+    ("two-trailing-dots", _deny_host(f"{HOST_A}.."), "host_not_authorized"),
+    ("userinfo", _deny_host(f"player@{HOST_A}"), "host_not_authorized"),
+    ("empty-forwarded-host", _deny_host(""), "host_not_authorized"),
+    # Traefik sets exactly one value; a second one is refused, whichever of the two would allow.
+    ("second-host-first-authorized", _deny_host([HOST_A, HOST_B]), "host_not_authorized"),
+    ("second-host-last-authorized", _deny_host([HOST_B, HOST_A]), "host_not_authorized"),
+    ("host-list-in-one-value", _deny_host(f"{HOST_A}, {HOST_B}"), "host_not_authorized"),
 ]
 
 

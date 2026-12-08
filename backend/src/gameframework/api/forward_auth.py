@@ -20,7 +20,9 @@ request in place of any the client sent — only when all of these hold, in this
 - `X-Forwarded-Host` is the hostname of that challenge's minigame instance in this run (rule 4,
   data-model.md §3.15). It is the header Traefik sets from the request's own Host, with
   `trustForwardHeader: false` overwriting whatever the client sent; no other header a client can
-  make Traefik copy through is read.
+  make Traefik copy through is read. Traefik sets exactly one value, copied as the client spelled
+  it, and routes on its canonical form; `canonical_host` compares that form, so forward-auth
+  authorizes exactly the host Traefik routed.
 
 Every other outcome is one answer (Daniel's ruling, Task 8 Step 2): `403`, Problem Details code
 `forward_auth_denied`, one constant detail sentence, no `Set-Cookie`, no `WWW-Authenticate`. Rule 8
@@ -43,13 +45,11 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
-from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Route
-from starlette.types import Receive, Scope, Send
 
 from gameframework.api.deps import count_named_cookies
 from gameframework.api.errors import ProblemError
-from gameframework.api.proxy import require_proxy_secret
+from gameframework.api.proxy import Unserved, require_proxy_secret
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import Challenge
 from gameframework.db.models.identity import Session as SessionModel
@@ -67,6 +67,21 @@ router = APIRouter()
 FORWARD_AUTH_PATH = "/internal/forward-auth"
 DENIAL_CODE = "forward_auth_denied"
 DENIAL_DETAIL = "This request is not authorized."
+
+
+def canonical_host(value: str) -> str:
+    """The host Traefik v3.8.0 routes on, from the Host it copies into X-Forwarded-Host: surrounding
+    whitespace and a port stripped, lowercased (request_decorator.go:39 and 50-64,
+    domains.go:56-57), and one trailing dot dropped, which its Host matcher accepts (muxer.go:47,
+    matcher.go:119-124).
+    A value with more than one colon is left as it is, as Traefik leaves one it cannot split: no
+    instance hostname contains a colon."""
+    host = value.strip()
+    name, colon, _port = host.rpartition(":")
+    if colon and ":" not in name:
+        host = name
+    host = host.lower()
+    return host.removesuffix(".")
 
 
 class ForwardAuthGranted(BaseModel):
@@ -111,11 +126,14 @@ def _authorize(request: Request, db: DbSession, settings: Settings) -> tuple[uui
     ).scalar_one_or_none()
     if minigame_id is None:
         return "no_active_challenge"
-    host = request.headers.get("x-forwarded-host")
+    # Traefik sets one value; a second is nothing Traefik sent, whichever of the two would allow.
+    forwarded = request.headers.getlist("x-forwarded-host")
+    if len(forwarded) != 1:
+        return "host_not_authorized"
     instance = db.execute(
         select(MinigameInstance.id).where(
             MinigameInstance.event_run_id == run.id,
-            MinigameInstance.hostname == host,
+            MinigameInstance.hostname == canonical_host(forwarded[0]),
             MinigameInstance.minigame_id == minigame_id,
         )
     ).first()
@@ -142,13 +160,4 @@ def forward_auth(
     return ForwardAuthGranted()
 
 
-class _Unserved:
-    """Every method but GET, whatever it carries: the 404 routing raises for a path no route
-    serves. An ASGI app rather than a function, so its route matches every method — a method list
-    would leave the rest to routing's 405, which tells a caller the route exists."""
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        raise StarletteHTTPException(status_code=404)
-
-
-router.routes.append(Route(FORWARD_AUTH_PATH, endpoint=_Unserved(), include_in_schema=False))
+router.routes.append(Route(FORWARD_AUTH_PATH, endpoint=Unserved(), include_in_schema=False))

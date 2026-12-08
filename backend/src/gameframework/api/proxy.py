@@ -7,7 +7,7 @@ hostname of the installation, so the prefix is not enough: the poll must carry t
 `GF_PROXY_SECRET` in `X-Gameframework-Proxy-Secret`, compared in constant time over the bytes of
 both values.
 
-A poll without it — missing or wrong alike — and any method but GET, with the secret or without
+A poll without it — missing or wrong alike — and every method but GET, with the secret or without
 it, are answered exactly as a path no route serves:
 `404 route_not_found`, raised as the very exception routing raises, so the handler renders the two
 from one code path (Daniel's ruling, M3 Task 6 Step 3). A refusal is logged as a fact without any
@@ -27,6 +27,8 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session as DbSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from gameframework.config import Settings, get_settings
 from gameframework.db.session import get_session
@@ -71,11 +73,16 @@ def traefik_config(
     return TraefikConfig.model_validate(render_traefik_config(db, settings))
 
 
-# Daniel's ruling (Task 6 Step 3): every other method answers the same unserved-path 404, with
-# the secret or without it, where routing alone would answer 405 and so confirm the route exists.
-_OTHER_METHODS = ["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+class Unserved:
+    """Every method but GET on an /internal/ route, whatever it carries: the 404 routing raises for
+    a path no route serves (Daniel's ruling, Task 6 Step 3). An ASGI app rather than a function, so
+    its route matches every method — a method list would leave the rest to routing's 405, which
+    tells a caller the route exists. Registered after the route's GET, which therefore wins."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        raise StarletteHTTPException(status_code=404)
 
 
-@router.api_route("/internal/traefik-config", methods=_OTHER_METHODS, include_in_schema=False)
-def traefik_config_other_methods() -> None:
-    raise StarletteHTTPException(status_code=404)
+router.routes.append(
+    Route("/internal/traefik-config", endpoint=Unserved(), include_in_schema=False)
+)

@@ -38,7 +38,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -188,16 +188,30 @@ def _tcp_address(config: dict[str, Any], router: str) -> str:
 _TERM = re.compile(r"^(!?)(Host|HostRegexp|PathPrefix)\(`([^`]*)`\)$")
 
 
+def _canonical(host: str) -> str:
+    """The host Traefik v3.8.0 matches on: the port stripped (request_decorator.go:50-64), then
+    trimmed and lowercased (request_decorator.go:39, types.CanonicalDomain in domains.go:56-57).
+    A trailing dot is kept."""
+    name, colon, _ = host.rpartition(":")
+    if colon and ":" not in name:
+        host = name
+    return host.strip().lower()
+
+
 def _matches(rule: str, host: str, path: str) -> bool:
+    canonical = _canonical(host)
     for term in rule.split(" && "):
         found = _TERM.match(term)
         if found is None:
             raise AssertionError(f"_route does not read the matcher {term!r}")
         negated, matcher, value = found.groups()
         if matcher == "Host":
-            hit = host.lower() == value.lower()
+            # The canonical host, or it with one trailing dot (muxer.go:47).
+            hit = canonical in (value.lower(), f"{value.lower()}.")
         elif matcher == "HostRegexp":
-            hit = re.search(value, host) is not None
+            # The regexp against the canonical host as it is, a trailing dot included
+            # (matcher.go:146).
+            hit = re.search(value, canonical) is not None
         else:
             hit = path.startswith(value)
         if hit == bool(negated):
@@ -312,7 +326,8 @@ def test_an_instance_whose_pin_left_the_store_is_skipped_and_named(
     db_session: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
     # Without the manifest there is no port to route to. The host then falls to the catch-all —
-    # refused — and the rest of the run stays routed: one bad instance beside a good one.
+    # the denial for other teams, noop@internal's answer for the entitled one — and the rest of the
+    # run stays routed: one bad instance beside a good one.
     run = _running(db_session)
     missing = _game(db_session, run, hostname="gone.event.example.com", in_store=False)
     present = _game(db_session, run, hostname="ahab.event.example.com")
@@ -534,6 +549,36 @@ def test_an_unmatched_host_under_the_event_domain_reaches_the_catch_all(
     assert _route(config, game_host, "/") == _name(instance)
     assert _route(config, framework_host, "/internal/traefik-config") is None
     assert _route(config, "nosuch.elsewhere.test", "/") is None
+
+
+# Each spelling of a host a client can send, and whether a game's Host router matches it.
+_SPELLINGS: dict[str, tuple[Callable[[str], str], bool]] = {
+    "plain": (lambda host: host, True),
+    "uppercase": (str.upper, True),
+    "port": (lambda host: f"{host}:443", True),
+    "trailing-dot": (lambda host: f"{host}.", True),
+    "all-three": (lambda host: f"{host.upper()}.:8443", True),
+    "two-trailing-dots": (lambda host: f"{host}..", False),
+}
+
+
+@pytest.mark.parametrize("spelling", list(_SPELLINGS))
+def test_the_catch_all_matches_every_spelling_a_game_router_matches(
+    db_session: Session, spelling: str
+) -> None:
+    # Rule 8 across spellings: where a real game's host reaches its router — and answers 403 — an
+    # unknown one-label host spelled the same way must reach the catch-all, not Traefik's own 404.
+    # The model above is Traefik's Host and HostRegexp; this binds the catch-all's pattern to it.
+    spell, game_matches = _SPELLINGS[spelling]
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings())
+
+    known = _route(config, spell("ahab.event.example.com"), "/")
+    unknown = _route(config, spell("nosuch.event.example.com"), "/")
+    assert (known == _name(instance)) is game_matches
+    assert (unknown == "gf-catch-all") is game_matches
 
 
 def test_the_catch_all_answers_through_the_game_routers_own_chain(db_session: Session) -> None:
@@ -853,11 +898,12 @@ _REFUSED_GET = [
     ("GET", SECRET + "x"),
     ("GET", SECRET.upper()),
 ]
-# Daniel's Step 3 fold: any other method answers the same 404, with the secret or without it.
+# Daniel's Step 3 fold: any other method answers the same 404, with the secret or without it —
+# every method, not a list of them: three routing alone would answer 405 for, which would tell a
+# caller the route exists (Task 8, as forward-auth).
+_METHODS = ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "FOO")
 _OTHER_METHODS = [
-    (method, presented)
-    for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
-    for presented in (None, OTHER_SECRET, SECRET)
+    (method, presented) for method in _METHODS for presented in (None, OTHER_SECRET, SECRET)
 ]
 
 
@@ -871,11 +917,7 @@ _OTHER_METHODS = [
         "GET-prefix",
         "GET-extended",
         "GET-case",
-        *(
-            f"{method}-{label}"
-            for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
-            for label in ("missing", "wrong", "right")
-        ),
+        *(f"{method}-{label}" for method in _METHODS for label in ("missing", "wrong", "right")),
     ],
 )
 def test_a_poll_without_the_secret_is_answered_as_an_unserved_path(

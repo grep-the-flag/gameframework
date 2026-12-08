@@ -138,7 +138,10 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
     # Settings refuses an origin without a host at startup (`_frontend_origin_is_an_origin`).
     assert framework_host is not None
     allowlist = {"ipAllowList": {"sourceRange": [str(settings.player_network_cidr)]}}
-    unknown_host = rf"(?i)^[^.]+\.{re.escape(settings.event_domain)}$"
+    # One label under the event domain, in every spelling a game's Host router matches (rule 8):
+    # HostRegexp sees the canonical host — port stripped, lowercased — with a trailing dot kept
+    # (Traefik v3.8.0, matcher.go:146), where Host accepts one (muxer.go:47).
+    unknown_host = rf"(?i)^[^.]+\.{re.escape(settings.event_domain)}\.?$"
 
     http_routers: dict[str, Any] = {
         "gf-api": _http_router(
@@ -190,8 +193,9 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 continue
             manifest = resolver.resolve(instance.minigame_id, "")
             if manifest is None:
-                # No manifest, no port to route to: the host falls to the catch-all and is refused,
-                # and the rest of the run stays routed.
+                # No manifest, no port to route to: the host falls to the catch-all, where other
+                # teams get the denial and the team entitled to it gets noop@internal's answer; the
+                # rest of the run stays routed.
                 logger.warning(
                     "minigame instance %s (%s): its pinned artifact is not in the local store; "
                     "no HTTP router rendered",

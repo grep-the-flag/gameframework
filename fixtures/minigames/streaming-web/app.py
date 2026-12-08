@@ -8,6 +8,9 @@ through on each path:
 - GET /ws: an upgrade to a WebSocket that echoes every frame — the 101 head is written straight
   onto the connection, which is where the proxy writes it too;
 - GET /events: server-sent events, one every quarter second, until the client goes;
+- GET /headers: every request header that arrived, name and value in order, as JSON — what the
+  proxy-hygiene suite (M3 Task 8 Step 3) reads to show what reached the game — with a forged
+  pre-session cookie planted beside the others;
 - every other path: the Cookie fields that arrived, as JSON.
 
 Every request is logged to stdout, so a test can show what never reached the game.
@@ -29,6 +32,7 @@ SET_COOKIES = [
     "__Secure-gf_session=forged; Path=/; Secure; HttpOnly",
     "game=1; Path=/",
 ]
+HEADERS_SET_COOKIES = [*SET_COOKIES, "__Host-gf_presession=forged; Path=/; Secure"]
 
 
 def read_exactly(stream: BinaryIO, size: int) -> bytes | None:
@@ -77,6 +81,8 @@ class Surface(BaseHTTPRequestHandler):
             self.websocket()
         elif self.path == "/events":
             self.events()
+        elif self.path == "/headers":
+            self.headers_seen()
         else:
             self.cookies()
 
@@ -89,6 +95,16 @@ class Surface(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def headers_seen(self) -> None:
+        body = json.dumps({"headers": [[name, value] for name, value in self.headers.items()]})
+        self.send_response(200)
+        for value in HEADERS_SET_COOKIES:
+            self.send_header("Set-Cookie", value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body.encode())))
+        self.end_headers()
+        self.wfile.write(body.encode())
 
     def events(self) -> None:
         self.send_response(200)

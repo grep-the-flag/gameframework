@@ -16,7 +16,12 @@ Around the stack, three things it does not hold:
   §3.5), and that is the path a catalog image takes;
 - a client on the control plane, which calls the agent the way the backend and the worker do —
   with the shared secret, at the agent's fixed address;
-- whatever a test puts on an instance's networks, which the test removes again.
+- whatever a test puts on an instance's networks, which the test removes again;
+- for the proxy-hygiene suite (Task 8 Step 3), a network whose subnet is GF_PLAYER_NETWORK_CIDR,
+  the proxy attached to it and a client on it — the players' side of the edge — and the event
+  state a request through the edge is decided on, seeded straight into the database through the
+  backend image (`seed_event`). That seed stands in for the start job and provisioning (Tasks 10
+  and 12), which do not exist yet: once they do, the state is theirs to produce.
 
 Compose 2.24 or later is required (Daniel's ruling, Task 5 Step 4); an older one fails the harness
 rather than skipping it.
@@ -58,6 +63,10 @@ CLIENT_IMAGE = (
 # endpoints answer on, the management port.
 PAIR_WEB = {"main": "pair-web/main", "companion": "pair-web/companion"}
 MANAGEMENT_PORT = 8080
+# The single-container web fixture of Task 7 (fixtures/minigames/streaming-web/), on 8000, whose
+# /headers path answers every request header it received.
+STREAMING_WEB = "streaming-web"
+STREAMING_WEB_PORT = 8000
 
 
 def docker(
@@ -180,6 +189,7 @@ def production_stack() -> Generator[Stack]:
         images.update(
             {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
         )
+        images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -265,3 +275,264 @@ def scan(container: str, hosts: list[str]) -> list[tuple[str, int]]:
         input=SCAN, capture_output=True, text=True, check=True, timeout=900,
     )  # fmt: skip
     return [(host, port) for host, port in json.loads(result.stdout)]
+
+
+def streaming_web_body(images: dict[str, str], instance_id: str, run_id: str) -> dict[str, Any]:
+    """A deploy of the single-container web fixture as the worker sends it, under the instance id
+    the seeded `minigame_instance` row carries — the id the proxy configuration names its upstream
+    by (gf-<id>-main): the main container publishes its page; no companion, no callback."""
+    return {
+        "instance_id": instance_id,
+        "run_id": run_id,
+        "minigame_id": "ahab",
+        "callback": None,
+        "main": {
+            "image": images[STREAMING_WEB],
+            "alias": None,
+            "publishes": True,
+            "resources": {"cpu": "0.5", "memory": "128M", "pids": 64},
+        },
+        "companion": None,
+        "credentials": {"management_token": secrets.token_urlsafe(32), "peer_token": None},
+    }
+
+
+# --- Task 8 Step 3: the event state, seeded through the backend image -------------------------
+
+# Stands in for the start job and provisioning (Tasks 10 and 12), which do not exist yet: the
+# rows they will leave behind, written directly. Run inside the backend container as
+# `python - <event domain>`, so the sessions are signed with the installation's own key and the
+# rows land in the stack's own database. One running run of two games: `ahab`, whose pinned
+# artifact is in the local store (so its router is rendered), and `gone`, whose artifact is not (so
+# its router is skipped and its host falls to the catch-all). Team A has ahab active, team B has
+# gone active, team C has nothing active. Prints the ids, hostnames and session tokens as JSON.
+SEED = """\
+import json, sys, uuid
+
+from gameframework.config import get_settings
+from gameframework.db.models.authoring import (
+    Challenge, DefinitionStatus, EventDefinition, ScoringMode, UnlockMode,
+)
+from gameframework.db.models.identity import Role, User
+from gameframework.db.models.infrastructure import ArtifactType, InstalledArtifact
+from gameframework.db.models.play import TeamChallenge, TeamChallengeState
+from gameframework.db.models.runs import EventParticipation, EventRun, ExportState, RunStatus, Team
+from gameframework.db.models.runtime import InstanceHealth, MinigameInstance, SolveMode
+from gameframework.db.session import get_engine
+from gameframework.services.sessions import issue_session
+from sqlalchemy.orm import Session
+
+domain = sys.argv[1]
+settings = get_settings()
+DIGEST = {"ahab": "sha256:" + "a" * 64, "gone": "sha256:" + "b" * 64}
+
+with Session(get_engine()) as db:
+    definition = EventDefinition(
+        slug="hygiene", source_version="1.0.0", name={"en": "Hygiene"}, story={"en": "Story"},
+        status=DefinitionStatus.draft, revision=1, unlock_mode=UnlockMode.manual,
+        scoring_mode=ScoringMode.casual, language_default="en", contract_version=">=0.1,<1.0",
+        gamemaster_enabled=False, privacy_notice_md="notice",
+    )
+    db.add(definition)
+    db.flush()
+    run = EventRun(
+        event_definition_id=definition.id, definition_revision=1, status=RunStatus.running,
+        unlock_mode=UnlockMode.manual, scoring_mode=ScoringMode.casual,
+        participation_mode="teams", gamemaster_enabled=False, language_default="en",
+        grace_period_days=7, export_state=ExportState.pending,
+    )
+    db.add(run)
+    db.flush()
+    challenges, instances = {}, {}
+    for order, game in enumerate(("ahab", "gone"), start=1):
+        challenges[game] = Challenge(
+            event_definition_id=definition.id, slug=game, order_num=order,
+            title={"en": game}, text={"en": game}, minigame_id=game,
+            minigame_version_range=">=1.0,<2.0", minigame_version="1.0.0",
+            minigame_image_digest=DIGEST[game], minigame_host_label=game, points=10,
+            hint_cost=1, hint_cap=10,
+        )
+        instances[game] = MinigameInstance(
+            id=uuid.uuid4(), event_run_id=run.id, minigame_id=game, solve_mode=SolveMode.flag,
+            image_ref=f"registry/{game}:1.0.0", image_digest=DIGEST[game],
+            health=InstanceHealth.unknown, hostname=f"{game}.{domain}",
+        )
+    db.add_all([*challenges.values(), *instances.values()])
+    # Only ahab's pin is in the local store.
+    db.add(InstalledArtifact(
+        type=ArtifactType.minigame, artifact_id="ahab", version="1.0.0", verified=False,
+        image_digest=DIGEST["ahab"],
+        manifest={
+            "schema_version": 1, "contract": ">=0.1,<1.0", "id": "ahab", "version": "1.0.0",
+            "name": {"en": "ahab"}, "description": {"en": "ahab"}, "image": "ghcr.io/org/ahab",
+            "http": {"port": 8000}, "solve_mode": "callback", "rewards": {},
+            "resources": {"cpu": "0.5", "memory": "512M"},
+        },
+    ))
+    db.flush()
+    active = {"a": "ahab", "b": "gone", "c": None}
+    out = {
+        "run_id": str(run.id),
+        "instances": {game: str(row.id) for game, row in instances.items()},
+        "hosts": {game: row.hostname for game, row in instances.items()},
+        "players": {},
+    }
+    for label, game in active.items():
+        user = User(
+            username=f"player-{label}-{uuid.uuid4().hex[:8]}", password_hash="hash",
+            role=Role.player, is_active=True, must_change_password=False,
+            preferred_language="en",
+        )
+        db.add(user)
+        db.flush()
+        team = Team(
+            event_run_id=run.id, name=f"Team {label}", handle=f"team-{label}",
+            captain_user_id=user.id,
+        )
+        db.add(team)
+        db.flush()
+        db.add(EventParticipation(
+            user_id=user.id, event_run_id=run.id, handle=f"p-{label}", team_id=team.id,
+        ))
+        for name, challenge in challenges.items():
+            state = TeamChallengeState.active if name == game else TeamChallengeState.startable
+            db.add(TeamChallenge(
+                team_id=team.id, challenge_id=challenge.id, state=state, provision_attempts=0,
+            ))
+        db.commit()
+        token, _ = issue_session(db, user, settings)
+        out["players"][label] = {"user": str(user.id), "team": str(team.id), "token": token}
+    print(json.dumps(out))
+"""
+
+# Sets the seeded run's status, as the pause and resume actions will (Task 10 and later). Run
+# inside the backend container as `python - <run id> <status>`.
+SET_RUN_STATUS = """\
+import sys, uuid
+
+from gameframework.db.models.runs import EventRun, RunStatus
+from gameframework.db.session import get_engine
+from sqlalchemy.orm import Session
+
+with Session(get_engine()) as db:
+    run = db.get(EventRun, uuid.UUID(sys.argv[1]))
+    run.status = RunStatus(sys.argv[2])
+    db.commit()
+"""
+
+
+def in_backend(stack: Stack, script: str, *args: str) -> str:
+    """Run `script` with the backend image's Python inside the stack's backend container."""
+    return subprocess.run(
+        ["docker", "exec", "--interactive", stack.container("backend"), "python", "-", *args],
+        input=script, capture_output=True, text=True, check=True, timeout=120,
+    ).stdout  # fmt: skip
+
+
+def seed_event(stack: Stack) -> dict[str, Any]:
+    return json.loads(in_backend(stack, SEED, REQUIRED["GF_EVENT_DOMAIN"]))
+
+
+def set_run_status(stack: Stack, run_id: str, status: str) -> None:
+    in_backend(stack, SET_RUN_STATUS, run_id, status)
+
+
+# --- Task 8 Step 3: a player's client, on the player network ----------------------------------
+
+# Sends each request it is given, as given, over TLS to the proxy's websecure entrypoint, and
+# prints every response: status, every header in order, the body. Run as `python - <proxy address>`
+# with the requests as JSON on stdin: [{"method", "host", "path", "headers": [[name, value]]}]. The
+# Host header is the request's `host`, verbatim — a spelling the client chose, never normalized.
+# No SNI: the address is an IP, and every router uses the default TLS options.
+REQUEST = """\
+import base64, http.client, json, ssl, sys
+
+context = ssl.create_default_context()
+context.check_hostname = False
+context.verify_mode = ssl.CERT_NONE
+answers = []
+for request in json.load(sys.stdin):
+    connection = http.client.HTTPSConnection(sys.argv[1], 443, context=context, timeout=30)
+    connection.putrequest(
+        request["method"], request["path"], skip_host=True, skip_accept_encoding=True
+    )
+    connection.putheader("Host", request["host"])
+    for name, value in request["headers"]:
+        connection.putheader(name, value)
+    connection.putheader("Connection", "close")
+    connection.endheaders()
+    response = connection.getresponse()
+    body = response.read()
+    answers.append({
+        "status": response.status,
+        "headers": [[name, value] for name, value in response.getheaders()],
+        "body": base64.b64encode(body).decode(),
+    })
+    connection.close()
+print(json.dumps(answers))
+"""
+
+
+@dataclass
+class Player:
+    """A client on a network whose subnet is GF_PLAYER_NETWORK_CIDR, which the proxy is attached
+    to: the source address every published route's allowlist accepts (ADR-0008 rule 7)."""
+
+    container: str
+    proxy_address: str
+
+    def send(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result = subprocess.run(
+            ["docker", "exec", "--interactive", self.container, "python", "-c", REQUEST,
+             self.proxy_address],
+            input=json.dumps(requests), capture_output=True, text=True, check=True, timeout=600,
+        )  # fmt: skip
+        return json.loads(result.stdout)
+
+
+@contextmanager
+def player_network(stack: Stack) -> Generator[Player]:
+    network = f"{stack.project}-players"
+    client = f"{stack.project}-player"
+    proxy = stack.container("traefik")
+    try:
+        docker("network", "create", "--subnet", REQUIRED["GF_PLAYER_NETWORK_CIDR"], network)
+        docker("network", "connect", network, proxy)
+        docker(
+            "run", "--detach", "--name", client, "--network", network,
+            "--entrypoint", "sleep", PYTHON_IMAGE, "7200",
+        )  # fmt: skip
+        attached = stack.inspect(proxy)["NetworkSettings"]["Networks"][network]
+        yield Player(client, attached["IPAddress"])
+    finally:
+        docker("rm", "--force", client, check=False)
+        docker("network", "disconnect", "--force", network, proxy, check=False)
+        docker("network", "rm", network, check=False)
+
+
+# --- Task 8 Step 3: what Traefik made of the backend's configuration ---------------------------
+
+# The line Traefik v3.8.0 logs when it refuses a polled document; it then keeps the last one it
+# accepted, so a refusal shows here and not in what the edge answers.
+DECODE_ERROR = "cannot decode configuration data"
+POLL = '"GET /internal/traefik-config HTTP/1.1" 200'
+
+
+def proxy_log(stack: Stack) -> str:
+    logs = docker("logs", stack.container("traefik"))
+    return logs.stdout + logs.stderr
+
+
+def polls(stack: Stack) -> int:
+    """How many configuration polls the backend has answered: its access log's count."""
+    logs = docker("logs", stack.container("backend"))
+    return (logs.stdout + logs.stderr).count(POLL)
+
+
+def await_poll(stack: Stack, after: int) -> None:
+    """Until Traefik has polled the backend at least twice more than `after` — so a document
+    rendered before the first of them has been fetched whole by the second."""
+    deadline = time.monotonic() + 60
+    while polls(stack) < after + 2:
+        assert time.monotonic() < deadline, "Traefik stopped polling the backend"
+        time.sleep(1)

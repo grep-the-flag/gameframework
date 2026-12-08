@@ -35,7 +35,6 @@ from .harness import (
     Stack,
     docker,
     pair_web_body,
-    production_stack,
     scan,
 )
 
@@ -49,12 +48,6 @@ DATA_DIR = "/var/lib/gameframework"
 UNTOUCHED = ["backend", "worker", "agent"]
 
 Identity = tuple[str, str, int]
-
-
-@pytest.fixture(scope="module")
-def stack() -> Iterator[Stack]:
-    with production_stack() as running:
-        yield running
 
 
 @pytest.fixture(scope="module")

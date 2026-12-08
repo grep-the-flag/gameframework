@@ -155,6 +155,13 @@ services:
     command:
       - --entrypoints.web.address=:80
       - --entrypoints.websecure.address=:443
+      # ADR-0008 rule 1 on the entrypoints players reach: forwardAuth's authResponseHeaders and the
+      # headers middleware manage canonical names only, and a game reading headers CGI-style would
+      # take X_Team_Id or X.Team.Id for X-Team-Id. `delete` drops every request header named with
+      # anything but letters, digits and dashes before routing; `reject` would answer 400 to the
+      # whole request instead — on websecure, the framework's own pages included (M3 Task 8).
+      - --entrypoints.web.http.aliasHeadersStrategy=delete
+      - --entrypoints.websecure.http.aliasHeadersStrategy=delete
       # The ping, which the healthcheck below and the agent's probe ask (contract §5.6 step 2).
       # Never published: the agent reaches it over proxy-probe.
       - --entrypoints.traefik.address=:8080

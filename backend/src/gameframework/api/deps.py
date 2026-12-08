@@ -43,7 +43,9 @@ from gameframework.services.sessions import (
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def _count_named_cookies(cookie_header: str, name: str) -> int:
+def count_named_cookies(cookie_header: str, name: str) -> int:
+    """How many cookies named `name` the `Cookie` header carries. Public because
+    `/internal/forward-auth` refuses two session cookies too, on the same count."""
     count = 0
     for part in cookie_header.split(";"):
         key, _, _ = part.strip().partition("=")
@@ -151,7 +153,7 @@ def resolve_optional_session(
     `current_session` does.
     """
     cookie_header = request.headers.get("cookie", "")
-    count = _count_named_cookies(cookie_header, SESSION_COOKIE_NAME)
+    count = count_named_cookies(cookie_header, SESSION_COOKIE_NAME)
     if count > 1:
         expire_session_cookie(response, settings)
         raise ProblemError(401, "session_cookie_ambiguous")
@@ -264,7 +266,7 @@ def current_session(*roles: Role) -> Callable[..., AuthContext]:
     ) -> AuthContext:
         # (1) exactly one cookie of the session's name.
         cookie_header = request.headers.get("cookie", "")
-        count = _count_named_cookies(cookie_header, SESSION_COOKIE_NAME)
+        count = count_named_cookies(cookie_header, SESSION_COOKIE_NAME)
         if count > 1:
             expire_session_cookie(response, settings)
             raise ProblemError(401, "session_cookie_ambiguous")

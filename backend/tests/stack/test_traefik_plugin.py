@@ -13,6 +13,13 @@ publishes `websecure` on loopback. The API's stand-in on the edge answers every 
 configuration whose plugin middlewares are the renderer's own (HYGIENE_MIDDLEWARES), in front of
 the streaming-web fixture (fixtures/minigames/streaming-web/). Forward-auth and the full chain are
 Task 8's proxy-hygiene suite; this binds the plugin and its runtime.
+
+One forward-auth binding lives here since Task 8 Step 2, because this is the live proxy that has a
+route set: Daniel's ruling that the renderer's forwardAuth runs with `trustForwardHeader: false`
+was conditional on proving live that a client's own X-Forwarded-Host and X-Forwarded-Uri never
+reach the auth server, which receives the request's real Host and URI instead. The stand-in answers
+`/internal/forward-auth` with 200 and logs the two headers. test_edge_proxy.py's stand-in serves
+the empty route set its health test is about, so it is not the place.
 """
 
 import base64
@@ -29,6 +36,8 @@ from collections.abc import Iterator
 import pytest
 
 from gameframework.services.proxy_config import (
+    FORWARD_AUTH,
+    FORWARD_AUTH_MIDDLEWARE,
     FRAMEWORK_HYGIENE,
     GAME_HYGIENE,
     HYGIENE_MIDDLEWARES,
@@ -50,6 +59,7 @@ STUB_IMAGE = (
 GAME_HOST = "game.event.test"
 FRAMEWORK_HOST = "app.event.test"
 UNCONFIGURED_HOST = "none.event.test"
+FORWARDED_HOST = "auth.event.test"
 UNCONFIGURED = "gf-hygiene-unconfigured"
 # What the fixture answers on every path, and the one cookie of them the game mode lets through.
 PLANTED = [
@@ -83,10 +93,13 @@ CONFIGURATION = {
             "game": _router(GAME_HOST, [GAME_HYGIENE]),
             "framework": _router(FRAMEWORK_HOST, [FRAMEWORK_HYGIENE]),
             "unconfigured": _router(UNCONFIGURED_HOST, [UNCONFIGURED]),
+            # The renderer's own forwardAuth, its address the stand-in's (`backend:8000`).
+            "forwarded": _router(FORWARDED_HOST, [FORWARD_AUTH]),
         },
         "middlewares": {
             **HYGIENE_MIDDLEWARES,
             UNCONFIGURED: {"plugin": {TRAEFIK_PLUGIN: {}}},
+            FORWARD_AUTH: FORWARD_AUTH_MIDDLEWARE,
         },
         "services": {"fixture": {"loadBalancer": {"servers": [{"url": "http://fixture:8000"}]}}},
     }
@@ -102,16 +115,23 @@ def _unverified() -> ssl.SSLContext:
 
 
 class Proxy:
-    def __init__(self, port: int, proxy: str, fixture: str) -> None:
+    def __init__(self, port: int, proxy: str, fixture: str, api: str) -> None:
         self.port = port
         self.proxy = proxy
         self.fixture = fixture
+        self.api = api
 
     def tls(self, host: str) -> ssl.SSLSocket:
         raw = socket.create_connection((LOOPBACK, self.port), timeout=5)
         return _unverified().wrap_socket(raw, server_hostname=host)
 
-    def get(self, host: str, path: str, cookie: str | None = None) -> tuple[int, list[str], bytes]:
+    def get(
+        self,
+        host: str,
+        path: str,
+        cookie: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, list[str], bytes]:
         connection = http.client.HTTPSConnection(
             LOOPBACK, self.port, timeout=5, context=_unverified()
         )
@@ -121,6 +141,8 @@ class Proxy:
             connection.putheader("Host", host)
             if cookie is not None:
                 connection.putheader("Cookie", cookie)
+            for name, value in (headers or {}).items():
+                connection.putheader(name, value)
             connection.endheaders()
             response = connection.getresponse()
             return response.status, response.headers.get_all("Set-Cookie") or [], response.read()
@@ -130,6 +152,12 @@ class Proxy:
     def seen(self) -> list[str]:
         """Every request line the fixture logged."""
         return docker("logs", self.fixture).stdout.splitlines()
+
+    def auth_calls(self) -> list[str]:
+        """Every forward-auth call the stand-in logged, with the two forwarded headers."""
+        logs = docker("logs", self.api)
+        lines = (logs.stdout + logs.stderr).splitlines()
+        return [line for line in lines if line.startswith("AUTH ")]
 
     def errors(self) -> str:
         """Traefik's log, at the stack's level (error): it writes it to stdout."""
@@ -167,9 +195,14 @@ def proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Proxy]:
     configuration.chmod(0o644)
     stub = workdir / "stub.conf"
     stub.write_text(
+        "log_format auth 'AUTH host=[$http_x_forwarded_host] uri=[$http_x_forwarded_uri]';\n"
         "server {\n"
         "    listen 8000;\n"
         "    root /srv;\n"
+        "    location = /internal/forward-auth {\n"
+        "        access_log /dev/stdout auth;\n"
+        "        return 200;\n"
+        "    }\n"
         "    location / {\n"
         "        default_type application/json;\n"
         "        try_files /configuration.json =404;\n"
@@ -209,7 +242,7 @@ networks:
             STUB_IMAGE,
         )  # fmt: skip
         published = docker("port", container, "443/tcp").stdout.split()[0]
-        ready = Proxy(int(published.rsplit(":", 1)[1]), container, fixture)
+        ready = Proxy(int(published.rsplit(":", 1)[1]), container, fixture, api)
         # Traefik polls the stand-in every few seconds: wait for the game's route to be served.
         deadline = time.monotonic() + 60
         while True:
@@ -324,3 +357,29 @@ def test_an_instance_without_a_mode_serves_nothing(proxy: Proxy) -> None:
     assert status == 404
     assert [line for line in proxy.seen() if "/unconfigured" in line] == []
     assert f"{UNCONFIGURED}@http: mode must be" in proxy.errors()
+
+
+def test_forward_auth_is_asked_about_the_routed_host_and_uri_never_the_clients(
+    proxy: Proxy,
+) -> None:
+    # Daniel's ruling (Task 8 Step 2). Two layers stand between a client's X-Forwarded-* and the
+    # auth server: the entrypoint, which trusts no source and deletes them, and forwardAuth with
+    # trustForwardHeader: false, which deletes them again and sets its own. This proves what the
+    # two do together on the stack's own Traefik; each layer alone is bound in test_compose.py and
+    # test_traefik_config.py. A probe value tells this request's line from every other.
+    probe = secrets.token_hex(8)
+    path = f"/routed/path?probe={probe}"
+
+    status, _, _ = proxy.get(
+        FORWARDED_HOST,
+        path,
+        headers={
+            "X-Forwarded-Host": GAME_HOST,
+            "X-Forwarded-Uri": f"/spoofed?probe={probe}",
+        },
+    )
+
+    assert status == 200
+    assert [line for line in proxy.auth_calls() if probe in line] == [
+        f"AUTH host=[{FORWARDED_HOST}] uri=[{path}]"
+    ]

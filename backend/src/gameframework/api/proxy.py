@@ -30,12 +30,22 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from gameframework.config import Settings, get_settings
 from gameframework.db.session import get_session
-from gameframework.services.proxy_config import render_traefik_config
+from gameframework.services.proxy_config import PROXY_SECRET_HEADER, render_traefik_config
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-PROXY_SECRET_HEADER = "X-Gameframework-Proxy-Secret"
+
+def require_proxy_secret(request: Request, settings: Settings, refusal: str) -> None:
+    """The gate of both /internal/ routes (api-surface.md §2.3): `GF_PROXY_SECRET` in
+    `X-Gameframework-Proxy-Secret`, compared in constant time over the bytes of both values. A
+    missing or wrong one is the very 404 routing raises for a path no route serves; `refusal` is
+    logged as a fact, without any value."""
+    presented = request.headers.get(PROXY_SECRET_HEADER, "").encode()
+    expected = settings.proxy_secret.get_secret_value().encode()
+    if not hmac.compare_digest(presented, expected):
+        logger.warning(refusal)
+        raise StarletteHTTPException(status_code=404)
 
 
 class TraefikSection(BaseModel):
@@ -57,11 +67,7 @@ def traefik_config(
     db: DbSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
 ) -> TraefikConfig:
-    presented = request.headers.get(PROXY_SECRET_HEADER, "").encode()
-    expected = settings.proxy_secret.get_secret_value().encode()
-    if not hmac.compare_digest(presented, expected):
-        logger.warning("traefik-config poll refused")
-        raise StarletteHTTPException(status_code=404)
+    require_proxy_secret(request, settings, "traefik-config poll refused")
     return TraefikConfig.model_validate(render_traefik_config(db, settings))
 
 

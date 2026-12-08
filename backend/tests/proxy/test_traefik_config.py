@@ -21,6 +21,10 @@ catch-all, after forward-auth — which reads the session cookie the plugin stri
 the `/internal/` refusal alone, on the framework's own routers, where the API's login sets the
 session cookie. The frontend router keeps its `!PathPrefix(/internal/)` matcher beside it.
 
+Daniel's rulings on Task 8 (Step 2) put forwardAuth inside a proxy-secret sandwich — a headers
+middleware setting X-Gameframework-Proxy-Secret before it, one removing it after — and set its
+`trustForwardHeader` to an explicit `false`.
+
 Which router a request reaches is asserted through `_route`, a reading of the rule subset this
 renderer emits under Traefik's selection (the highest priority wins, a router without one takes its
 rule's length). It refuses any other matcher rather than guess at it. The live binding of this
@@ -30,6 +34,7 @@ document to a running Traefik is Task 8's integration suite, not this file's.
 import hmac
 import ipaddress
 import itertools
+import json
 import logging
 import re
 import uuid
@@ -65,6 +70,9 @@ ALLOWLIST = "gf-player-network"
 # challenge.order_num is unique per definition, and a run here may hold several games.
 _ORDER = itertools.count(1)
 FORWARD_AUTH = "gf-forward-auth"
+# Task 8 Step 2: the two headers middlewares around forwardAuth.
+PROXY_SECRET_SET = "gf-proxy-secret-set"
+PROXY_SECRET_REMOVE = "gf-proxy-secret-remove"
 # The owned plugin, by the name compose.yaml's --experimental.localplugins flag loads it under, and
 # its two instances.
 PLUGIN = "gf-hygiene"
@@ -537,12 +545,20 @@ def test_the_catch_all_answers_through_the_game_routers_own_chain(db_session: Se
 
     catch_all = config["http"]["routers"]["gf-catch-all"]
     game = config["http"]["routers"][_name(instance)]
-    assert game["middlewares"] == [ALLOWLIST, FORWARD_AUTH, GAME_HYGIENE]
+    # Task 8 Step 2: forwardAuth sits inside the proxy-secret sandwich (tested below).
+    assert game["middlewares"] == [
+        ALLOWLIST,
+        PROXY_SECRET_SET,
+        FORWARD_AUTH,
+        PROXY_SECRET_REMOVE,
+        GAME_HYGIENE,
+    ]
     assert catch_all["middlewares"] == game["middlewares"]
     assert catch_all["service"] == "noop@internal"
     assert config["http"]["middlewares"][FORWARD_AUTH] == {
         "forwardAuth": {
             "address": "http://backend:8000/internal/forward-auth",
+            "trustForwardHeader": False,
             "authResponseHeaders": ["X-Team-Id", "X-User-Id"],
         }
     }
@@ -657,6 +673,89 @@ def test_the_proxy_secret_is_not_rendered(monkeypatch: pytest.MonkeyPatch) -> No
     settings = Settings()  # type: ignore[call-arg]
     assert SECRET not in repr(settings)
     assert SECRET not in str(settings)
+
+
+# --- Task 8 Step 2: forward-auth carries the proxy secret, and nothing after it does -------------
+#
+# Daniel's ruling: Traefik's forwardAuth sends no static header, so every chain carrying it is a
+# headers middleware setting X-Gameframework-Proxy-Secret, forwardAuth (which copies every request
+# header to the auth server), and a headers middleware setting it to "" — which Traefik's headers
+# documentation gives as removing it ("Adding and Removing Headers") — before the plugin and the
+# service. The secret travels in this document only.
+
+
+@pytest.mark.parametrize("secret", [SECRET, OTHER_SECRET])
+def test_every_chain_carrying_forward_auth_sets_the_secret_before_it_and_removes_it_after(
+    db_session: Session, secret: str
+) -> None:
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings(proxy_secret=SecretStr(secret)))
+
+    middlewares = config["http"]["middlewares"]
+    # Two values: the header carries GF_PROXY_SECRET, not a constant that equals it.
+    assert middlewares[PROXY_SECRET_SET] == {
+        "headers": {"customRequestHeaders": {SECRET_HEADER: secret}}
+    }
+    assert middlewares[PROXY_SECRET_REMOVE] == {
+        "headers": {"customRequestHeaders": {SECRET_HEADER: ""}}
+    }
+    chains = {
+        name: router["middlewares"]
+        for name, router in config["http"]["routers"].items()
+        if FORWARD_AUTH in router["middlewares"]
+    }
+    assert set(chains) == {"gf-catch-all", _name(instance)}
+    for name, chain in chains.items():
+        assert chain.count(FORWARD_AUTH) == 1, name
+        at = chain.index(FORWARD_AUTH)
+        assert chain[at - 1 : at + 2] == [PROXY_SECRET_SET, FORWARD_AUTH, PROXY_SECRET_REMOVE], name
+        # Removed before the plugin and the service — the plugin is the chain's last member.
+        assert chain.count(PROXY_SECRET_SET) == chain.count(PROXY_SECRET_REMOVE) == 1, name
+        assert chain[-1] == GAME_HYGIENE, name
+
+
+def test_no_router_without_forward_auth_carries_the_proxy_secret(db_session: Session) -> None:
+    # The framework's routers reach the API and the frontend: setting the header there would hand
+    # the secret to every /api/v1 request and to nginx.
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    config = render_traefik_config(db_session, _settings())
+
+    for name, router in config["http"]["routers"].items():
+        if FORWARD_AUTH not in router["middlewares"]:
+            assert PROXY_SECRET_SET not in router["middlewares"], name
+    assert {"gf-api", "gf-frontend"} <= {
+        name
+        for name, router in config["http"]["routers"].items()
+        if FORWARD_AUTH not in router["middlewares"]
+    }
+    assert PROXY_SECRET_SET not in config["tcp"]["middlewares"]
+
+
+@pytest.mark.parametrize("secret", [SECRET, OTHER_SECRET])
+def test_the_proxy_secret_appears_in_the_document_once(db_session: Session, secret: str) -> None:
+    # In the one headers middleware that sets it — not in an address, a router or a service.
+    run = _running(db_session)
+    _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings(proxy_secret=SecretStr(secret)))
+
+    assert json.dumps(config).count(secret) == 1
+
+
+def test_forward_auth_is_told_explicitly_to_trust_no_forwarded_header(db_session: Session) -> None:
+    # Daniel's ruling: authorization is decided for exactly the host Traefik routed on. With
+    # `false`, Traefik v3.8.0's forwardAuth deletes every inbound X-Forwarded-* from the auth
+    # request and sets X-Forwarded-Host from the request's Host (pkg/middlewares/auth/forward.go,
+    # writeHeader); unset takes the deprecated legacy path and logs a warning at every start. `is`,
+    # not `==`: 0 is not the documented value.
+    config = render_traefik_config(db_session, _settings())
+
+    assert config["http"]["middlewares"][FORWARD_AUTH]["forwardAuth"]["trustForwardHeader"] is False
 
 
 # --- Step 3: frontend_origin is an origin --------------------------------------------------------

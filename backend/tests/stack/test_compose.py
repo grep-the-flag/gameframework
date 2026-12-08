@@ -452,6 +452,47 @@ def test_the_proxy_never_calls_home(stack: dict[str, Any]) -> None:
     assert "--global.sendanonymoususage=false" in flags
 
 
+def player_entrypoints(stack: dict[str, Any]) -> set[str]:
+    """The entrypoints a player reaches: those whose port the stack publishes from Traefik. Derived
+    from the ports, so an entrypoint published later is one of them without anyone listing it."""
+    targets = {target for _, _, target in published(stack)["traefik"]}
+    # Lowercase: Traefik reads its flags case-insensitively.
+    return {name.lower() for name, port in proxy_entrypoints(stack).items() if port in targets}
+
+
+_ALIAS_STRATEGY = re.compile(
+    r"--entrypoints\.([\w-]+)\.http\.aliasheadersstrategy=(.*)", re.IGNORECASE
+)
+
+
+def test_every_player_entrypoint_deletes_headers_aliasing_another(stack: dict[str, Any]) -> None:
+    # Task 8 Step 2, ADR-0008 rule 1: forwardAuth's authResponseHeaders and the headers middleware
+    # manage the canonical names only, so X_Team_Id or X.Team.Id would reach a game that reads
+    # headers CGI-style as HTTP_X_TEAM_ID. `delete` drops every request header naming anything but
+    # letters, digits and dashes before routing (Traefik v3.8.0, entrypoints, aliasHeadersStrategy).
+    assert player_entrypoints(stack) == {"web", "websecure"}
+    found = [_ALIAS_STRATEGY.fullmatch(flag) for flag in proxy_flags(stack)]
+    strategies = {match.group(1).lower(): match.group(2) for match in found if match}
+    assert strategies == {name: "delete" for name in player_entrypoints(stack)}
+
+
+_FORWARDED_TRUST = re.compile(
+    r"--entrypoints\.([\w-]+)\.forwardedheaders\.(trustedips|insecure)=.*", re.IGNORECASE
+)
+
+
+def test_no_player_entrypoint_trusts_a_clients_forwarded_headers(stack: dict[str, Any]) -> None:
+    # Daniel's ruling on trustForwardHeader (Task 8 Step 2): the entrypoint is the first of the two
+    # layers. Trusting no source, it deletes every X-Forwarded-* a client sends and sets
+    # X-Forwarded-Host from the request (pkg/middlewares/forwardedheaders/forwarded_header.go).
+    trusted = {
+        match.group(1).lower()
+        for match in (_FORWARDED_TRUST.fullmatch(flag) for flag in proxy_flags(stack))
+        if match
+    }
+    assert not trusted & player_entrypoints(stack)
+
+
 SECRET_HEADER = "X-Gameframework-Proxy-Secret"
 
 

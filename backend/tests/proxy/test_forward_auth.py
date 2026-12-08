@@ -1,0 +1,540 @@
+"""M3-Task-Plan.md Task 8 Step 2: `GET /internal/forward-auth` (api-surface.md §2.3; ADR-0008 rules
+1, 4 and 8; ADR-0007, Session model; data-model.md §3.2/§3.15; api-surface.md §2.6, Pause and Event
+end).
+
+Daniel's rulings (Task 8 Step 2):
+
+- Every denial is one answer: `403` `application/problem+json`, code `forward_auth_denied`, one
+  constant detail sentence that never names the reason, no `Set-Cookie`, no `WWW-Authenticate`.
+  The reason goes to the backend log. "Identical" under rule 8 means byte-identical for the same
+  request id: status, body and every header but `Date`.
+- Two session cookies get that same denial: forward-auth answers 200 or 403 (§2.3), picks neither
+  cookie, and expires nothing.
+- A paused or finished run denies every team (§2.6).
+- Without `X-Gameframework-Proxy-Secret` matching `GF_PROXY_SECRET`, every method answers the
+  identical `404 route_not_found` of an unserved path, as the config poll does.
+
+The host the backend trusts is `X-Forwarded-Host`: Traefik's forwardAuth hands the auth server the
+request's Host under that name (its documentation's "Forward-Request Headers"), and with
+`trustForwardHeader: false` sets it from the request rather than from anything the client sent.
+That half is Traefik's, bound in test_traefik_config.py and live in tests/stack/; this file binds
+that the backend decides on that header and on no other a client can make Traefik copy through.
+
+The fixture world runs two games. Game B's rows are created before game A's, so an implementation
+taking the run's first instance, challenge or team takes the wrong one (the precedence-fixture
+standard, M2 Task 19).
+"""
+
+import hmac
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import jwt
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy.orm import Session
+
+from gameframework.api.middleware import REQUEST_ID_HEADER
+from gameframework.config import Settings, get_settings
+from gameframework.db.models.authoring import Challenge
+from gameframework.db.models.identity import Role, User
+from gameframework.db.models.identity import Session as SessionModel
+from gameframework.db.models.play import TeamChallenge, TeamChallengeState
+from gameframework.db.models.runs import EventRun, RunStatus, Team
+from gameframework.main import app, create_app
+from gameframework.services.secrets import ensure_signing_key
+
+from ..conftest import (
+    make_challenge,
+    make_event_definition,
+    make_event_run,
+    make_minigame_instance,
+    make_participation,
+    make_team,
+    make_team_challenge,
+    make_user,
+)
+
+PATH = "/internal/forward-auth"
+SECRET = "forward-auth-secret-0123456789-abcd"
+OTHER_SECRET = "another-forward-auth-secret-98765432"
+SECRET_HEADER = "X-Gameframework-Proxy-Secret"
+SESSION = "__Secure-gf_session"
+HOST_A = "ahab.event.example.com"
+HOST_B = "moby.event.example.com"
+UNKNOWN_HOST = "nosuch.event.example.com"
+LOGGER = "gameframework.api.forward_auth"
+
+
+@pytest.fixture()
+def configured() -> Any:
+    holder = [get_settings().model_copy(update={"proxy_secret": SecretStr(SECRET)})]
+    app.dependency_overrides[get_settings] = lambda: holder[0]
+    try:
+        yield holder
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
+
+
+@dataclass
+class World:
+    run: EventRun
+    challenge_a: Challenge
+    challenge_b: Challenge
+    team_a: Team
+    team_b: Team
+    player_a: User
+    player_b: User
+
+
+@pytest.fixture()
+def world(db_session: Session) -> World:
+    """One running run of two games. Team A has game A's challenge active and game B's startable;
+    team B the other way round. Game B and team B are created first throughout."""
+    definition = make_event_definition(db_session)
+    run = make_event_run(db_session, definition, status=RunStatus.running)
+    challenge_b = make_challenge(db_session, definition, order_num=1, minigame_id="moby")
+    challenge_a = make_challenge(db_session, definition, order_num=2, minigame_id="ahab")
+    make_minigame_instance(db_session, run, minigame_id="moby", hostname=HOST_B)
+    make_minigame_instance(db_session, run, minigame_id="ahab", hostname=HOST_A)
+    teams: dict[str, tuple[Team, User]] = {}
+    for label in ("b", "a"):
+        player = make_user(db_session)
+        team = make_team(db_session, run=run, captain=player)
+        make_participation(db_session, user=player, run=run, team_id=team.id)
+        teams[label] = (team, player)
+    (team_a, player_a), (team_b, player_b) = teams["a"], teams["b"]
+    make_team_challenge(db_session, team_b, challenge_b, state=TeamChallengeState.active)
+    make_team_challenge(db_session, team_b, challenge_a, state=TeamChallengeState.startable)
+    make_team_challenge(db_session, team_a, challenge_b, state=TeamChallengeState.startable)
+    make_team_challenge(db_session, team_a, challenge_a, state=TeamChallengeState.active)
+    return World(run, challenge_a, challenge_b, team_a, team_b, player_a, player_b)
+
+
+def _token(
+    db_session: Session,
+    user: User,
+    *,
+    restricted: bool = False,
+    expires_in: timedelta = timedelta(hours=12),
+    key: bytes | None = None,
+) -> str:
+    """A session row and its JWT, minted directly under the real signing key unless `key` is given
+    (the shortcut test_csrf.py takes: logging in is not what these tests are about)."""
+    session_row = SessionModel(
+        user_id=user.id, restricted=restricted, expires_at=datetime.now(UTC) + timedelta(hours=12)
+    )
+    db_session.add(session_row)
+    db_session.commit()
+    now = datetime.now(UTC)
+    claims = {
+        "sub": str(user.id),
+        "role": user.role.value,
+        "sid": str(session_row.id),
+        "iat": int(now.timestamp()),
+        "exp": int((now + expires_in).timestamp()),
+    }
+    signing_key = key if key is not None else ensure_signing_key(get_settings())
+    return jwt.encode(claims, signing_key, algorithm="HS256")  # pyright: ignore[reportUnknownMemberType]
+
+
+def _ask(
+    client: TestClient,
+    cookie: str | None,
+    host: str | None,
+    *,
+    request_id: str = "forward-auth",
+    secret: str | None = SECRET,
+    method: str = "GET",
+    path: str = PATH,
+    extra: dict[str, str] | None = None,
+) -> Any:
+    """A call as Traefik makes it: the proxy secret the headers middleware set, the client's
+    Cookie header copied through, and the routed host as X-Forwarded-Host."""
+    headers = {REQUEST_ID_HEADER: request_id}
+    if secret is not None:
+        headers[SECRET_HEADER] = secret
+    if cookie is not None:
+        headers["Cookie"] = cookie
+    if host is not None:
+        headers["X-Forwarded-Host"] = host
+    headers.update(extra or {})
+    return client.request(method, path, headers=headers)
+
+
+def _session(token: str) -> str:
+    return f"{SESSION}={token}"
+
+
+# --- 200: valid session, active challenge, its own host -----------------------------------------
+
+
+@pytest.mark.parametrize("which", ["a", "b"])
+def test_a_session_whose_team_has_this_hosts_challenge_active_gets_its_identity(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    which: str,
+) -> None:
+    # Two players, so the identity is bound to the session rather than to a first row.
+    player, team, host = (
+        (world.player_a, world.team_a, HOST_A)
+        if which == "a"
+        else (world.player_b, world.team_b, HOST_B)
+    )
+
+    response = _ask(raw_client, _session(_token(db_session, player)), host)
+
+    assert response.status_code == 200
+    assert response.headers["X-Team-Id"] == str(team.id)
+    assert response.headers["X-User-Id"] == str(player.id)
+
+
+# --- 403: every denial, one answer ------------------------------------------------------------
+
+DENIAL_DETAIL = "This request is not authorized."
+
+
+def _set_state(db_session: Session, world: World, state: TeamChallengeState) -> None:
+    row = db_session.get(TeamChallenge, (world.team_a.id, world.challenge_a.id))
+    assert row is not None
+    row.state = state
+    db_session.commit()
+
+
+def _set_run(db_session: Session, world: World, status: RunStatus) -> None:
+    world.run.status = status
+    db_session.commit()
+
+
+def _deny_missing(db: Session, w: World) -> tuple[str | None, str | None]:
+    return None, HOST_A
+
+
+def _deny_two_cookies_first_authorized(db: Session, w: World) -> tuple[str | None, str | None]:
+    # Player A is authorized for host A: taking the first cookie would allow.
+    a, b = _token(db, w.player_a), _token(db, w.player_b)
+    return f"{_session(a)}; {_session(b)}", HOST_A
+
+
+def _deny_two_cookies_last_authorized(db: Session, w: World) -> tuple[str | None, str | None]:
+    # Player B is authorized for host B: taking the last cookie would allow.
+    a, b = _token(db, w.player_a), _token(db, w.player_b)
+    return f"{_session(a)}; {_session(b)}", HOST_B
+
+
+def _deny_forged(db: Session, w: World) -> tuple[str | None, str | None]:
+    return _session(_token(db, w.player_a, key=b"k" * 32)), HOST_A
+
+
+def _deny_expired(db: Session, w: World) -> tuple[str | None, str | None]:
+    return _session(_token(db, w.player_a, expires_in=timedelta(seconds=-60))), HOST_A
+
+
+def _deny_revoked(db: Session, w: World) -> tuple[str | None, str | None]:
+    token = _token(db, w.player_a)
+    sid = jwt.decode(token, options={"verify_signature": False})["sid"]  # pyright: ignore[reportUnknownMemberType]
+    row = db.get(SessionModel, uuid.UUID(sid))
+    db.delete(row)
+    db.commit()
+    return _session(token), HOST_A
+
+
+def _deny_restricted(db: Session, w: World) -> tuple[str | None, str | None]:
+    return _session(_token(db, w.player_a, restricted=True)), HOST_A
+
+
+def _deny_staff(db: Session, w: World) -> tuple[str | None, str | None]:
+    # Staff hold no participation, so no team (api-surface.md §2.3, "Staff cannot open a minigame").
+    admin = make_user(db, role=Role.admin)
+    return _session(_token(db, admin)), HOST_A
+
+
+def _deny_teamless(db: Session, w: World) -> tuple[str | None, str | None]:
+    player = make_user(db)
+    make_participation(db, user=player, run=w.run)
+    return _session(_token(db, player)), HOST_A
+
+
+def _deny_paused(db: Session, w: World) -> tuple[str | None, str | None]:
+    _set_run(db, w, RunStatus.paused)
+    return _session(_token(db, w.player_a)), HOST_A
+
+
+def _deny_finished(db: Session, w: World) -> tuple[str | None, str | None]:
+    _set_run(db, w, RunStatus.finished)
+    return _session(_token(db, w.player_a)), HOST_A
+
+
+def _deny_state(state: TeamChallengeState) -> Any:
+    def build(db: Session, w: World) -> tuple[str | None, str | None]:
+        _set_state(db, w, state)
+        return _session(_token(db, w.player_a)), HOST_A
+
+    return build
+
+
+def _deny_none_active_other_team_active_on_host(
+    db: Session, w: World
+) -> tuple[str | None, str | None]:
+    # Team A has nothing active; team B has game B active. "Some team's challenge is active for
+    # this host" must not stand in for "this team's".
+    _set_state(db, w, TeamChallengeState.startable)
+    return _session(_token(db, w.player_a)), HOST_B
+
+
+def _deny_other_games_host(db: Session, w: World) -> tuple[str | None, str | None]:
+    # Rule 4: team A's challenge is active, and host B is a real instance of this run — the wrong
+    # answer is a different row from the right one, not an absent one.
+    return _session(_token(db, w.player_a)), HOST_B
+
+
+def _deny_unknown_host(db: Session, w: World) -> tuple[str | None, str | None]:
+    return _session(_token(db, w.player_a)), UNKNOWN_HOST
+
+
+def _deny_no_forwarded_host(db: Session, w: World) -> tuple[str | None, str | None]:
+    return _session(_token(db, w.player_a)), None
+
+
+# (scenario, the reason the backend logs). The reason vocabulary is the log's alone.
+DENIALS = [
+    ("no-cookie", _deny_missing, "session_missing"),
+    ("two-cookies-first-authorized", _deny_two_cookies_first_authorized, "session_ambiguous"),
+    ("two-cookies-last-authorized", _deny_two_cookies_last_authorized, "session_ambiguous"),
+    ("forged-signature", _deny_forged, "session_invalid"),
+    ("expired", _deny_expired, "session_invalid"),
+    ("revoked", _deny_revoked, "session_invalid"),
+    ("restricted", _deny_restricted, "session_restricted"),
+    ("staff", _deny_staff, "no_team"),
+    ("teamless", _deny_teamless, "no_team"),
+    ("run-paused", _deny_paused, "run_not_running"),
+    ("run-finished", _deny_finished, "run_not_running"),
+    *(
+        (f"challenge-{state.value}", _deny_state(state), "no_active_challenge")
+        for state in TeamChallengeState
+        if state is not TeamChallengeState.active
+    ),
+    ("other-teams-active-host", _deny_none_active_other_team_active_on_host, "no_active_challenge"),
+    ("other-games-host", _deny_other_games_host, "host_not_authorized"),
+    ("unknown-host", _deny_unknown_host, "host_not_authorized"),
+    ("no-forwarded-host", _deny_no_forwarded_host, "host_not_authorized"),
+]
+
+
+def _without_date(response: Any) -> dict[str, str]:
+    return {name: value for name, value in response.headers.items() if name.lower() != "date"}
+
+
+@pytest.mark.parametrize(
+    ("build", "reason"), [(b, r) for _, b, r in DENIALS], ids=[i for i, _, _ in DENIALS]
+)
+def test_every_denial_is_the_one_answer_and_only_the_log_names_the_reason(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    caplog: pytest.LogCaptureFixture,
+    build: Any,
+    reason: str,
+) -> None:
+    # The reference is the catch-all's own case, an unknown host for an authorized player, asked
+    # first and with the same request id. Every other denial must be indistinguishable from it.
+    reference = _ask(
+        raw_client, _session(_token(db_session, world.player_a)), UNKNOWN_HOST, request_id="deny"
+    )
+    cookie, host = build(db_session, world)
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG):
+        denied = _ask(raw_client, cookie, host, request_id="deny")
+
+    assert denied.status_code == 403
+    assert denied.headers["content-type"] == "application/problem+json"
+    assert denied.json() == {
+        "type": "about:blank",
+        "title": "Forbidden",
+        "status": 403,
+        "code": "forward_auth_denied",
+        "request_id": "deny",
+        "detail": DENIAL_DETAIL,
+    }
+    assert "set-cookie" not in denied.headers
+    assert "www-authenticate" not in denied.headers
+    assert "x-team-id" not in denied.headers
+    assert "x-user-id" not in denied.headers
+    assert denied.content == reference.content
+    assert _without_date(denied) == _without_date(reference)
+    logged = [(r.name, r.levelno, r.getMessage()) for r in caplog.records if r.name == LOGGER]
+    assert logged == [(LOGGER, logging.WARNING, f"forward-auth denied: {reason}")]
+
+
+def test_the_running_run_is_the_negative_case_of_the_pause_gate(
+    raw_client: TestClient, db_session: Session, world: World, configured: list[Settings]
+) -> None:
+    # §2.6: paused and finished deny; the same team, challenge and host while running does not.
+    token = _token(db_session, world.player_a)
+    assert _ask(raw_client, _session(token), HOST_A).status_code == 200
+    _set_run(db_session, world, RunStatus.paused)
+    assert _ask(raw_client, _session(token), HOST_A).status_code == 403
+    _set_run(db_session, world, RunStatus.running)
+    assert _ask(raw_client, _session(token), HOST_A).status_code == 200
+
+
+# --- the trusted host is X-Forwarded-Host alone -----------------------------------------------
+
+# Headers a client can send that Traefik's forwardAuth copies to the auth server unchanged, each
+# a spelling some server reads a host from. `Host` is the auth request's own (Traefik's address).
+DECOYS = {
+    "Host": "{host}",
+    "Forwarded": "host={host}",
+    "X-Original-Host": "{host}",
+    "X-Forwarded-Server": "{host}",
+    "X-Host": "{host}",
+}
+
+
+@pytest.mark.parametrize("decoy", list(DECOYS))
+def test_the_host_decided_on_is_the_forwarded_host_and_no_other_header(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    decoy: str,
+) -> None:
+    cookie = _session(_token(db_session, world.player_a))
+
+    spoofed = _ask(raw_client, cookie, HOST_B, extra={decoy: DECOYS[decoy].format(host=HOST_A)})
+    honest = _ask(raw_client, cookie, HOST_A, extra={decoy: DECOYS[decoy].format(host=HOST_B)})
+
+    assert spoofed.status_code == 403
+    assert honest.status_code == 200
+
+
+# --- the proxy secret: the identical 404 of an unserved path, for every method ----------------
+
+_REFUSED_GET = [
+    ("GET", None),
+    ("GET", ""),
+    ("GET", OTHER_SECRET),
+    ("GET", SECRET[:-1]),
+    ("GET", SECRET + "x"),
+    ("GET", SECRET.upper()),
+]
+# Every method, not a list of them: the six the config poll lists, and three routing alone would
+# answer 405 for — which would tell a caller the route exists.
+_OTHER_METHODS = ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "FOO")
+_OTHER = [(m, p) for m in _OTHER_METHODS for p in (None, OTHER_SECRET, SECRET)]
+
+
+@pytest.mark.parametrize(
+    ("method", "presented"),
+    _REFUSED_GET + _OTHER,
+    ids=[
+        "GET-missing",
+        "GET-empty",
+        "GET-other",
+        "GET-prefix",
+        "GET-extended",
+        "GET-case",
+        *(f"{m}-{label}" for m in _OTHER_METHODS for label in ("missing", "wrong", "right")),
+    ],
+)
+def test_a_call_without_the_secret_is_answered_as_an_unserved_path(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    method: str,
+    presented: str | None,
+) -> None:
+    # Everything else about the call would be allowed, so the secret alone refuses it. Against a
+    # route that does not exist these pass too — absence is what they imitate; the 200s above
+    # bind the route.
+    cookie = _session(_token(db_session, world.player_a))
+
+    refused = _ask(
+        raw_client, cookie, HOST_A, request_id="fa-refused", secret=presented, method=method
+    )
+    unserved = _ask(
+        raw_client,
+        cookie,
+        HOST_A,
+        request_id="fa-refused",
+        secret=presented,
+        method=method,
+        path="/internal/no-such-route",
+    )
+
+    assert refused.status_code == 404
+    if method != "HEAD":  # a HEAD response carries no body; its headers are compared below
+        assert refused.json()["code"] == "route_not_found"
+    assert refused.content == unserved.content
+    assert dict(refused.headers) == dict(unserved.headers)
+
+
+@pytest.mark.parametrize("secret", [SECRET, OTHER_SECRET])
+def test_the_secret_is_the_configured_one(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    secret: str,
+) -> None:
+    # Two values: the comparison is bound to GF_PROXY_SECRET, not to a constant that happens to
+    # equal it.
+    configured[0] = configured[0].model_copy(update={"proxy_secret": SecretStr(secret)})
+    cookie = _session(_token(db_session, world.player_a))
+    other = OTHER_SECRET if secret == SECRET else SECRET
+
+    assert _ask(raw_client, cookie, HOST_A, secret=secret).status_code == 200
+    assert _ask(raw_client, cookie, HOST_A, secret=other).status_code == 404
+
+
+@pytest.mark.parametrize("presented", [None, OTHER_SECRET], ids=["missing", "wrong"])
+def test_a_refused_call_is_logged_without_any_value(
+    raw_client: TestClient,
+    configured: list[Settings],
+    caplog: pytest.LogCaptureFixture,
+    presented: str | None,
+) -> None:
+    # Like the config poll: a Traefik whose headers middleware is wrong shows in the backend's log.
+    with caplog.at_level(logging.DEBUG):
+        _ask(raw_client, None, HOST_A, secret=presented)
+
+    refusals = [r for r in caplog.records if r.getMessage() == "forward-auth call refused"]
+    assert [r.levelno for r in refusals] == [logging.WARNING]
+    for record in caplog.records:
+        assert SECRET not in record.getMessage()
+        assert OTHER_SECRET not in record.getMessage()
+
+
+@pytest.mark.parametrize("presented", [SECRET, OTHER_SECRET, None], ids=["right", "wrong", "none"])
+def test_the_secret_is_compared_in_constant_time(
+    raw_client: TestClient,
+    configured: list[Settings],
+    monkeypatch: pytest.MonkeyPatch,
+    presented: str | None,
+) -> None:
+    # No cookie, so no JWT verification calls compare_digest too: the one call is the secret's.
+    calls: list[tuple[bytes, bytes]] = []
+    real = hmac.compare_digest
+
+    def spy(a: bytes, b: bytes) -> bool:
+        calls.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(hmac, "compare_digest", spy)
+    _ask(raw_client, None, HOST_A, secret=presented)
+
+    assert calls == [((presented or "").encode(), SECRET.encode())]
+
+
+def test_the_route_is_kept_out_of_the_published_schema() -> None:
+    # Global Constraints: a proxy-internal route is excluded by include_in_schema=False, reported.
+    assert PATH not in create_app().openapi()["paths"]

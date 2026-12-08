@@ -10,7 +10,8 @@ every entrypoint, the ping's included:
   else to the frontend, and `/internal/` to nothing at all;
 - one HTTP router per instance of the current run whose `hostname` is non-null, to the container
   serving the web surface — the companion when the manifest declares `companion.http_port`, the
-  main container otherwise (ADR-0022) — behind forward-auth (ADR-0008 rule 4);
+  main container otherwise (ADR-0022) — behind forward-auth (ADR-0008 rule 4), which a headers
+  middleware hands the proxy secret and a second one takes it back from (Task 8);
 - one TCP router per live port row of that run while it is `running`, none while it is `paused`
   (ADR-0008, "A paused run publishes no TCP routers"), to the container the row names;
 - the catch-all for every other host under the event domain, behind the same forward-auth in front
@@ -56,10 +57,32 @@ _FRONTEND_URL = "http://frontend:8080"
 _FORWARD_AUTH_ADDRESS = f"{_API_URL}/internal/forward-auth"
 # The identity headers forward-auth answers with (api-surface.md §2.3).
 _IDENTITY_HEADERS = ["X-Team-Id", "X-User-Id"]
+# The header carrying GF_PROXY_SECRET on both /internal/ routes (api-surface.md §2.3): sent by
+# providers.http on the poll, and set here, around forwardAuth, on every forward-auth call.
+PROXY_SECRET_HEADER = "X-Gameframework-Proxy-Secret"
 
 _ENTRYPOINTS = ["websecure"]
 _ALLOWLIST = "gf-player-network"
-_FORWARD_AUTH = "gf-forward-auth"
+
+# Forward-auth (ADR-0008 rules 1 and 4). `trustForwardHeader: false` is Daniel's ruling (Task 8
+# Step 2): authorization is decided for exactly the host Traefik routed on. With it, Traefik v3.8.0
+# deletes every X-Forwarded-* the request carries from the auth request and sets X-Forwarded-Host
+# from the request's own Host (pkg/middlewares/auth/forward.go, writeHeader) — the header
+# /internal/forward-auth decides on. Left unset, Traefik takes its deprecated legacy path.
+FORWARD_AUTH = "gf-forward-auth"
+FORWARD_AUTH_MIDDLEWARE: dict[str, Any] = {
+    "forwardAuth": {
+        "address": _FORWARD_AUTH_ADDRESS,
+        "trustForwardHeader": False,
+        "authResponseHeaders": list(_IDENTITY_HEADERS),
+    }
+}
+# forwardAuth sends no static header of its own, so the secret is a sandwich around it (Daniel's
+# ruling): set before — forwardAuth copies every request header to the auth server — and set to ""
+# after, which Traefik's headers middleware documents as removing it, so neither the plugin nor the
+# game ever receives it. The value travels in this document alone.
+PROXY_SECRET_SET = "gf-proxy-secret-set"
+PROXY_SECRET_REMOVE = "gf-proxy-secret-remove"
 
 # The owned plugin, by the name compose.yaml's --experimental.localplugins flag loads it under, and
 # its two instances, one per mode. The plugin has no default mode: an instance naming none serves
@@ -72,7 +95,7 @@ HYGIENE_MIDDLEWARES: dict[str, Any] = {
     FRAMEWORK_HYGIENE: {"plugin": {TRAEFIK_PLUGIN: {"mode": "framework"}}},
 }
 
-_GAME_CHAIN = [_ALLOWLIST, _FORWARD_AUTH, GAME_HYGIENE]
+_GAME_CHAIN = [_ALLOWLIST, PROXY_SECRET_SET, FORWARD_AUTH, PROXY_SECRET_REMOVE, GAME_HYGIENE]
 _FRAMEWORK_CHAIN = [_ALLOWLIST, FRAMEWORK_HYGIENE]
 _ACTIVE = (RunStatus.running, RunStatus.paused)
 
@@ -95,6 +118,10 @@ def _http_router(rule: str, middlewares: list[str], service: str) -> dict[str, A
 
 def _load_balancer(key: str, value: str) -> dict[str, Any]:
     return {"loadBalancer": {"servers": [{key: value}]}}
+
+
+def _proxy_secret_header(value: str) -> dict[str, Any]:
+    return {"headers": {"customRequestHeaders": {PROXY_SECRET_HEADER: value}}}
 
 
 def _web_surface(manifest: dict[str, Any]) -> tuple[str, int]:
@@ -202,12 +229,9 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
             "routers": http_routers,
             "middlewares": {
                 _ALLOWLIST: allowlist,
-                _FORWARD_AUTH: {
-                    "forwardAuth": {
-                        "address": _FORWARD_AUTH_ADDRESS,
-                        "authResponseHeaders": list(_IDENTITY_HEADERS),
-                    }
-                },
+                PROXY_SECRET_SET: _proxy_secret_header(settings.proxy_secret.get_secret_value()),
+                FORWARD_AUTH: copy.deepcopy(FORWARD_AUTH_MIDDLEWARE),
+                PROXY_SECRET_REMOVE: _proxy_secret_header(""),
                 **copy.deepcopy(HYGIENE_MIDDLEWARES),
             },
             "services": http_services,

@@ -9,11 +9,20 @@
 //   - Rule 5: a Set-Cookie the game answers with is dropped when it carries a Domain attribute or
 //     a framework cookie's name; a game may set host-only cookies of its own and nothing else.
 //
-// Standard library only: Traefik interprets the plugin with Yaegi.
+// Every route the proxy publishes carries it, in one of two modes: a game's router and the
+// catch-all in "game" mode, all three rules; the framework's own routers in "framework" mode, rule
+// 6 alone — the API's login sets the session cookie, with its Domain, through them.
+//
+// Standard library only: Traefik interprets the plugin with Yaegi (its v2 runtime, .traefik.yml).
 package traefikplugin
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -27,27 +36,47 @@ const (
 	presessionCookieName = "__Host-gf_presession"
 )
 
-// Config is the plugin's configuration. It has nothing to configure: the three rules are the
-// contract, not a deployment choice.
-type Config struct{}
+// The modes, as the proxy configuration the backend renders names them.
+const (
+	gameMode      = "game"
+	frameworkMode = "framework"
+)
 
-// CreateConfig returns the plugin's configuration.
+// Config is the plugin's configuration: the mode alone, which every instance must name. The rules
+// themselves are the contract, not a deployment choice.
+type Config struct {
+	Mode string `json:"mode,omitempty"`
+}
+
+// CreateConfig returns the plugin's configuration with no mode: there is no default.
 func CreateConfig() *Config {
 	return &Config{}
 }
 
 type hygiene struct {
 	next http.Handler
+	game bool
 }
 
-// New builds the middleware in front of next.
-func New(_ context.Context, next http.Handler, _ *Config, _ string) (http.Handler, error) {
-	return &hygiene{next: next}, nil
+// New builds the middleware in front of next, refusing a configuration that names no known mode:
+// Traefik then serves nothing through the router that carries it.
+func New(_ context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
+	switch config.Mode {
+	case gameMode:
+		return &hygiene{next: next, game: true}, nil
+	case frameworkMode:
+		return &hygiene{next: next}, nil
+	}
+	return nil, fmt.Errorf("%s: mode must be %q or %q, not %q", name, gameMode, frameworkMode, config.Mode)
 }
 
 func (h *hygiene) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if refusesPath(req) {
 		rw.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if !h.game {
+		h.next.ServeHTTP(rw, req)
 		return
 	}
 	stripFrameworkCookies(req.Header)
@@ -70,14 +99,19 @@ func refusesPath(req *http.Request) bool {
 	return false
 }
 
-// underInternal reports whether p lies under /internal/ at any stage of its normalization: as
-// sent, and after each round of percent-decoding until decoding changes nothing, each stage both
-// as it stands and after path.Clean, compared case-insensitively. Refusing when any stage
-// matches means no server behind the proxy — decoding once, twice or not at all, cleaning dot
-// segments or not, matching case or not — can read the path as a lifecycle path the proxy let
-// through.
+// underInternal reports whether p is refused at any stage of its normalization: as sent, and
+// after each round of percent-decoding until decoding changes nothing. A stage containing NUL is
+// refused outright; otherwise its backslashes are read as slashes and it is refused when it lies
+// under /internal/ as it stands or after path.Clean, compared case-insensitively. Refusing when
+// any stage matches means no server behind the proxy — decoding once, twice or not at all,
+// cleaning dot segments or not, taking a backslash for a separator or not, matching case or
+// not — can read the path as a lifecycle path the proxy let through.
 func underInternal(p string) bool {
 	for {
+		if strings.IndexByte(p, 0) >= 0 {
+			return true
+		}
+		p = strings.ReplaceAll(p, `\`, "/")
 		if internalForm(p) || internalForm(path.Clean("/"+p)) {
 			return true
 		}
@@ -222,7 +256,9 @@ func filterSetCookies(header http.Header) {
 }
 
 // setCookieFilter filters the response header at the moment it is committed — by WriteHeader, by
-// the first Write or by a Flush, whichever comes first — and leaves it alone afterwards.
+// the first Write or by a Flush, whichever comes first — and leaves it alone afterwards. A
+// connection taken over with Hijack gets the same filter on the response head written onto it,
+// which is where both of Traefik's proxies write an upgrade's 101.
 type setCookieFilter struct {
 	http.ResponseWriter
 	committed bool
@@ -252,7 +288,87 @@ func (f *setCookieFilter) Flush() {
 		filterSetCookies(f.ResponseWriter.Header())
 		f.committed = true
 	}
-	if flusher, ok := f.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
+	_ = http.NewResponseController(f.ResponseWriter).Flush()
+}
+
+// Hijack hands over the connection with the response head written onto it filtered.
+func (f *setCookieFilter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(f.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
 	}
+	filtered := &headFilter{Conn: conn}
+	return filtered, bufio.NewReadWriter(brw.Reader, bufio.NewWriter(filtered)), nil
+}
+
+// Unwrap lets net/http's ResponseController reach the writer below for what the filter does not
+// answer itself (deadlines, full duplex); Flush and Hijack it answers, so they never bypass it.
+func (f *setCookieFilter) Unwrap() http.ResponseWriter {
+	return f.ResponseWriter
+}
+
+// --- Rule 5 on a hijacked connection ---
+
+var headEnd = []byte("\r\n\r\n")
+
+// errHeadTooLarge closes a connection whose response head outgrows net/http's own bound on one:
+// a head that cannot be filtered is never passed on.
+var errHeadTooLarge = errors.New("traefikplugin: response head on a hijacked connection too large")
+
+// headFilter holds back what is written onto a hijacked connection until the response head is
+// complete, writes the head with the Set-Cookie fields allowedSetCookie refuses taken out, and
+// passes everything after it through untouched.
+type headFilter struct {
+	net.Conn
+	head   []byte
+	passed bool
+}
+
+func (c *headFilter) Write(b []byte) (int, error) {
+	if c.passed {
+		return c.Conn.Write(b)
+	}
+	c.head = append(c.head, b...)
+	end := bytes.Index(c.head, headEnd)
+	if end < 0 {
+		if len(c.head) > http.DefaultMaxHeaderBytes {
+			c.head = nil
+			_ = c.Conn.Close()
+			return 0, errHeadTooLarge
+		}
+		return len(b), nil
+	}
+	out := append(filterHead(c.head[:end]), headEnd...)
+	out = append(out, c.head[end+len(headEnd):]...)
+	c.head = nil
+	c.passed = true
+	if _, err := c.Conn.Write(out); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+// filterHead takes a response head — its status line and header fields, CRLF-separated, without
+// the blank line that ends it — and drops each Set-Cookie field allowedSetCookie refuses. A field
+// folded onto continuation lines (obs-fold, a line starting with a space or a tab) is judged and
+// kept or dropped whole.
+func filterHead(head []byte) []byte {
+	lines := strings.Split(string(head), "\r\n")
+	kept := []string{lines[0]}
+	for i := 1; i < len(lines); {
+		field := []string{lines[i]}
+		for i++; i < len(lines) && (strings.HasPrefix(lines[i], " ") || strings.HasPrefix(lines[i], "\t")); i++ {
+			field = append(field, lines[i])
+		}
+		if name, value, ok := strings.Cut(field[0], ":"); ok && strings.EqualFold(strings.TrimSpace(name), "Set-Cookie") {
+			for _, continuation := range field[1:] {
+				value += " " + strings.TrimSpace(continuation)
+			}
+			if !allowedSetCookie(strings.TrimSpace(value)) {
+				continue
+			}
+		}
+		kept = append(kept, field...)
+	}
+	return []byte(strings.Join(kept, "\r\n"))
 }

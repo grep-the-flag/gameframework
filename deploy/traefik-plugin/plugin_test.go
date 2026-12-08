@@ -1,11 +1,18 @@
 package traefikplugin
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The framework's cookies, spelled here independently of the implementation: api-surface.md §2.2
@@ -14,6 +21,14 @@ const (
 	testSessionCookie    = "__Secure-gf_session"
 	testPresessionCookie = "__Host-gf_presession"
 )
+
+// The two modes, as the proxy configuration the backend renders spells them.
+const (
+	testGameMode      = "game"
+	testFrameworkMode = "framework"
+)
+
+var modes = []string{testGameMode, testFrameworkMode}
 
 // recordingNext is the handler behind the plugin: it records whether it was reached, the request
 // header it received and the Cookie fields in it, and answers with whatever respond does.
@@ -39,17 +54,62 @@ func (n *recordingNext) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	rw.WriteHeader(http.StatusOK)
 }
 
-func serve(t *testing.T, next *recordingNext, req *http.Request) *http.Response {
+func handlerIn(t *testing.T, mode string, next http.Handler) http.Handler {
 	t.Helper()
-	handler, err := New(context.Background(), next, CreateConfig(), "gf-hygiene")
+	config := CreateConfig()
+	config.Mode = mode
+	handler, err := New(context.Background(), next, config, "gf-hygiene")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	return handler
+}
+
+func serveIn(t *testing.T, mode string, next *recordingNext, req *http.Request) *http.Response {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	handlerIn(t, mode, next).ServeHTTP(rec, req)
 	// Result() carries the header snapshot taken when the header was written, so a filter that
 	// runs after that moment fails here exactly as it would on the wire.
 	return rec.Result()
+}
+
+// serve is the game mode, the one every rule runs in.
+func serve(t *testing.T, next *recordingNext, req *http.Request) *http.Response {
+	t.Helper()
+	return serveIn(t, testGameMode, next, req)
+}
+
+// --- The mode: required, no default. ---
+
+func TestNewRefusesAConfigurationWithoutAKnownMode(t *testing.T) {
+	if _, err := New(context.Background(), &recordingNext{}, CreateConfig(), "gf-hygiene"); err == nil {
+		t.Error("New accepted the configuration CreateConfig returns: the mode has a default")
+	}
+	for _, mode := range []string{"", "Game", "FRAMEWORK", "games", "both", " game"} {
+		config := CreateConfig()
+		config.Mode = mode
+		if _, err := New(context.Background(), &recordingNext{}, config, "gf-hygiene"); err == nil {
+			t.Errorf("New accepted mode %q", mode)
+		}
+	}
+}
+
+func TestFrameworkModeLeavesTheFrameworksOwnCookiesAlone(t *testing.T) {
+	// The framework's routers carry the API's own login: its session cookie arrives on the request
+	// and its Set-Cookie, which has a Domain (api-surface.md §2.2), leaves on the response.
+	issued := testSessionCookie + "=jwt; Path=/; Domain=.event.example.com; Secure; HttpOnly; SameSite=Lax"
+	sent := testSessionCookie + "=jwt; " + testPresessionCookie + "=pre"
+	req := httptest.NewRequest(http.MethodPost, "https://event.example.com/api/v1/auth/login", nil)
+	req.Header.Set("Cookie", sent)
+	next := &recordingNext{respond: respondWith(issued)}
+	res := serveIn(t, testFrameworkMode, next, req)
+	if strings.Join(next.cookies, "|") != sent {
+		t.Errorf("forwarded Cookie = %q, want %q", next.cookies, sent)
+	}
+	if got := setCookies(res); len(got) != 1 || got[0] != issued {
+		t.Errorf("Set-Cookie = %q, want exactly %q", got, issued)
+	}
 }
 
 func gamePage() *http.Request {
@@ -283,6 +343,283 @@ func TestSetCookieUnderANonCanonicalKeyIsFiltered(t *testing.T) {
 	}
 }
 
+// --- Rule 5 on a connection taken over: an upgrade's 101 head is written onto the hijacked
+// connection itself, never through WriteHeader, by both of Traefik's proxies. ---
+
+const upgradeRequest = "GET /ws HTTP/1.1\r\nHost: game1.event.example.com\r\n" +
+	"Upgrade: echo\r\nConnection: Upgrade\r\n\r\n"
+
+// upgradeHead is a game's 101 with a planted cookie, a forged framework cookie and its own.
+const upgradeHead = "HTTP/1.1 101 Switching Protocols\r\n" +
+	"Upgrade: echo\r\n" +
+	"Connection: Upgrade\r\n" +
+	"Set-Cookie: planted=1; Domain=.event.example.com\r\n" +
+	"Set-Cookie: game=1; Path=/\r\n" +
+	"Set-Cookie: " + testSessionCookie + "=forged; Path=/\r\n" +
+	"\r\n"
+
+// hijacking is a handler that takes the connection over as an upgrading proxy does, writes the
+// chunks it is given — each its own write, onto the connection itself or through the buffered
+// writer — and then echoes what the client sends until the client closes. It closes done on
+// return.
+func hijacking(t *testing.T, done chan<- struct{}, direct bool, chunks ...string) http.HandlerFunc {
+	return func(rw http.ResponseWriter, _ *http.Request) {
+		defer close(done)
+		conn, brw, err := http.NewResponseController(rw).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		for _, chunk := range chunks {
+			if direct {
+				_, err = conn.Write([]byte(chunk))
+			} else if _, err = brw.WriteString(chunk); err == nil {
+				err = brw.Flush()
+			}
+			if err != nil {
+				// What the client then reads, or does not, is the assertion.
+				return
+			}
+		}
+		_, _ = io.Copy(conn, brw)
+	}
+}
+
+// send serves handler on a real server and sends the upgrade request over a raw connection.
+func send(t *testing.T, handler http.Handler) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte(upgradeRequest)); err != nil {
+		t.Fatal(err)
+	}
+	return conn, bufio.NewReader(conn)
+}
+
+// upgrade sends the upgrade request through handler and returns the 101 the client reads, with
+// the connection positioned right after its head.
+func upgrade(t *testing.T, handler http.Handler) (*http.Response, net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, reader := send(t, handler)
+	res, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("reading the response head: %v", err)
+	}
+	if res.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", res.StatusCode)
+	}
+	return res, conn, reader
+}
+
+// echoes checks that the upgraded stream passes both ways, then closes it and waits for the
+// handler to return.
+func echoes(t *testing.T, conn net.Conn, reader *bufio.Reader, done <-chan struct{}) {
+	t.Helper()
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(reader, got); err != nil || string(got) != "ping" {
+		t.Errorf("echo = %q, %v; want the upgraded stream to pass", got, err)
+	}
+	_ = conn.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the handler did not return")
+	}
+}
+
+func TestTheUpgradeHeadIsFilteredOnTheTakenOverConnection(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		name := map[bool]string{false: "through the buffered writer", true: "onto the connection"}[direct]
+		t.Run(name, func(t *testing.T) {
+			done := make(chan struct{})
+			res, conn, reader := upgrade(t, handlerIn(t, testGameMode, hijacking(t, done, direct, upgradeHead)))
+			want := []string{"game=1; Path=/"}
+			if got := setCookies(res); strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Errorf("Set-Cookie = %q, want %q", got, want)
+			}
+			if got := res.Header.Get("Upgrade"); got != "echo" {
+				t.Errorf("Upgrade = %q, want the game's own", got)
+			}
+			echoes(t, conn, reader, done)
+		})
+	}
+}
+
+func TestAnUpgradeHeadWrittenInPiecesIsFilteredWhole(t *testing.T) {
+	// Split inside a header name and inside the blank line that ends the head, with the first
+	// bytes of the upgraded stream in the same write as the head's end.
+	done := make(chan struct{})
+	res, conn, reader := upgrade(t, handlerIn(t, testGameMode, hijacking(t, done, true,
+		"H",
+		"TTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\nSet-Cook",
+		"ie: planted=1; Domain=.event.example.com\r\nSet-Cookie: game=1\r\n\r",
+		"\nhello",
+	)))
+	if got := setCookies(res); strings.Join(got, "|") != "game=1" {
+		t.Errorf("Set-Cookie = %q, want [game=1]", got)
+	}
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(reader, got); err != nil || string(got) != "hello" {
+		t.Errorf("first stream bytes = %q, %v; want hello", got, err)
+	}
+	echoes(t, conn, reader, done)
+}
+
+func TestAnUpgradeHeadsSetCookieIsJudgedWholeWhateverItsSpelling(t *testing.T) {
+	// A folded line belongs to the field above it (obs-fold), so a Domain on a continuation line
+	// is that Set-Cookie's attribute; a header name is matched in any case.
+	done := make(chan struct{})
+	res, conn, reader := upgrade(t, handlerIn(t, testGameMode, hijacking(t, done, true,
+		"HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n"+
+			"Set-Cookie: planted=1;\r\n Domain=.event.example.com\r\n"+
+			"set-cookie: lower=1; domain=event.example.com\r\n"+
+			"SET-COOKIE: "+testPresessionCookie+"=forged\r\n"+
+			"Set-Cookie: game=1;\r\n\tPath=/\r\n"+
+			"X-Folded: a\r\n b\r\n"+
+			"\r\n",
+	)))
+	if got := setCookies(res); strings.Join(got, "|") != "game=1; Path=/" {
+		t.Errorf("Set-Cookie = %q, want [game=1; Path=/]", got)
+	}
+	if got := res.Header.Get("X-Folded"); got != "a b" {
+		t.Errorf("X-Folded = %q, want the folded field kept", got)
+	}
+	echoes(t, conn, reader, done)
+}
+
+func TestAnUpgradeHeadThatNeverEndsReachesTheClientNotAtAll(t *testing.T) {
+	// Fail closed: a head larger than net/http's own bound on one is never passed on unfiltered.
+	done := make(chan struct{})
+	conn, reader := send(t, handlerIn(t, testGameMode, hijacking(t, done, true,
+		"HTTP/1.1 101 Switching Protocols\r\nSet-Cookie: planted=1; Domain=.event.example.com\r\n",
+		"X-Pad: "+strings.Repeat("a", http.DefaultMaxHeaderBytes)+"\r\n",
+		"\r\n",
+	)))
+	got, err := io.ReadAll(reader)
+	if len(got) != 0 {
+		t.Errorf("the client read %d bytes (%q…), want none", len(got), got[:min(len(got), 80)])
+	}
+	if err != nil {
+		t.Errorf("read: %v, want the connection closed", err)
+	}
+	_ = conn.Close()
+	<-done
+}
+
+func TestHijackIsRefusedWhereTheWriterBelowCannotBeTakenOver(t *testing.T) {
+	var err error
+	serve(t, &recordingNext{respond: func(rw http.ResponseWriter) {
+		_, _, err = http.NewResponseController(rw).Hijack()
+	}}, gamePage())
+	if !errors.Is(err, http.ErrNotSupported) {
+		t.Errorf("Hijack: %v, want http.ErrNotSupported from the writer below", err)
+	}
+}
+
+func TestAHeadThatCannotBeWrittenIsReportedNotSwallowed(t *testing.T) {
+	var err error
+	done := make(chan struct{})
+	conn, _ := send(t, handlerIn(t, testGameMode, http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		defer close(done)
+		hijacked, _, hijackErr := http.NewResponseController(rw).Hijack()
+		if hijackErr != nil {
+			t.Errorf("hijack: %v", hijackErr)
+			return
+		}
+		_ = hijacked.Close()
+		_, err = hijacked.Write([]byte(upgradeHead))
+	})))
+	<-done
+	_ = conn.Close()
+	if err == nil {
+		t.Error("writing the head onto a closed connection reported success")
+	}
+}
+
+func TestAnUpgradeThroughAReverseProxyGetsItsHeadFiltered(t *testing.T) {
+	done := make(chan struct{})
+	backend := httptest.NewServer(hijacking(t, done, false, upgradeHead))
+	t.Cleanup(backend.Close)
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, conn, reader := upgrade(t, handlerIn(t, testGameMode, httputil.NewSingleHostReverseProxy(target)))
+	if got := setCookies(res); strings.Join(got, "|") != "game=1; Path=/" {
+		t.Errorf("Set-Cookie = %q, want [game=1; Path=/]", got)
+	}
+	echoes(t, conn, reader, done)
+}
+
+func TestAStreamThroughAReverseProxyArrivesFilteredAndAtOnce(t *testing.T) {
+	// Server-sent events: the head and the first event reach the client while the game is still
+	// streaming, which only a flush through the filter makes happen.
+	release := make(chan struct{})
+	done := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		defer close(done)
+		rw.Header().Set("Content-Type", "text/event-stream")
+		rw.Header().Add("Set-Cookie", "planted=1; Domain=.event.example.com")
+		rw.Header().Add("Set-Cookie", "game=1")
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write([]byte("data: first\n\n"))
+		_ = http.NewResponseController(rw).Flush()
+		<-release
+	}))
+	t.Cleanup(backend.Close)
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := httptest.NewServer(handlerIn(t, testGameMode, httputil.NewSingleHostReverseProxy(target)))
+	t.Cleanup(front.Close)
+	t.Cleanup(func() { <-done })
+	t.Cleanup(func() { close(release) })
+	client := &http.Client{Timeout: 5 * time.Second}
+	res, err := client.Get(front.URL + "/events")
+	if err != nil {
+		t.Fatalf("the head did not arrive while the game streams: %v", err)
+	}
+	defer res.Body.Close()
+	if got := setCookies(res); strings.Join(got, "|") != "game=1" {
+		t.Errorf("Set-Cookie = %q, want [game=1]", got)
+	}
+	line, err := bufio.NewReader(res.Body).ReadString('\n')
+	if err != nil || line != "data: first\n" {
+		t.Errorf("first event = %q, %v; want it streamed", line, err)
+	}
+}
+
+func TestTheFilterUnwrapsToTheWriterBelow(t *testing.T) {
+	// What the filter does not answer itself, net/http's ResponseController finds below it.
+	var deadline, duplex error
+	server := httptest.NewServer(handlerIn(t, testGameMode, http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		controller := http.NewResponseController(rw)
+		deadline = controller.SetWriteDeadline(time.Now().Add(time.Minute))
+		duplex = controller.EnableFullDuplex()
+		rw.WriteHeader(http.StatusNoContent)
+	})))
+	t.Cleanup(server.Close)
+	res, err := http.Get(server.URL + "/play")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if deadline != nil || duplex != nil {
+		t.Errorf("SetWriteDeadline: %v, EnableFullDuplex: %v; want both to reach the writer below", deadline, duplex)
+	}
+}
+
 // --- Rule 6: the whole /internal/ prefix is refused with 404 before forwarding. ---
 
 func TestInternalPrefixIsRefusedBeforeForwarding(t *testing.T) {
@@ -318,18 +655,33 @@ func TestInternalPrefixIsRefusedBeforeForwarding(t *testing.T) {
 		// Under the prefix as sent, whatever cleaning makes of it: a server that does not clean
 		// sees /internal/ here.
 		"/internal/../status",
+		// A backslash is a slash to a server that reads it as one, sent or decoded.
+		`/\internal/health`,
+		`/internal\health`,
+		`/game\..\internal\status`,
+		"/%5cinternal/health",
+		"/%5Cinternal%5Chealth",
+		"/game%5c..%5cinternal%5cstatus",
+		"/%255cinternal/health",
+		// NUL anywhere in the path, sent encoded, once or repeatedly — under /internal/ or not.
+		"/game/%00",
+		"/status%00.html",
+		"/game/%2500",
+		"/internal%00/health",
 	}
-	for _, target := range targets {
-		t.Run(target, func(t *testing.T) {
-			next := &recordingNext{}
-			res := serve(t, next, httptest.NewRequest(http.MethodGet, target, nil))
-			if res.StatusCode != http.StatusNotFound {
-				t.Errorf("status = %d, want 404", res.StatusCode)
-			}
-			if next.called {
-				t.Error("the request was forwarded")
-			}
-		})
+	for _, mode := range modes {
+		for _, target := range targets {
+			t.Run(mode+" "+target, func(t *testing.T) {
+				next := &recordingNext{}
+				res := serveIn(t, mode, next, httptest.NewRequest(http.MethodGet, target, nil))
+				if res.StatusCode != http.StatusNotFound {
+					t.Errorf("status = %d, want 404", res.StatusCode)
+				}
+				if next.called {
+					t.Error("the request was forwarded")
+				}
+			})
+		}
 	}
 }
 
@@ -391,17 +743,23 @@ func TestPathsOutsideTheInternalPrefixPass(t *testing.T) {
 		"/api/internal/health",
 		"/game/internal/status",
 		"/%69nternals",
+		// A backslash that, read as a slash, still lands outside the prefix.
+		`/game\internal\status`,
+		"/game%5cinternal/status",
+		"/%5cinternals",
 	}
-	for _, target := range targets {
-		t.Run(target, func(t *testing.T) {
-			next := &recordingNext{}
-			res := serve(t, next, httptest.NewRequest(http.MethodGet, target, nil))
-			if !next.called {
-				t.Error("the request was not forwarded")
-			}
-			if res.StatusCode != http.StatusOK {
-				t.Errorf("status = %d, want the next handler's 200", res.StatusCode)
-			}
-		})
+	for _, mode := range modes {
+		for _, target := range targets {
+			t.Run(mode+" "+target, func(t *testing.T) {
+				next := &recordingNext{}
+				res := serveIn(t, mode, next, httptest.NewRequest(http.MethodGet, target, nil))
+				if !next.called {
+					t.Error("the request was not forwarded")
+				}
+				if res.StatusCode != http.StatusOK {
+					t.Errorf("status = %d, want the next handler's 200", res.StatusCode)
+				}
+			})
+		}
 	}
 }

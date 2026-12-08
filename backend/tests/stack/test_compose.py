@@ -22,6 +22,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
+import yaml
+
+from gameframework.services.proxy_config import TRAEFIK_PLUGIN
 
 from .compose_cli import (
     COMPOSE_FILE,
@@ -38,6 +41,7 @@ from .compose_cli import (
 BACKEND_DOCKERFILE = REPO / "backend" / "Dockerfile"
 FRONTEND_DOCKERFILE = REPO / "frontend" / "Dockerfile"
 INGRESS_CONFIG = REPO / "callback-ingress" / "default.conf"
+PLUGIN_DIR = REPO / "deploy" / "traefik-plugin"
 BOTH_FILES = (COMPOSE_FILE, DEV_COMPOSE_FILE)
 
 # ADR-0021, the trust zones, as networks. The API is on no network but these three and on no
@@ -633,9 +637,48 @@ def test_every_pulled_image_is_pinned_by_digest(stack: dict[str, Any]) -> None:
         for name, svc in stack["services"].items()
         if "build" not in svc and svc["image"] not in built
     }
-    assert pulled  # db, traefik and the callback ingress are pulled
+    assert pulled  # db and the callback ingress are pulled; traefik is built, below
     for name, image in pulled.items():
         assert re.search(r"@sha256:[0-9a-f]{64}$", image), name
+
+
+def _plugin_module() -> str:
+    found = re.search(r"^module (\S+)$", (PLUGIN_DIR / "go.mod").read_text(), re.MULTILINE)
+    assert found is not None
+    return found.group(1)
+
+
+def test_the_proxy_is_the_pinned_traefik_with_the_owned_plugin_built_in(
+    stack: dict[str, Any],
+) -> None:
+    # ADR-0008: the plugin ships and is pinned with the stack files that load it. Daniel's ruling
+    # (Task 7 Step 3): a built image, so the Traefik pin lives in the Dockerfile Dependabot tracks,
+    # and the proxy has no volume (the static-configuration test above).
+    build = service(stack, "traefik")["build"]
+    assert Path(build["context"]) == PLUGIN_DIR
+    assert build["target"] == "proxy"
+    dockerfile = (PLUGIN_DIR / "Dockerfile").read_text()
+    bases = {
+        stage: image for image, stage in re.findall(r"^FROM (\S+) AS (\S+)$", dockerfile, re.M)
+    }
+    assert re.fullmatch(r"traefik:v[\d.]+@sha256:[0-9a-f]{64}", bases["proxy"])
+    assert re.fullmatch(r"golang:[\w.-]+@sha256:[0-9a-f]{64}", bases["toolchain"])
+    proxy_stage = dockerfile.split(f"FROM {bases['proxy']} AS proxy", 1)[1]
+    copies = re.findall(r"^COPY (.+) (\S+)$", proxy_stage, re.MULTILINE)
+    assert copies == [("go.mod plugin.go .traefik.yml", f"/plugins-local/src/{_plugin_module()}/")]
+
+
+def test_the_proxy_loads_the_owned_plugin_under_the_name_the_routers_use(
+    stack: dict[str, Any],
+) -> None:
+    # The flag names the module the image carries and the manifest imports, under the name the
+    # rendered middlewares give it; the manifest runs it on Yaegi v2 (Daniel's ruling, Task 7).
+    module = _plugin_module()
+    manifest = yaml.safe_load((PLUGIN_DIR / ".traefik.yml").read_text())
+    assert manifest["import"] == module
+    assert manifest["runtimeVersion"] == "v2"
+    plugins = [f for f in proxy_flags(stack) if f.lower().startswith("--experimental.")]
+    assert plugins == [f"--experimental.localplugins.{TRAEFIK_PLUGIN}.modulename={module}"]
 
 
 def test_the_frontend_is_its_own_nginx(stack: dict[str, Any]) -> None:

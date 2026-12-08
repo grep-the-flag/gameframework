@@ -1,0 +1,16 @@
+# Traefik's manifest of the owned plugin (ADR-0008), loaded as a local plugin from the proxy image
+# this directory's Dockerfile builds.
+#
+# runtimeVersion v2: under Traefik's default runtime, Yaegi v1, the plugin's ResponseWriter loses
+# Flush, so no game could stream through it — a server-sent event stream never even sends its
+# head (M3-Task-Plan.md Task 7, Daniel's ruling). backend/tests/stack/test_traefik_plugin.py proves
+# streaming and WebSocket upgrades live, in the pinned Traefik, under v2.
+displayName: gameframework proxy hygiene
+type: middleware
+import: github.com/grep-the-flag/gameframework/deploy/traefik-plugin
+# The package name, which the import path's last element (traefik-plugin) is not.
+basePkg: traefikplugin
+summary: Strips the framework's cookies from the request, filters Set-Cookie from the response and refuses /internal/ (ADR-0008 rules 2, 5 and 6).
+runtimeVersion: v2
+testData:
+  mode: game

@@ -54,6 +54,8 @@ def _settings(dropin_dir: Path) -> Settings:
         tcp_port_range=(20000, 29999),
         player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
         proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
+        agent_url="http://gf-agent:8000",
+        agent_secret=SecretStr("test-agent-secret-0123456789-abcdef"),
     )
 
 
@@ -75,6 +77,8 @@ def test_dropin_dir_defaults_to_a_subdirectory_of_data_dir(tmp_path: Path) -> No
         tcp_port_range=(20000, 29999),
         player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
         proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
+        agent_url="http://gf-agent:8000",
+        agent_secret=SecretStr("test-agent-secret-0123456789-abcdef"),
     )
 
     assert settings.dropin_dir == tmp_path / "data" / "dropin"
@@ -121,6 +125,8 @@ def test_dropin_dir_override_is_kept_rather_than_replaced(tmp_path: Path) -> Non
         tcp_port_range=(20000, 29999),
         player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
         proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
+        agent_url="http://gf-agent:8000",
+        agent_secret=SecretStr("test-agent-secret-0123456789-abcdef"),
     )
 
     assert settings.dropin_dir == override

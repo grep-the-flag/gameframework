@@ -25,11 +25,7 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.runs import EventRun
 from gameframework.db.models.runtime import MinigameInstance
 from gameframework.main import app
-from gameframework.services.orchestrator import (
-    AgentError,
-    AgentNotConfiguredError,
-    HttpOrchestrator,
-)
+from gameframework.services.orchestrator import AgentError, HttpOrchestrator
 from gameframework.services.orchestrator_models import (
     ContainerState,
     Health,
@@ -469,16 +465,6 @@ def test_the_dependency_is_the_real_client_where_the_agent_is_configured(
     monkeypatch.setenv("GF_AGENT_SECRET", "test-agent-secret-0123456789-abcdef")
 
     assert isinstance(get_orchestrator(Settings()), HttpOrchestrator)  # type: ignore[call-arg]
-
-
-def test_the_dependency_refuses_where_the_agent_is_not_configured(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("GF_AGENT_URL", raising=False)
-    monkeypatch.delenv("GF_AGENT_SECRET", raising=False)
-
-    with pytest.raises(AgentNotConfiguredError):
-        get_orchestrator(Settings())  # type: ignore[call-arg]
 
 
 # ---------------------------------------------------------------------------

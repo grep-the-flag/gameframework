@@ -59,8 +59,8 @@ def named_cookie_values(cookie_header: str, name: str) -> list[str]:
 
 def get_orchestrator(settings: Settings = Depends(get_settings)) -> Orchestrator:
     """The orchestrator agent's client. A route that commands the agent takes it from here, so a
-    test replaces it with `FakeAgent` through `app.dependency_overrides` as it replaces the session.
-    Absent `GF_AGENT_URL`/`GF_AGENT_SECRET` raises `AgentNotConfiguredError` where it is used."""
+    test replaces it with `FakeAgent` through `app.dependency_overrides`, as it replaces the
+    session."""
     return orchestrator_from_settings(settings)
 
 

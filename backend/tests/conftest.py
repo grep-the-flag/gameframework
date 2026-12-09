@@ -74,6 +74,11 @@ os.environ.setdefault("GF_PLAYER_NETWORK_CIDR", "192.0.2.0/24")
 # proxy_secret has no default either (M3 Task 6): the route it guards lists every minigame hostname.
 # A test value of the agent secret's form, never a deployment's.
 os.environ.setdefault("GF_PROXY_SECRET", "test-proxy-secret-0123456789-abcdef")
+# agent_url and agent_secret have no default either (the stack always runs the agent): the backend's
+# client of it is built from them. The secret is a test value of the agent secret's form, never a
+# deployment's.
+os.environ.setdefault("GF_AGENT_URL", "http://gf-agent:8000")
+os.environ.setdefault("GF_AGENT_SECRET", "test-agent-secret-0123456789-abcdef")
 
 import uuid
 from collections.abc import Iterator

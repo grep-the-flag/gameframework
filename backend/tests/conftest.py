@@ -90,6 +90,7 @@ from sqlalchemy import Connection, create_engine, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session
 
+from gameframework.api.deps import get_orchestrator
 from gameframework.config import get_settings
 from gameframework.db.models.authoring import (
     Challenge,
@@ -115,6 +116,8 @@ from gameframework.db.models.runtime import (
 )
 from gameframework.db.session import get_session
 from gameframework.main import app
+
+from .fake_agent import FakeAgent
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
@@ -297,7 +300,14 @@ def _test_client(db_session: Session, client_cls: type[TestClient]) -> Iterator[
     def override_get_session() -> Iterator[Session]:
         yield db_session
 
+    def override_get_orchestrator() -> FakeAgent:
+        # Every image present and the callback ingress running and healthy (FakeAgent's default),
+        # so a test that is not about the runtime sees a runtime with nothing wrong. A test that is
+        # about it overrides this with a strict `FakeAgent` of its own.
+        return FakeAgent(all_images_present=True)
+
     app.dependency_overrides[get_session] = override_get_session
+    app.dependency_overrides[get_orchestrator] = override_get_orchestrator
     try:
         with client_cls(
             app, base_url="https://app.event.example.com", client=("127.0.0.1", 50000)
@@ -305,6 +315,7 @@ def _test_client(db_session: Session, client_cls: type[TestClient]) -> Iterator[
             yield test_client
     finally:
         app.dependency_overrides.pop(get_session, None)
+        app.dependency_overrides.pop(get_orchestrator, None)
 
 
 @pytest.fixture()

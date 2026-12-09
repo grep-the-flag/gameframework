@@ -179,6 +179,14 @@ def test_the_observed_state_reports_each_container_and_the_images_asked(agent: F
     ]
 
 
+def test_every_requested_image_is_present_only_when_the_fake_is_told_so() -> None:
+    ask = QueryObservedStateRequest(instance_ids=None, image_refs=[MAIN_REF])
+    strict = FakeAgent().query_observed_state(ask)
+    permissive = FakeAgent(all_images_present=True).query_observed_state(ask)
+    assert [(i.present, i.digest) for i in strict.images] == [(False, None)]
+    assert [(i.present, i.digest) for i in permissive.images] == [(True, "sha256:" + "a" * 64)]
+
+
 def test_the_observed_state_can_be_narrowed_to_instances(agent: FakeAgent) -> None:
     agent.deploy_instance(deploy())
     agent.deploy_instance(deploy(instance_id=OTHER_INSTANCE_ID))

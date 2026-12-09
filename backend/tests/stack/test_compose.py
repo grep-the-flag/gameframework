@@ -452,6 +452,68 @@ def test_the_proxy_never_calls_home(stack: dict[str, Any]) -> None:
     assert "--global.sendanonymoususage=false" in flags
 
 
+def player_entrypoints(stack: dict[str, Any]) -> set[str]:
+    """The entrypoints a player reaches: those whose port the stack publishes from Traefik. Derived
+    from the ports, so an entrypoint published later is one of them without anyone listing it."""
+    targets = {target for _, _, target in published(stack)["traefik"]}
+    # Lowercase: Traefik reads its flags case-insensitively.
+    return {name.lower() for name, port in proxy_entrypoints(stack).items() if port in targets}
+
+
+# An entrypoint's own strategy, in either spelling: it would override the global default.
+_ENTRYPOINT_ALIAS_STRATEGY = re.compile(
+    r"--entrypoints\.[\w-]+\.http\.(aliasheadersstrategy|underscoreheadersstrategy)=.*",
+    re.IGNORECASE,
+)
+
+
+def test_every_entrypoint_deletes_headers_aliasing_another(stack: dict[str, Any]) -> None:
+    # Task 8 Step 2, ADR-0008 rule 1: forwardAuth's authResponseHeaders and the headers middleware
+    # manage the canonical names only, so X_Team_Id or X.Team.Id would reach a game that reads
+    # headers CGI-style as HTTP_X_TEAM_ID. `delete` drops every request header naming anything but
+    # letters, digits and dashes before routing. Set globally, it "applies to every entry point that
+    # does not set http.aliasHeadersStrategy explicitly and does not use the deprecated
+    # http.underscoreHeadersStrategy" (Traefik v3.8.0, configuration-options.md, global
+    # aliasHeadersStrategy) — so every player entrypoint, published later ones included, and no
+    # entrypoint may set its own.
+    flags = [flag.lower() for flag in proxy_flags(stack)]
+    assert [f for f in flags if f.startswith("--global.aliasheadersstrategy=")] == [
+        "--global.aliasheadersstrategy=delete"
+    ]
+    assert not [f for f in proxy_flags(stack) if _ENTRYPOINT_ALIAS_STRATEGY.fullmatch(f)]
+
+
+@pytest.mark.parametrize("which", ["production", "development"])
+def test_the_proxy_exposes_neither_its_api_nor_a_debug_log(
+    stack: dict[str, Any], dev_stack: dict[str, Any], which: str
+) -> None:
+    # Task 8: the dynamic configuration carries the proxy secret (the headers middleware that sets
+    # it on every forward-auth call), so neither Traefik's API — which serves that configuration
+    # back — nor a log level that writes it may be switched on. The command line is the proxy's
+    # only static source (above), so the flags are the whole of it.
+    flags = [flag.lower() for flag in proxy_flags(stack if which == "production" else dev_stack)]
+    assert not [f for f in flags if f.startswith("--api")]
+    levels = [f.split("=", 1)[1] for f in flags if f.startswith("--log.level=")]
+    assert not {"debug", "trace"} & set(levels)
+
+
+_FORWARDED_TRUST = re.compile(
+    r"--entrypoints\.([\w-]+)\.forwardedheaders\.(trustedips|insecure)=.*", re.IGNORECASE
+)
+
+
+def test_no_player_entrypoint_trusts_a_clients_forwarded_headers(stack: dict[str, Any]) -> None:
+    # Daniel's ruling on trustForwardHeader (Task 8 Step 2): the entrypoint is the first of the two
+    # layers. Trusting no source, it deletes every X-Forwarded-* a client sends and sets
+    # X-Forwarded-Host from the request (pkg/middlewares/forwardedheaders/forwarded_header.go).
+    trusted = {
+        match.group(1).lower()
+        for match in (_FORWARDED_TRUST.fullmatch(flag) for flag in proxy_flags(stack))
+        if match
+    }
+    assert not trusted & player_entrypoints(stack)
+
+
 SECRET_HEADER = "X-Gameframework-Proxy-Secret"
 
 

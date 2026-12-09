@@ -21,6 +21,10 @@ catch-all, after forward-auth — which reads the session cookie the plugin stri
 the `/internal/` refusal alone, on the framework's own routers, where the API's login sets the
 session cookie. The frontend router keeps its `!PathPrefix(/internal/)` matcher beside it.
 
+Daniel's rulings on Task 8 (Step 2) put forwardAuth inside a proxy-secret sandwich — a headers
+middleware setting X-Gameframework-Proxy-Secret before it, one removing it after — and set its
+`trustForwardHeader` to an explicit `false`.
+
 Which router a request reaches is asserted through `_route`, a reading of the rule subset this
 renderer emits under Traefik's selection (the highest priority wins, a router without one takes its
 rule's length). It refuses any other matcher rather than guess at it. The live binding of this
@@ -30,11 +34,12 @@ document to a running Traefik is Task 8's integration suite, not this file's.
 import hmac
 import ipaddress
 import itertools
+import json
 import logging
 import re
 import uuid
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import pytest
@@ -65,6 +70,9 @@ ALLOWLIST = "gf-player-network"
 # challenge.order_num is unique per definition, and a run here may hold several games.
 _ORDER = itertools.count(1)
 FORWARD_AUTH = "gf-forward-auth"
+# Task 8 Step 2: the two headers middlewares around forwardAuth.
+PROXY_SECRET_SET = "gf-proxy-secret-set"
+PROXY_SECRET_REMOVE = "gf-proxy-secret-remove"
 # The owned plugin, by the name compose.yaml's --experimental.localplugins flag loads it under, and
 # its two instances.
 PLUGIN = "gf-hygiene"
@@ -180,16 +188,30 @@ def _tcp_address(config: dict[str, Any], router: str) -> str:
 _TERM = re.compile(r"^(!?)(Host|HostRegexp|PathPrefix)\(`([^`]*)`\)$")
 
 
+def _canonical(host: str) -> str:
+    """The host Traefik v3.8.0 matches on: the port stripped (request_decorator.go:50-64), then
+    trimmed and lowercased (request_decorator.go:39, types.CanonicalDomain in domains.go:56-57).
+    A trailing dot is kept."""
+    name, colon, _ = host.rpartition(":")
+    if colon and ":" not in name:
+        host = name
+    return host.strip().lower()
+
+
 def _matches(rule: str, host: str, path: str) -> bool:
+    canonical = _canonical(host)
     for term in rule.split(" && "):
         found = _TERM.match(term)
         if found is None:
             raise AssertionError(f"_route does not read the matcher {term!r}")
         negated, matcher, value = found.groups()
         if matcher == "Host":
-            hit = host.lower() == value.lower()
+            # The canonical host, or it with one trailing dot (muxer.go:47).
+            hit = canonical in (value.lower(), f"{value.lower()}.")
         elif matcher == "HostRegexp":
-            hit = re.search(value, host) is not None
+            # The regexp against the canonical host as it is, a trailing dot included
+            # (matcher.go:146).
+            hit = re.search(value, canonical) is not None
         else:
             hit = path.startswith(value)
         if hit == bool(negated):
@@ -304,7 +326,8 @@ def test_an_instance_whose_pin_left_the_store_is_skipped_and_named(
     db_session: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
     # Without the manifest there is no port to route to. The host then falls to the catch-all —
-    # refused — and the rest of the run stays routed: one bad instance beside a good one.
+    # the denial for other teams, noop@internal's answer for the entitled one — and the rest of the
+    # run stays routed: one bad instance beside a good one.
     run = _running(db_session)
     missing = _game(db_session, run, hostname="gone.event.example.com", in_store=False)
     present = _game(db_session, run, hostname="ahab.event.example.com")
@@ -385,7 +408,9 @@ def test_a_paused_run_renders_no_tcp_router_and_keeps_its_http_routers(
 
     config = render_traefik_config(db_session, _settings())
 
-    assert set(config["tcp"]["routers"]) == tcp_routers
+    # No TCP router, no tcp section at all (Traefik refuses an empty map, below).
+    assert (set(config["tcp"]["routers"]) if "tcp" in config else set()) == tcp_routers
+    assert ("tcp" in config) is bool(tcp_routers)
     assert _routers_of(config, instance) == [_name(instance)]
 
 
@@ -425,8 +450,63 @@ def test_without_a_running_or_paused_run_no_game_is_routed(db_session: Session) 
     config = render_traefik_config(db_session, _settings())
 
     assert _routers_of(config, instance) == []
-    assert config["tcp"]["routers"] == {}
+    assert "tcp" not in config
     assert set(config["http"]["routers"]) == {"gf-api", "gf-frontend", "gf-catch-all"}
+
+
+def _no_run(db_session: Session) -> None:
+    pass
+
+
+def _run_with(status: RunStatus, *, tcp: bool) -> Callable[[Session], None]:
+    def build(db_session: Session) -> None:
+        instance = _game(
+            db_session, _running(db_session, status), hostname="ahab.event.example.com"
+        )
+        if tcp:
+            make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    return build
+
+
+_SCENARIOS: dict[str, Callable[[Session], None]] = {
+    "no-run": _no_run,
+    "created": _run_with(RunStatus.created, tcp=True),
+    "running-without-tcp": _run_with(RunStatus.running, tcp=False),
+    "running-with-tcp": _run_with(RunStatus.running, tcp=True),
+    "paused": _run_with(RunStatus.paused, tcp=True),
+    "finished": _run_with(RunStatus.finished, tcp=True),
+}
+
+
+def _empty_maps(value: Any, at: str = "") -> list[str]:
+    if isinstance(value, dict):
+        found = [at or "/"] if not value else []
+        for key, item in cast(dict[str, Any], value).items():
+            found += _empty_maps(item, f"{at}/{key}")
+        return found
+    if isinstance(value, list):
+        return [
+            p
+            for i, item in enumerate(cast(list[Any], value))
+            for p in _empty_maps(item, f"{at}/{i}")
+        ]
+    return []
+
+
+@pytest.mark.parametrize("scenario", list(_SCENARIOS))
+def test_no_rendered_document_contains_an_empty_map(db_session: Session, scenario: str) -> None:
+    # Traefik v3.8.0 refuses the whole document over one empty map — "routers cannot be a standalone
+    # element (type map[string]*dynamic.TCPRouter)" — and then serves no route at all, the
+    # catch-all's included (found live, Task 8 Step 3). An empty `tls: {}` is the one exception
+    # Traefik reads as "TLS with the defaults", and it is a router's option, not a map of elements.
+    _SCENARIOS[scenario](db_session)
+
+    config = render_traefik_config(db_session, _settings())
+
+    empty = [at for at in _empty_maps(config) if not at.endswith("/tls")]
+    assert empty == []
+    assert ("tcp" in config) is (scenario == "running-with-tcp")
 
 
 # --- rule 7: the player network on every published router ----------------------------------------
@@ -528,6 +608,36 @@ def test_an_unmatched_host_under_the_event_domain_reaches_the_catch_all(
     assert _route(config, "nosuch.elsewhere.test", "/") is None
 
 
+# Each spelling of a host a client can send, and whether a game's Host router matches it.
+_SPELLINGS: dict[str, tuple[Callable[[str], str], bool]] = {
+    "plain": (lambda host: host, True),
+    "uppercase": (str.upper, True),
+    "port": (lambda host: f"{host}:443", True),
+    "trailing-dot": (lambda host: f"{host}.", True),
+    "all-three": (lambda host: f"{host.upper()}.:8443", True),
+    "two-trailing-dots": (lambda host: f"{host}..", False),
+}
+
+
+@pytest.mark.parametrize("spelling", list(_SPELLINGS))
+def test_the_catch_all_matches_every_spelling_a_game_router_matches(
+    db_session: Session, spelling: str
+) -> None:
+    # Rule 8 across spellings: where a real game's host reaches its router — and answers 403 — an
+    # unknown one-label host spelled the same way must reach the catch-all, not Traefik's own 404.
+    # The model above is Traefik's Host and HostRegexp; this binds the catch-all's pattern to it.
+    spell, game_matches = _SPELLINGS[spelling]
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings())
+
+    known = _route(config, spell("ahab.event.example.com"), "/")
+    unknown = _route(config, spell("nosuch.event.example.com"), "/")
+    assert (known == _name(instance)) is game_matches
+    assert (unknown == "gf-catch-all") is game_matches
+
+
 def test_the_catch_all_answers_through_the_game_routers_own_chain(db_session: Session) -> None:
     # Ruling Q1: the same forwardAuth, in front of noop@internal — the denial by construction.
     run = _running(db_session)
@@ -537,12 +647,20 @@ def test_the_catch_all_answers_through_the_game_routers_own_chain(db_session: Se
 
     catch_all = config["http"]["routers"]["gf-catch-all"]
     game = config["http"]["routers"][_name(instance)]
-    assert game["middlewares"] == [ALLOWLIST, FORWARD_AUTH, GAME_HYGIENE]
+    # Task 8 Step 2: forwardAuth sits inside the proxy-secret sandwich (tested below).
+    assert game["middlewares"] == [
+        ALLOWLIST,
+        PROXY_SECRET_SET,
+        FORWARD_AUTH,
+        PROXY_SECRET_REMOVE,
+        GAME_HYGIENE,
+    ]
     assert catch_all["middlewares"] == game["middlewares"]
     assert catch_all["service"] == "noop@internal"
     assert config["http"]["middlewares"][FORWARD_AUTH] == {
         "forwardAuth": {
             "address": "http://backend:8000/internal/forward-auth",
+            "trustForwardHeader": False,
             "authResponseHeaders": ["X-Team-Id", "X-User-Id"],
         }
     }
@@ -659,6 +777,89 @@ def test_the_proxy_secret_is_not_rendered(monkeypatch: pytest.MonkeyPatch) -> No
     assert SECRET not in str(settings)
 
 
+# --- Task 8 Step 2: forward-auth carries the proxy secret, and nothing after it does -------------
+#
+# Daniel's ruling: Traefik's forwardAuth sends no static header, so every chain carrying it is a
+# headers middleware setting X-Gameframework-Proxy-Secret, forwardAuth (which copies every request
+# header to the auth server), and a headers middleware setting it to "" — which Traefik's headers
+# documentation gives as removing it ("Adding and Removing Headers") — before the plugin and the
+# service. The secret travels in this document only.
+
+
+@pytest.mark.parametrize("secret", [SECRET, OTHER_SECRET])
+def test_every_chain_carrying_forward_auth_sets_the_secret_before_it_and_removes_it_after(
+    db_session: Session, secret: str
+) -> None:
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings(proxy_secret=SecretStr(secret)))
+
+    middlewares = config["http"]["middlewares"]
+    # Two values: the header carries GF_PROXY_SECRET, not a constant that equals it.
+    assert middlewares[PROXY_SECRET_SET] == {
+        "headers": {"customRequestHeaders": {SECRET_HEADER: secret}}
+    }
+    assert middlewares[PROXY_SECRET_REMOVE] == {
+        "headers": {"customRequestHeaders": {SECRET_HEADER: ""}}
+    }
+    chains = {
+        name: router["middlewares"]
+        for name, router in config["http"]["routers"].items()
+        if FORWARD_AUTH in router["middlewares"]
+    }
+    assert set(chains) == {"gf-catch-all", _name(instance)}
+    for name, chain in chains.items():
+        assert chain.count(FORWARD_AUTH) == 1, name
+        at = chain.index(FORWARD_AUTH)
+        assert chain[at - 1 : at + 2] == [PROXY_SECRET_SET, FORWARD_AUTH, PROXY_SECRET_REMOVE], name
+        # Removed before the plugin and the service — the plugin is the chain's last member.
+        assert chain.count(PROXY_SECRET_SET) == chain.count(PROXY_SECRET_REMOVE) == 1, name
+        assert chain[-1] == GAME_HYGIENE, name
+
+
+def test_no_router_without_forward_auth_carries_the_proxy_secret(db_session: Session) -> None:
+    # The framework's routers reach the API and the frontend: setting the header there would hand
+    # the secret to every /api/v1 request and to nginx.
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    config = render_traefik_config(db_session, _settings())
+
+    for name, router in config["http"]["routers"].items():
+        if FORWARD_AUTH not in router["middlewares"]:
+            assert PROXY_SECRET_SET not in router["middlewares"], name
+    assert {"gf-api", "gf-frontend"} <= {
+        name
+        for name, router in config["http"]["routers"].items()
+        if FORWARD_AUTH not in router["middlewares"]
+    }
+    assert PROXY_SECRET_SET not in config["tcp"]["middlewares"]
+
+
+@pytest.mark.parametrize("secret", [SECRET, OTHER_SECRET])
+def test_the_proxy_secret_appears_in_the_document_once(db_session: Session, secret: str) -> None:
+    # In the one headers middleware that sets it — not in an address, a router or a service.
+    run = _running(db_session)
+    _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings(proxy_secret=SecretStr(secret)))
+
+    assert json.dumps(config).count(secret) == 1
+
+
+def test_forward_auth_is_told_explicitly_to_trust_no_forwarded_header(db_session: Session) -> None:
+    # Daniel's ruling: authorization is decided for exactly the host Traefik routed on. With
+    # `false`, Traefik v3.8.0's forwardAuth deletes every inbound X-Forwarded-* from the auth
+    # request and sets X-Forwarded-Host from the request's Host (pkg/middlewares/auth/forward.go,
+    # writeHeader); unset takes the deprecated legacy path and logs a warning at every start. `is`,
+    # not `==`: 0 is not the documented value.
+    config = render_traefik_config(db_session, _settings())
+
+    assert config["http"]["middlewares"][FORWARD_AUTH]["forwardAuth"]["trustForwardHeader"] is False
+
+
 # --- Step 3: frontend_origin is an origin --------------------------------------------------------
 
 
@@ -711,6 +912,58 @@ def test_a_frontend_origin_that_is_not_an_origin_is_refused_at_startup(
     assert [error["loc"] for error in excinfo.value.errors()] == [("frontend_origin",)]
 
 
+# --- event_domain is a lowercase DNS name (Task 8) --------------------------------------------
+
+
+@pytest.mark.parametrize("domain", ["event.example.com", "ctf-2026.example.org", "a1.b-2.c3"])
+def test_a_lowercase_dns_name_is_accepted_as_the_event_domain(
+    monkeypatch: pytest.MonkeyPatch, domain: str
+) -> None:
+    monkeypatch.setenv("GF_EVENT_DOMAIN", domain)
+    assert Settings().event_domain == domain  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "",
+        "Event.example.com",
+        "EVENT.EXAMPLE.COM",
+        ".event.example.com",
+        "event.example.com.",
+        "event..example.com",
+        "ev_ent.example.com",
+        " event.example.com",
+        "event.example.com:443",
+        "*.event.example.com",
+        "événement.example.com",
+    ],
+    ids=[
+        "blank",
+        "uppercase-label",
+        "all-uppercase",
+        "leading-dot",
+        "trailing-dot",
+        "empty-label",
+        "underscore",
+        "whitespace",
+        "port",
+        "wildcard",
+        "non-ascii",
+    ],
+)
+def test_an_event_domain_that_is_not_a_lowercase_dns_name_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, domain: str
+) -> None:
+    # Daniel's ruling (Task 8): instance hostnames are `<label>.<event_domain>` as stored, and
+    # forward-auth compares the lowercased host Traefik routed — a mixed-case domain would deny
+    # every team. Labels of [a-z0-9-], no leading or trailing dot; each refusal its own case.
+    monkeypatch.setenv("GF_EVENT_DOMAIN", domain)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("event_domain",)]
+
+
 # --- Step 3: GET /internal/traefik-config --------------------------------------------------------
 
 
@@ -754,11 +1007,12 @@ _REFUSED_GET = [
     ("GET", SECRET + "x"),
     ("GET", SECRET.upper()),
 ]
-# Daniel's Step 3 fold: any other method answers the same 404, with the secret or without it.
+# Daniel's Step 3 fold: any other method answers the same 404, with the secret or without it —
+# every method, not a list of them: three routing alone would answer 405 for, which would tell a
+# caller the route exists (Task 8, as forward-auth).
+_METHODS = ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "FOO")
 _OTHER_METHODS = [
-    (method, presented)
-    for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
-    for presented in (None, OTHER_SECRET, SECRET)
+    (method, presented) for method in _METHODS for presented in (None, OTHER_SECRET, SECRET)
 ]
 
 
@@ -772,11 +1026,7 @@ _OTHER_METHODS = [
         "GET-prefix",
         "GET-extended",
         "GET-case",
-        *(
-            f"{method}-{label}"
-            for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
-            for label in ("missing", "wrong", "right")
-        ),
+        *(f"{method}-{label}" for method in _METHODS for label in ("missing", "wrong", "right")),
     ],
 )
 def test_a_poll_without_the_secret_is_answered_as_an_unserved_path(

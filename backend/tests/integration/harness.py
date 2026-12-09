@@ -16,7 +16,12 @@ Around the stack, three things it does not hold:
   §3.5), and that is the path a catalog image takes;
 - a client on the control plane, which calls the agent the way the backend and the worker do —
   with the shared secret, at the agent's fixed address;
-- whatever a test puts on an instance's networks, which the test removes again.
+- whatever a test puts on an instance's networks, which the test removes again;
+- for the proxy-hygiene suite (Task 8 Step 3), a network whose subnet is GF_PLAYER_NETWORK_CIDR,
+  the proxy attached to it and a client on it — the players' side of the edge — and the event
+  state a request through the edge is decided on, seeded straight into the database through the
+  backend image (`seed_event`). That seed stands in for the start job and provisioning (Tasks 10
+  and 12), which do not exist yet: once they do, the state is theirs to produce.
 
 Compose 2.24 or later is required (Daniel's ruling, Task 5 Step 4); an older one fails the harness
 rather than skipping it.
@@ -58,6 +63,10 @@ CLIENT_IMAGE = (
 # endpoints answer on, the management port.
 PAIR_WEB = {"main": "pair-web/main", "companion": "pair-web/companion"}
 MANAGEMENT_PORT = 8080
+# The single-container web fixture of Task 7 (fixtures/minigames/streaming-web/), on 8000, whose
+# /headers path answers every request header it received.
+STREAMING_WEB = "streaming-web"
+STREAMING_WEB_PORT = 8000
 
 
 def docker(
@@ -180,6 +189,7 @@ def production_stack() -> Generator[Stack]:
         images.update(
             {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
         )
+        images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -265,3 +275,536 @@ def scan(container: str, hosts: list[str]) -> list[tuple[str, int]]:
         input=SCAN, capture_output=True, text=True, check=True, timeout=900,
     )  # fmt: skip
     return [(host, port) for host, port in json.loads(result.stdout)]
+
+
+def streaming_web_body(
+    images: dict[str, str], instance_id: str, run_id: str, minigame_id: str
+) -> dict[str, Any]:
+    """A deploy of the single-container web fixture as the worker sends it, under the instance id
+    the seeded `minigame_instance` row carries — the id the proxy configuration names its upstream
+    by (gf-<id>-main): the main container publishes its page; no companion, no callback."""
+    return {
+        "instance_id": instance_id,
+        "run_id": run_id,
+        "minigame_id": minigame_id,
+        "callback": None,
+        "main": {
+            "image": images[STREAMING_WEB],
+            "alias": None,
+            "publishes": True,
+            "resources": {"cpu": "0.5", "memory": "128M", "pids": 64},
+        },
+        "companion": None,
+        "credentials": {"management_token": secrets.token_urlsafe(32), "peer_token": None},
+    }
+
+
+# --- Task 8 Step 3: the event state, seeded through the backend image -------------------------
+
+# Stands in for the start job and provisioning (Tasks 10 and 12), which do not exist yet: the
+# rows they will leave behind, written directly. Run inside the backend container as
+# `python - <event domain>`, so the sessions are signed with the installation's own key and the
+# rows land in the stack's own database. One running run of three games: `ahab` and `moby`, whose
+# pinned artifacts are in the local store (so their routers are rendered), and `gone`, whose
+# artifact is not (so its router is skipped and its host falls to the catch-all). Team A has ahab
+# active, team B has gone active, team C has nothing active, team D has moby active; player E, with
+# nothing active, is the other user whose session a game's page plants. Player A also gets a
+# password, for the browser's real login. Prints the ids, hostnames, session tokens and that
+# login as JSON.
+SEED = """\
+import json, sys, uuid
+
+from gameframework.config import get_settings
+from gameframework.db.models.authoring import (
+    Challenge, DefinitionStatus, EventDefinition, ScoringMode, UnlockMode,
+)
+from gameframework.db.models.identity import Role, User
+from gameframework.db.models.infrastructure import ArtifactType, InstalledArtifact
+from gameframework.db.models.play import TeamChallenge, TeamChallengeState
+from gameframework.db.models.runs import EventParticipation, EventRun, ExportState, RunStatus, Team
+from gameframework.db.models.runtime import InstanceHealth, MinigameInstance, SolveMode
+from gameframework.db.session import get_engine
+from gameframework.services.passwords import hash_password
+from gameframework.services.sessions import issue_session
+from sqlalchemy.orm import Session
+
+domain = sys.argv[1]
+settings = get_settings()
+DIGEST = {g: "sha256:" + c * 64 for g, c in (("ahab", "a"), ("gone", "b"), ("moby", "c"))}
+PASSWORD = "correct horse battery staple"
+
+with Session(get_engine()) as db:
+    definition = EventDefinition(
+        slug="hygiene", source_version="1.0.0", name={"en": "Hygiene"}, story={"en": "Story"},
+        status=DefinitionStatus.draft, revision=1, unlock_mode=UnlockMode.manual,
+        scoring_mode=ScoringMode.casual, language_default="en", contract_version=">=0.1,<1.0",
+        gamemaster_enabled=False, privacy_notice_md="notice",
+    )
+    db.add(definition)
+    db.flush()
+    run = EventRun(
+        event_definition_id=definition.id, definition_revision=1, status=RunStatus.running,
+        unlock_mode=UnlockMode.manual, scoring_mode=ScoringMode.casual,
+        participation_mode="teams", gamemaster_enabled=False, language_default="en",
+        grace_period_days=7, export_state=ExportState.pending,
+    )
+    db.add(run)
+    db.flush()
+    challenges, instances = {}, {}
+    for order, game in enumerate(("ahab", "gone", "moby"), start=1):
+        challenges[game] = Challenge(
+            event_definition_id=definition.id, slug=game, order_num=order,
+            title={"en": game}, text={"en": game}, minigame_id=game,
+            minigame_version_range=">=1.0,<2.0", minigame_version="1.0.0",
+            minigame_image_digest=DIGEST[game], minigame_host_label=game, points=10,
+            hint_cost=1, hint_cap=10,
+        )
+        instances[game] = MinigameInstance(
+            id=uuid.uuid4(), event_run_id=run.id, minigame_id=game, solve_mode=SolveMode.flag,
+            image_ref=f"registry/{game}:1.0.0", image_digest=DIGEST[game],
+            health=InstanceHealth.unknown, hostname=f"{game}.{domain}",
+        )
+    db.add_all([*challenges.values(), *instances.values()])
+    # gone's pin is not in the local store.
+    for game in ("ahab", "moby"):
+        db.add(InstalledArtifact(
+            type=ArtifactType.minigame, artifact_id=game, version="1.0.0", verified=False,
+            image_digest=DIGEST[game],
+            manifest={
+                "schema_version": 1, "contract": ">=0.1,<1.0", "id": game, "version": "1.0.0",
+                "name": {"en": game}, "description": {"en": game},
+                "image": f"ghcr.io/org/{game}", "http": {"port": 8000}, "solve_mode": "callback",
+                "rewards": {}, "resources": {"cpu": "0.5", "memory": "512M"},
+            },
+        ))
+    db.flush()
+    active = {"a": "ahab", "b": "gone", "c": None, "d": "moby", "e": None}
+    out = {
+        "run_id": str(run.id),
+        "instances": {game: str(row.id) for game, row in instances.items()},
+        "hosts": {game: row.hostname for game, row in instances.items()},
+        "players": {},
+    }
+    for label, game in active.items():
+        user = User(
+            username=f"player-{label}-{uuid.uuid4().hex[:8]}",
+            password_hash=hash_password(PASSWORD) if label == "a" else "hash",
+            role=Role.player, is_active=True, must_change_password=False,
+            preferred_language="en",
+        )
+        db.add(user)
+        db.flush()
+        team = Team(
+            event_run_id=run.id, name=f"Team {label}", handle=f"team-{label}",
+            captain_user_id=user.id,
+        )
+        db.add(team)
+        db.flush()
+        db.add(EventParticipation(
+            user_id=user.id, event_run_id=run.id, handle=f"p-{label}", team_id=team.id,
+        ))
+        for name, challenge in challenges.items():
+            state = TeamChallengeState.active if name == game else TeamChallengeState.startable
+            db.add(TeamChallenge(
+                team_id=team.id, challenge_id=challenge.id, state=state, provision_attempts=0,
+            ))
+        db.commit()
+        token, _ = issue_session(db, user, settings)
+        out["players"][label] = {
+            "user": str(user.id), "team": str(team.id), "token": token,
+            "username": user.username,
+        }
+    out["password"] = PASSWORD
+    print(json.dumps(out))
+"""
+
+# Sets the seeded run's status, as the pause and resume actions will (Task 10 and later). Run
+# inside the backend container as `python - <run id> <status>`.
+SET_RUN_STATUS = """\
+import sys, uuid
+
+from gameframework.db.models.runs import EventRun, RunStatus
+from gameframework.db.session import get_engine
+from sqlalchemy.orm import Session
+
+with Session(get_engine()) as db:
+    run = db.get(EventRun, uuid.UUID(sys.argv[1]))
+    run.status = RunStatus(sys.argv[2])
+    db.commit()
+"""
+
+
+def in_backend(stack: Stack, script: str, *args: str) -> str:
+    """Run `script` with the backend image's Python inside the stack's backend container."""
+    return subprocess.run(
+        ["docker", "exec", "--interactive", stack.container("backend"), "python", "-", *args],
+        input=script, capture_output=True, text=True, check=True, timeout=120,
+    ).stdout  # fmt: skip
+
+
+def seed_event(stack: Stack) -> dict[str, Any]:
+    return json.loads(in_backend(stack, SEED, REQUIRED["GF_EVENT_DOMAIN"]))
+
+
+def set_run_status(stack: Stack, run_id: str, status: str) -> None:
+    in_backend(stack, SET_RUN_STATUS, run_id, status)
+
+
+# --- Task 8 Step 3: a player's client, on the player network ----------------------------------
+
+# Sends each request it is given, as given, over TLS to the proxy's websecure entrypoint, and
+# prints every response: status, every header in order, the body. Run as `python - <proxy address>`
+# with the requests as JSON on stdin: [{"method", "host", "path", "headers": [[name, value]]}]. The
+# Host header is the request's `host`, verbatim — a spelling the client chose, never normalized.
+# No SNI: the address is an IP, and every router uses the default TLS options.
+REQUEST = """\
+import base64, http.client, json, ssl, sys
+
+context = ssl.create_default_context()
+context.check_hostname = False
+context.verify_mode = ssl.CERT_NONE
+answers = []
+for request in json.load(sys.stdin):
+    connection = http.client.HTTPSConnection(sys.argv[1], 443, context=context, timeout=30)
+    connection.putrequest(
+        request["method"], request["path"], skip_host=True, skip_accept_encoding=True
+    )
+    connection.putheader("Host", request["host"])
+    for name, value in request["headers"]:
+        connection.putheader(name, value)
+    connection.putheader("Connection", "close")
+    connection.endheaders()
+    response = connection.getresponse()
+    body = response.read()
+    answers.append({
+        "status": response.status,
+        "headers": [[name, value] for name, value in response.getheaders()],
+        "body": base64.b64encode(body).decode(),
+    })
+    connection.close()
+print(json.dumps(answers))
+"""
+
+
+@dataclass
+class Player:
+    """A client on a network whose subnet is GF_PLAYER_NETWORK_CIDR, which the proxy is attached
+    to: the source address every published route's allowlist accepts (ADR-0008 rule 7)."""
+
+    container: str
+    proxy_address: str
+    network: str
+
+    def send(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result = subprocess.run(
+            ["docker", "exec", "--interactive", self.container, "python", "-c", REQUEST,
+             self.proxy_address],
+            input=json.dumps(requests), capture_output=True, text=True, check=True, timeout=600,
+        )  # fmt: skip
+        return json.loads(result.stdout)
+
+
+@contextmanager
+def player_network(stack: Stack) -> Generator[Player]:
+    network = f"{stack.project}-players"
+    client = f"{stack.project}-player"
+    proxy = stack.container("traefik")
+    try:
+        docker("network", "create", "--subnet", REQUIRED["GF_PLAYER_NETWORK_CIDR"], network)
+        docker("network", "connect", network, proxy)
+        docker(
+            "run", "--detach", "--name", client, "--network", network,
+            "--entrypoint", "sleep", PYTHON_IMAGE, "7200",
+        )  # fmt: skip
+        attached = stack.inspect(proxy)["NetworkSettings"]["Networks"][network]
+        yield Player(client, attached["IPAddress"], network)
+    finally:
+        docker("rm", "--force", client, check=False)
+        docker("network", "disconnect", "--force", network, proxy, check=False)
+        docker("network", "rm", network, check=False)
+
+
+# --- Task 8 Step 3: what Traefik made of the backend's configuration ---------------------------
+
+# The line Traefik v3.8.0 logs when it refuses a polled document; it then keeps the last one it
+# accepted, so a refusal shows here and not in what the edge answers.
+DECODE_ERROR = "cannot decode configuration data"
+POLL = '"GET /internal/traefik-config HTTP/1.1" 200'
+
+
+def proxy_log(stack: Stack) -> str:
+    logs = docker("logs", stack.container("traefik"))
+    return logs.stdout + logs.stderr
+
+
+def polls(stack: Stack) -> int:
+    """How many configuration polls the backend has answered: its access log's count."""
+    logs = docker("logs", stack.container("backend"))
+    return (logs.stdout + logs.stderr).count(POLL)
+
+
+def await_poll(stack: Stack, after: int) -> None:
+    """Until Traefik has polled the backend at least twice more than `after` — so a document
+    rendered before the first of them has been fetched whole by the second."""
+    deadline = time.monotonic() + 60
+    while polls(stack) < after + 2:
+        assert time.monotonic() < deadline, "Traefik stopped polling the backend"
+        time.sleep(1)
+
+
+def send_from(container: str, proxy_address: str, requests: list[dict[str, Any]]) -> list[Any]:
+    """The REQUEST client run inside any container that has Python — a deployed game's included —
+    against the proxy at `proxy_address` on a network that container shares with it."""
+    result = subprocess.run(
+        ["docker", "exec", "--interactive", container, "python", "-c", REQUEST, proxy_address],
+        input=json.dumps(requests), capture_output=True, text=True, check=True, timeout=600,
+    )  # fmt: skip
+    return json.loads(result.stdout)
+
+
+# --- Task 8 Step 3: a real browser, for the client-side half of cookie planting -----------------
+
+# Headless Chromium as Playwright ships it, by digest (Daniel's ruling, Task 8 Step 3): the image
+# carries the browser builds and Python, not the playwright package, so the harness drives the
+# browser over the DevTools protocol from a stdlib-only script. The script runs inside the browser
+# container, whose debugging port listens on the container's own loopback and is never published.
+BROWSER_IMAGE = (
+    "mcr.microsoft.com/playwright/python@sha256:"
+    "480ed4660a817474a498c4d4f8cd58871a6d4354e57aa048d8ed53c3f2cc17f6"
+)
+
+# Run as `python3 - <config as JSON>`. Every host resolves to the proxy's address on the player
+# network; the proxy's default certificate is accepted. Each step is a navigation to a page of an
+# origin and a same-origin fetch with credentials from it, so every status is read through the
+# browser's own cookie jar. Every wait is bounded: a browser that cannot be driven raises, and the
+# script exits non-zero. Prints one observation record per case as JSON.
+BROWSER = r"""
+import base64, glob, json, os, socket, struct, subprocess, sys, time, urllib.request
+
+config = json.loads(sys.argv[1])
+TIMEOUT = 30
+PORT = 9222
+chrome = glob.glob(
+    "/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell"
+)
+assert len(chrome) == 1, chrome
+browser = subprocess.Popen(
+    [chrome[0], "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+     f"--remote-debugging-port={PORT}", "--remote-debugging-address=127.0.0.1",
+     "--user-data-dir=/tmp/profile", "--ignore-certificate-errors",
+     f"--host-resolver-rules=MAP * {config['proxy']}", "about:blank"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+
+
+def until(what, check):
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        try:
+            value = check()
+            if value:
+                return value
+        except OSError:
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"timed out waiting for {what}")
+        time.sleep(0.2)
+
+
+def http(method, path):
+    request = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", method=method)
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.loads(response.read())
+
+
+class DevTools:
+    # RFC 6455 client framing, enough for the DevTools protocol: masked text frames out, text and
+    # continuation frames in.
+    def __init__(self, url):
+        host_port, _, path = url.removeprefix("ws://").partition("/")
+        host, _, port = host_port.partition(":")
+        self.sock = socket.create_connection((host, int(port)), timeout=TIMEOUT)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(
+            f"GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            .encode()
+        )
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(1)
+            if not chunk:
+                raise ConnectionError("the DevTools handshake closed")
+            head += chunk
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise ConnectionError(head)
+        self.next_id = 0
+        self.events = []
+
+    def exactly(self, size):
+        data = b""
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError("the DevTools connection closed")
+            data += chunk
+        return data
+
+    def receive(self):
+        message = b""
+        while True:
+            first, second = self.exactly(2)
+            length = second & 0x7F
+            if length == 126:
+                (length,) = struct.unpack(">H", self.exactly(2))
+            elif length == 127:
+                (length,) = struct.unpack(">Q", self.exactly(8))
+            message += self.exactly(length)
+            if first & 0x80:
+                return json.loads(message)
+
+    def send(self, payload):
+        data = json.dumps(payload).encode()
+        mask = os.urandom(4)
+        if len(data) < 126:
+            head = struct.pack(">BB", 0x81, 0x80 | len(data))
+        elif len(data) < 1 << 16:
+            head = struct.pack(">BBH", 0x81, 0x80 | 126, len(data))
+        else:
+            head = struct.pack(">BBQ", 0x81, 0x80 | 127, len(data))
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def call(self, method, **params):
+        self.next_id += 1
+        self.send({"id": self.next_id, "method": method, "params": params})
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            message = self.receive()
+            if message.get("id") == self.next_id:
+                if "error" in message:
+                    raise RuntimeError(f"{method}: {message['error']}")
+                return message["result"]
+            self.events.append(message)
+        raise TimeoutError(method)
+
+    def navigate(self, url):
+        self.events.clear()
+        result = self.call("Page.navigate", url=url)
+        if result.get("errorText"):
+            raise RuntimeError(f"{url}: {result['errorText']}")
+        deadline = time.monotonic() + TIMEOUT
+        while not any(e.get("method") == "Page.loadEventFired" for e in self.events):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"load of {url}")
+            self.events.append(self.receive())
+
+    def fetch(self, path, method="GET", headers=None, body=None):
+        options = {"method": method, "credentials": "include", "headers": headers or {}}
+        if body is not None:
+            options["body"] = json.dumps(body)
+        expression = (
+            f"fetch({json.dumps(path)}, {json.dumps(options)}).then(async r => ({{"
+            "status: r.status, body: await r.text(), headers: [...r.headers.entries()]}))"
+        )
+        result = self.call(
+            "Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True
+        )
+        if "exceptionDetails" in result:
+            raise RuntimeError(f"fetch {path}: {result['exceptionDetails']}")
+        return result["result"]["value"]
+
+    def jar(self):
+        cookies = self.call("Network.getAllCookies")["cookies"]
+        return [
+            {key: c[key] for key in ("name", "value", "domain", "path", "httpOnly")}
+            for c in cookies if c["name"] == "__Secure-gf_session"
+        ]
+
+
+try:
+    version = until("the DevTools endpoint", lambda: http("GET", "/json/version"))
+    target = http("PUT", "/json/new?about:blank")
+    tools = DevTools(target["webSocketDebuggerUrl"])
+    tools.call("Page.enable")
+    tools.call("Network.enable")
+    framework, game = f"https://{config['framework']}", f"https://{config['game']}"
+    records = []
+    for case, path in config["cases"].items():
+        tools.call("Network.clearBrowserCookies")
+        record = {"case": case, "browser": version.get("Browser")}
+        probe = path.rstrip("/") + "/probe"
+        # Login through the real route, from a page of the framework's origin.
+        tools.navigate(f"{framework}/")
+        csrf = tools.fetch("/api/v1/auth/csrf")
+        token = json.loads(csrf["body"])["csrf_token"]
+        record["login"] = tools.fetch(
+            "/api/v1/auth/login", "POST",
+            {"Content-Type": "application/json", "X-CSRF-Token": token},
+            {"username": config["username"], "password": config["password"]},
+        )
+        # The positive control: the same calls as the logged-in player.
+        record["control_api"] = tools.fetch("/api/v1/auth/session")
+        tools.navigate(f"{game}/")
+        record["control_game"] = tools.fetch(probe)
+        # The game's page plants the other user's session for the parent domain.
+        tools.navigate(f"{game}/plant?value={config['planted']}&path={path}")
+        record["jar_after_plant"] = tools.jar()
+        record["game_after"] = tools.fetch(probe)
+        tools.navigate(f"{framework}/")
+        record["api_first"] = tools.fetch("/api/v1/auth/session")
+        record["jar_after_first"] = tools.jar()
+        record["api_second"] = tools.fetch("/api/v1/auth/session")
+        record["jar_after_second"] = tools.jar()
+        records.append(record)
+    print(json.dumps(records))
+finally:
+    browser.kill()
+"""
+
+
+def browse(network: str, config: dict[str, Any]) -> list[dict[str, Any]]:
+    """The BROWSER script, in a throwaway container of BROWSER_IMAGE on `network`."""
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--interactive", "--network", network, "--shm-size", "256m",
+         "--entrypoint", "python3", BROWSER_IMAGE, "-", json.dumps(config)],
+        input=BROWSER, capture_output=True, text=True, timeout=600,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr[-4000:]
+    return json.loads(result.stdout)
+
+
+# --- Task 8 Step 4: forward-auth's cost --------------------------------------------------------
+
+# Run as `python - <secret> <cookie> <host> <warm-up> <calls>` in a container on the edge network:
+# `GET /internal/forward-auth` exactly as Traefik's forwardAuth sends it — the proxy secret, the
+# client's Cookie header, X-Forwarded-Host — over one kept-alive connection, sequentially. Prints
+# every timed call's wall time in seconds; a warm-up of untimed calls comes first.
+FORWARD_AUTH_TIMING = """\
+import http.client, json, sys, time
+
+secret, cookie, host, warm, calls = sys.argv[1:4] + [int(n) for n in sys.argv[4:6]]
+headers = {"X-Gameframework-Proxy-Secret": secret, "Cookie": cookie, "X-Forwarded-Host": host}
+connection = http.client.HTTPConnection("backend", 8000, timeout=10)
+timings = []
+for index in range(warm + calls):
+    started = time.perf_counter()
+    connection.request("GET", "/internal/forward-auth", headers=headers)
+    response = connection.getresponse()
+    response.read()
+    elapsed = time.perf_counter() - started
+    assert response.status == 200, response.status
+    if index >= warm:
+        timings.append(elapsed)
+print(json.dumps(timings))
+"""
+
+
+def time_forward_auth(stack: Stack, cookie: str, host: str, warm: int, calls: int) -> list[float]:
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--interactive", "--network", f"{stack.project}_edge",
+         "--entrypoint", "python", PYTHON_IMAGE, "-", REQUIRED["GF_PROXY_SECRET"], cookie, host,
+         str(warm), str(calls)],
+        input=FORWARD_AUTH_TIMING, capture_output=True, text=True, timeout=900,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr[-4000:]
+    return json.loads(result.stdout)

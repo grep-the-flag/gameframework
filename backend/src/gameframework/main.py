@@ -18,6 +18,7 @@ from gameframework.api.errors import (
     request_validation_handler,
 )
 from gameframework.api.event import router as event_router
+from gameframework.api.forward_auth import router as forward_auth_router
 from gameframework.api.health import router as health_router
 from gameframework.api.info import router as info_router
 from gameframework.api.jobs import router as jobs_router
@@ -86,6 +87,7 @@ def create_app() -> FastAPI:
     app.include_router(jobs_router, prefix="/api/v1")
     # Outside /api/v1 (api-surface.md §2.3): Traefik's alone, under the /internal/ prefix.
     app.include_router(proxy_router)
+    app.include_router(forward_auth_router)
     return app
 
 

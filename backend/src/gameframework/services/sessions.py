@@ -52,6 +52,31 @@ def cookie_domain(settings: Settings) -> str:
     return "." + settings.cookie_domain.lstrip(".")
 
 
+# ADR-0007, more than one session cookie (Daniel's ruling, M3 Task 8 Step 3): how many presented
+# values are examined at most. Beyond it the request is refused without examining any.
+SESSION_COOKIES_EXAMINED = 8
+
+
+def revoke_presented_sessions(db: DbSession, values: list[str], settings: Settings) -> None:
+    """A request carrying more than one session cookie is refused, and every presented session
+    that verifies — signature and `exp` valid, `sid` row present — is revoked, so a value planted
+    beside the player's own cannot become the browser's only session once the server's own cookie
+    is expired (Daniel's ruling, M3 Task 8 Step 3). A value that does not verify is ignored: it
+    proves nothing about the `sid` it names. More than `SESSION_COOKIES_EXAMINED` values are not
+    examined at all."""
+    if len(values) > SESSION_COOKIES_EXAMINED:
+        return
+    for value in values:
+        try:
+            claims = decode_token(value, settings)
+        except InvalidSessionToken:
+            continue
+        session_row = db.get(SessionModel, uuid.UUID(str(claims["sid"])))
+        if session_row is not None:
+            db.delete(session_row)
+    db.commit()
+
+
 def _claims(user: User, session_row: SessionModel, expires_at: datetime) -> dict[str, object]:
     return {
         "sub": str(user.id),

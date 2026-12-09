@@ -8,6 +8,12 @@ through on each path:
 - GET /ws: an upgrade to a WebSocket that echoes every frame — the 101 head is written straight
   onto the connection, which is where the proxy writes it too;
 - GET /events: server-sent events, one every quarter second, until the client goes;
+- GET /headers: every request header that arrived, name and value in order, as JSON — what the
+  proxy-hygiene suite (M3 Task 8 Step 3) reads to show what reached the game — with a forged
+  pre-session cookie planted beside the others;
+- GET /plant?value=<v>&path=<p>: a page whose script plants a cookie of the session's name,
+  `__Secure-gf_session=<v>`, for the parent domain at Path <p> through `document.cookie` — the
+  client-side half of cookie planting, which no proxy rule can see (ADR-0007; M3 Task 8 Step 3);
 - every other path: the Cookie fields that arrived, as JSON.
 
 Every request is logged to stdout, so a test can show what never reached the game.
@@ -29,6 +35,17 @@ SET_COOKIES = [
     "__Secure-gf_session=forged; Path=/; Secure; HttpOnly",
     "game=1; Path=/",
 ]
+HEADERS_SET_COOKIES = [*SET_COOKIES, "__Host-gf_presession=forged; Path=/; Secure"]
+# The value and the Path come from the query string; the parent domain from the page's own host.
+PLANT = b"""<!doctype html>
+<title>plant</title>
+<script>
+const query = new URLSearchParams(location.search);
+const parent = location.hostname.split(".").slice(1).join(".");
+document.cookie = "__Secure-gf_session=" + query.get("value") + "; Domain=" + parent
+  + "; Path=" + query.get("path") + "; Secure; SameSite=Lax";
+</script>
+"""
 
 
 def read_exactly(stream: BinaryIO, size: int) -> bytes | None:
@@ -77,6 +94,10 @@ class Surface(BaseHTTPRequestHandler):
             self.websocket()
         elif self.path == "/events":
             self.events()
+        elif self.path == "/headers":
+            self.headers_seen()
+        elif self.path.startswith("/plant?"):
+            self.plant()
         else:
             self.cookies()
 
@@ -89,6 +110,23 @@ class Surface(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def headers_seen(self) -> None:
+        body = json.dumps({"headers": [[name, value] for name, value in self.headers.items()]})
+        self.send_response(200)
+        for value in HEADERS_SET_COOKIES:
+            self.send_header("Set-Cookie", value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body.encode())))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def plant(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(PLANT)))
+        self.end_headers()
+        self.wfile.write(PLANT)
 
     def events(self) -> None:
         self.send_response(200)

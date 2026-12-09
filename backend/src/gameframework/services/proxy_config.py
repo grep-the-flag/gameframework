@@ -10,9 +10,11 @@ every entrypoint, the ping's included:
   else to the frontend, and `/internal/` to nothing at all;
 - one HTTP router per instance of the current run whose `hostname` is non-null, to the container
   serving the web surface — the companion when the manifest declares `companion.http_port`, the
-  main container otherwise (ADR-0022) — behind forward-auth (ADR-0008 rule 4);
+  main container otherwise (ADR-0022) — behind forward-auth (ADR-0008 rule 4), which a headers
+  middleware hands the proxy secret and a second one takes it back from (Task 8);
 - one TCP router per live port row of that run while it is `running`, none while it is `paused`
-  (ADR-0008, "A paused run publishes no TCP routers"), to the container the row names;
+  (ADR-0008, "A paused run publishes no TCP routers"), to the container the row names — and no
+  `tcp` section at all without one, because Traefik refuses an empty map;
 - the catch-all for every other host under the event domain, behind the same forward-auth in front
   of `noop@internal`, so that an unknown host is answered by the very denial an unauthorized one
   gets (rule 8);
@@ -56,10 +58,32 @@ _FRONTEND_URL = "http://frontend:8080"
 _FORWARD_AUTH_ADDRESS = f"{_API_URL}/internal/forward-auth"
 # The identity headers forward-auth answers with (api-surface.md §2.3).
 _IDENTITY_HEADERS = ["X-Team-Id", "X-User-Id"]
+# The header carrying GF_PROXY_SECRET on both /internal/ routes (api-surface.md §2.3): sent by
+# providers.http on the poll, and set here, around forwardAuth, on every forward-auth call.
+PROXY_SECRET_HEADER = "X-Gameframework-Proxy-Secret"
 
 _ENTRYPOINTS = ["websecure"]
 _ALLOWLIST = "gf-player-network"
-_FORWARD_AUTH = "gf-forward-auth"
+
+# Forward-auth (ADR-0008 rules 1 and 4). `trustForwardHeader: false` is Daniel's ruling (Task 8
+# Step 2): authorization is decided for exactly the host Traefik routed on. With it, Traefik v3.8.0
+# deletes every X-Forwarded-* the request carries from the auth request and sets X-Forwarded-Host
+# from the request's own Host (pkg/middlewares/auth/forward.go, writeHeader) — the header
+# /internal/forward-auth decides on. Left unset, Traefik takes its deprecated legacy path.
+FORWARD_AUTH = "gf-forward-auth"
+FORWARD_AUTH_MIDDLEWARE: dict[str, Any] = {
+    "forwardAuth": {
+        "address": _FORWARD_AUTH_ADDRESS,
+        "trustForwardHeader": False,
+        "authResponseHeaders": list(_IDENTITY_HEADERS),
+    }
+}
+# forwardAuth sends no static header of its own, so the secret is a sandwich around it (Daniel's
+# ruling): set before — forwardAuth copies every request header to the auth server — and set to ""
+# after, which Traefik's headers middleware documents as removing it, so neither the plugin nor the
+# game ever receives it. The value travels in this document alone.
+PROXY_SECRET_SET = "gf-proxy-secret-set"
+PROXY_SECRET_REMOVE = "gf-proxy-secret-remove"
 
 # The owned plugin, by the name compose.yaml's --experimental.localplugins flag loads it under, and
 # its two instances, one per mode. The plugin has no default mode: an instance naming none serves
@@ -72,7 +96,7 @@ HYGIENE_MIDDLEWARES: dict[str, Any] = {
     FRAMEWORK_HYGIENE: {"plugin": {TRAEFIK_PLUGIN: {"mode": "framework"}}},
 }
 
-_GAME_CHAIN = [_ALLOWLIST, _FORWARD_AUTH, GAME_HYGIENE]
+_GAME_CHAIN = [_ALLOWLIST, PROXY_SECRET_SET, FORWARD_AUTH, PROXY_SECRET_REMOVE, GAME_HYGIENE]
 _FRAMEWORK_CHAIN = [_ALLOWLIST, FRAMEWORK_HYGIENE]
 _ACTIVE = (RunStatus.running, RunStatus.paused)
 
@@ -97,6 +121,10 @@ def _load_balancer(key: str, value: str) -> dict[str, Any]:
     return {"loadBalancer": {"servers": [{key: value}]}}
 
 
+def _proxy_secret_header(value: str) -> dict[str, Any]:
+    return {"headers": {"customRequestHeaders": {PROXY_SECRET_HEADER: value}}}
+
+
 def _web_surface(manifest: dict[str, Any]) -> tuple[str, int]:
     """The container serving the web surface and its port (data-model.md §3.15): the companion
     when the manifest declares `companion.http_port`, the main container's `http.port` otherwise."""
@@ -111,7 +139,10 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
     # Settings refuses an origin without a host at startup (`_frontend_origin_is_an_origin`).
     assert framework_host is not None
     allowlist = {"ipAllowList": {"sourceRange": [str(settings.player_network_cidr)]}}
-    unknown_host = rf"(?i)^[^.]+\.{re.escape(settings.event_domain)}$"
+    # One label under the event domain, in every spelling a game's Host router matches (rule 8):
+    # HostRegexp sees the canonical host — port stripped, lowercased — with a trailing dot kept
+    # (Traefik v3.8.0, matcher.go:146), where Host accepts one (muxer.go:47).
+    unknown_host = rf"(?i)^[^.]+\.{re.escape(settings.event_domain)}\.?$"
 
     http_routers: dict[str, Any] = {
         "gf-api": _http_router(
@@ -163,8 +194,9 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 continue
             manifest = resolver.resolve(instance.minigame_id, "")
             if manifest is None:
-                # No manifest, no port to route to: the host falls to the catch-all and is refused,
-                # and the rest of the run stays routed.
+                # No manifest, no port to route to: the host falls to the catch-all, where other
+                # teams get the denial and the team entitled to it gets noop@internal's answer; the
+                # rest of the run stays routed.
                 logger.warning(
                     "minigame instance %s (%s): its pinned artifact is not in the local store; "
                     "no HTTP router rendered",
@@ -197,24 +229,26 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 address = f"{_handle(instance, port_row.container.value)}:{port_row.container_port}"
                 tcp_services[name] = _load_balancer("address", address)
 
-    return {
+    config: dict[str, Any] = {
         "http": {
             "routers": http_routers,
             "middlewares": {
                 _ALLOWLIST: allowlist,
-                _FORWARD_AUTH: {
-                    "forwardAuth": {
-                        "address": _FORWARD_AUTH_ADDRESS,
-                        "authResponseHeaders": list(_IDENTITY_HEADERS),
-                    }
-                },
+                PROXY_SECRET_SET: _proxy_secret_header(settings.proxy_secret.get_secret_value()),
+                FORWARD_AUTH: copy.deepcopy(FORWARD_AUTH_MIDDLEWARE),
+                PROXY_SECRET_REMOVE: _proxy_secret_header(""),
                 **copy.deepcopy(HYGIENE_MIDDLEWARES),
             },
             "services": http_services,
         },
-        "tcp": {
+    }
+    # Traefik v3.8.0 refuses the whole document over an empty map ("routers cannot be a standalone
+    # element") and then serves no route at all, so without a TCP router there is no tcp section:
+    # its allowlist exists for TCP routers alone (Daniel's ruling, Task 8 Step 3).
+    if tcp_routers:
+        config["tcp"] = {
             "routers": tcp_routers,
             "middlewares": {_ALLOWLIST: allowlist},
             "services": tcp_services,
-        },
-    }
+        }
+    return config

@@ -1,0 +1,640 @@
+"""The proxy-hygiene suite, first half (M3-Task-Plan.md Task 8 Step 3; api-surface.md §2.3;
+ADR-0008 rules 1, 2, 4, 5, 6 and 8; ADR-0007).
+
+Every request goes through the real edge: the H4 stack's own Traefik, its routes polled from the
+real backend, forward-auth answered by the real backend, the owned plugin in its real chain. The
+client sits on a network whose subnet is GF_PLAYER_NETWORK_CIDR (harness.player_network), so every
+route's allowlist accepts it, and it names each host exactly as a test spells it.
+
+The event state is seeded (harness.seed_event, standing in for Tasks 10 and 12): one running run,
+game `ahab` routed and deployed through the agent — the streaming-web fixture, whose /headers path
+answers every request header that reached it — and game `gone`, whose pinned artifact is not in the
+local store, so the renderer skips its router and its host falls to the catch-all. Team A has ahab
+active, team B has gone active, team C has nothing active.
+
+"Byte-identical" is rule 8's (Daniel's ruling, Task 8 Step 2): for the same X-Request-ID, the same
+status, the same body and every header but `Date`.
+"""
+
+import base64
+import json
+import math
+import re
+import subprocess
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+from gameframework.api.middleware import REQUEST_ID_HEADER
+from gameframework.services.proxy_config import PROXY_SECRET_HEADER
+from gameframework.services.sessions import PRESESSION_COOKIE_NAME, SESSION_COOKIE_NAME
+
+from ..stack.compose_cli import REQUIRED
+from .harness import (
+    DECODE_ERROR,
+    STREAMING_WEB,
+    Player,
+    Stack,
+    await_poll,
+    browse,
+    docker,
+    player_network,
+    polls,
+    proxy_log,
+    scan,
+    seed_event,
+    send_from,
+    set_run_status,
+    streaming_web_body,
+    time_forward_auth,
+)
+
+pytestmark = pytest.mark.integration
+
+DOMAIN = REQUIRED["GF_EVENT_DOMAIN"]
+UNKNOWN_HOST = f"nosuch.{DOMAIN}"
+FRAMEWORK_HOST = REQUIRED["GF_FRONTEND_ORIGIN"].removeprefix("https://")
+FORGED = "00000000-0000-4000-8000-000000000000"
+Response = dict[str, Any]
+
+
+def request(
+    host: str,
+    path: str = "/",
+    *,
+    token: str | None = None,
+    cookie: str | None = None,
+    headers: list[tuple[str, str]] | None = None,
+    request_id: str = "hygiene",
+) -> dict[str, Any]:
+    sent = [(REQUEST_ID_HEADER, request_id), *(headers or [])]
+    if token is not None:
+        cookie = f"{SESSION_COOKIE_NAME}={token}" + (f"; {cookie}" if cookie else "")
+    if cookie is not None:
+        sent.append(("Cookie", cookie))
+    return {"method": "GET", "host": host, "path": path, "headers": [list(h) for h in sent]}
+
+
+def body(response: Response) -> bytes:
+    return base64.b64decode(response["body"])
+
+
+def values(headers: list[list[str]], name: str) -> list[str]:
+    return [value for key, value in headers if key.lower() == name.lower()]
+
+
+def without_date(response: Response) -> tuple[int, bytes, list[tuple[str, str]]]:
+    kept = [(key, value) for key, value in response["headers"] if key.lower() != "date"]
+    return response["status"], body(response), kept
+
+
+def game_saw(response: Response) -> list[list[str]]:
+    """The request headers the streaming-web fixture received, from its /headers answer."""
+    assert response["status"] == 200, response
+    return json.loads(body(response))["headers"]
+
+
+def cgi(name: str) -> str:
+    """The variable a CGI-style backend reads a header as: uppercased, every character but a letter
+    or a digit an underscore — where X_Team_Id and X.Team.Id are X-Team-Id."""
+    return "HTTP_" + re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+
+def token(seeded: dict[str, Any], label: str | None) -> str | None:
+    return seeded["players"][label]["token"] if label else None
+
+
+# --- the world --------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def edge(stack: Stack) -> Iterator[Player]:
+    with player_network(stack) as client:
+        yield client
+
+
+def catch_all_answers(stack: Stack, edge: Player) -> tuple[Response, str]:
+    """After two more polls, what an unknown host answers and Traefik's log: the configuration
+    the backend renders now was fetched, and either accepted or refused in the log."""
+    await_poll(stack, polls(stack))
+    return edge.send([request(UNKNOWN_HOST)])[0], proxy_log(stack)
+
+
+@pytest.fixture(scope="module")
+def without_a_run(stack: Stack, edge: Player) -> tuple[Response, str]:
+    """The edge before anything is seeded: the installation with no run at all."""
+    deadline = time.monotonic() + 120
+    while edge.send([request(UNKNOWN_HOST)])[0]["status"] != 403:
+        assert time.monotonic() < deadline, proxy_log(stack)[-4000:]
+        time.sleep(2)
+    return catch_all_answers(stack, edge)
+
+
+@pytest.fixture(scope="module")
+def seeded(stack: Stack, without_a_run: tuple[Response, str]) -> dict[str, Any]:
+    # After `without_a_run`, which must see the database empty.
+    return seed_event(stack)
+
+
+# The routed games, deployed through the agent, and the player entitled to each.
+DEPLOYED = {"ahab": "a", "moby": "d"}
+
+
+@pytest.fixture(scope="module")
+def deployed(stack: Stack, seeded: dict[str, Any]) -> Iterator[dict[str, dict[str, Any]]]:
+    """The agent's answer to each routed game's deploy: its containers and networks."""
+    status, preloaded = stack.command("preload_image", {"image_ref": stack.images[STREAMING_WEB]})
+    assert status == 200, preloaded
+    answers: dict[str, dict[str, Any]] = {}
+    try:
+        for game in DEPLOYED:
+            body = streaming_web_body(
+                stack.images, seeded["instances"][game], seeded["run_id"], game
+            )
+            status, answers[game] = stack.command("deploy_instance", body)
+            assert status == 200, answers[game]
+        yield answers
+    finally:
+        for game in DEPLOYED:
+            stack.command("remove_instance", {"instance_id": seeded["instances"][game]})
+
+
+@pytest.fixture(scope="module")
+def player(
+    stack: Stack, edge: Player, seeded: dict[str, Any], deployed: dict[str, dict[str, Any]]
+) -> Player:
+    # Traefik polls the backend for its routes: wait until each game's is served and its container
+    # answers through it.
+    deadline = time.monotonic() + 120
+    for game, label in DEPLOYED.items():
+        ready = request(seeded["hosts"][game], "/headers", token=token(seeded, label))
+        while (answer := edge.send([ready])[0])["status"] != 200:
+            assert time.monotonic() < deadline, (game, answer, proxy_log(stack)[-4000:])
+            time.sleep(2)
+    return edge
+
+
+# --- 0. Traefik accepts the configuration in every state B1 reaches ---------------------------
+# Daniel's ruling (Task 8 Step 3): Traefik v3.8.0 refused the whole document over an empty TCP map
+# and then served no route at all. Here: no decoder error in its log, and the catch-all answers.
+# A running run with TCP rows is Task 10's, which creates the entrypoints.
+
+
+def test_traefik_accepts_the_configuration_with_no_run_at_all(
+    without_a_run: tuple[Response, str],
+) -> None:
+    answer, log = without_a_run
+    assert DECODE_ERROR not in log
+    assert answer["status"] == 403
+
+
+def test_traefik_accepts_the_configuration_of_a_running_run_without_tcp_rows(
+    stack: Stack, player: Player
+) -> None:
+    answer, log = catch_all_answers(stack, player)
+    assert DECODE_ERROR not in log
+    assert answer["status"] == 403
+
+
+def test_traefik_accepts_the_configuration_of_a_paused_run(
+    stack: Stack, player: Player, seeded: dict[str, Any]
+) -> None:
+    set_run_status(stack, seeded["run_id"], "paused")
+    try:
+        answer, log = catch_all_answers(stack, player)
+    finally:
+        set_run_status(stack, seeded["run_id"], "running")
+    assert DECODE_ERROR not in log
+    assert answer["status"] == 403
+
+
+# --- 1. identity headers: forward-auth's, and only forward-auth's ----------------------------
+
+SPOOFED = [
+    ("X-Team-Id", FORGED),
+    ("X-User-Id", FORGED),
+    ("X_Team_Id", FORGED),
+    ("X.Team.Id", FORGED),
+    ("X_User_Id", FORGED),
+    ("X.User.Id", FORGED),
+]
+
+
+def test_the_entitled_team_reaches_its_game_with_forward_auths_identity_alone(
+    player: Player, seeded: dict[str, Any]
+) -> None:
+    # ADR-0008 rule 1: inbound identity headers are stripped and only forward-auth's are set — in
+    # every spelling a CGI-style game would read as the same variable (aliasHeadersStrategy).
+    answer = player.send(
+        [request(seeded["hosts"]["ahab"], "/headers", token=token(seeded, "a"), headers=SPOOFED)]
+    )[0]
+
+    seen = game_saw(answer)
+    identity = sorted(
+        (key, value) for key, value in seen if cgi(key) in ("HTTP_X_TEAM_ID", "HTTP_X_USER_ID")
+    )
+    assert identity == [
+        ("X-Team-Id", seeded["players"]["a"]["team"]),
+        ("X-User-Id", seeded["players"]["a"]["user"]),
+    ]
+    assert FORGED not in json.dumps(seen)
+
+
+# --- 2. cookies, both ways -------------------------------------------------------------------
+
+
+def test_the_framework_cookies_are_stripped_and_a_game_cookie_passes(
+    player: Player, seeded: dict[str, Any]
+) -> None:
+    # ADR-0008 rule 2: the session cookie (which forward-auth has read) and the pre-session cookie
+    # never reach the game; the game's own cookie does.
+    answer = player.send(
+        [
+            request(
+                seeded["hosts"]["ahab"],
+                "/headers",
+                token=token(seeded, "a"),
+                cookie=f"{PRESESSION_COOKIE_NAME}=planted; game=abc",
+            )
+        ]
+    )[0]
+
+    assert values(game_saw(answer), "Cookie") == ["game=abc"]
+
+
+def test_only_a_host_only_game_cookie_reaches_the_client(
+    player: Player, seeded: dict[str, Any]
+) -> None:
+    # ADR-0008 rule 5: the game sets a parent-domain cookie, a forged session cookie, a forged
+    # pre-session cookie and its own host-only one (fixtures/minigames/streaming-web/, /headers).
+    answer = player.send([request(seeded["hosts"]["ahab"], "/headers", token=token(seeded, "a"))])[
+        0
+    ]
+
+    assert answer["status"] == 200
+    assert values(answer["headers"], "Set-Cookie") == ["game=1; Path=/"]
+
+
+# --- 3. the proxy secret never reaches a game ------------------------------------------------
+
+
+def test_the_proxy_secret_never_reaches_the_game(player: Player, seeded: dict[str, Any]) -> None:
+    # Task 8 Step 2's sandwich: set before forwardAuth, removed after it. A client sending the
+    # header itself, in either spelling, gets it removed too.
+    secret = REQUIRED["GF_PROXY_SECRET"]
+    sent = [(PROXY_SECRET_HEADER, secret), (PROXY_SECRET_HEADER.replace("-", "_"), secret)]
+    answer = player.send(
+        [request(seeded["hosts"]["ahab"], "/headers", token=token(seeded, "a"), headers=sent)]
+    )[0]
+
+    seen = game_saw(answer)
+    assert [key for key, _ in seen if cgi(key) == cgi(PROXY_SECRET_HEADER)] == []
+    assert secret not in json.dumps(seen)
+    assert secret not in json.dumps(answer["headers"])
+
+
+# --- 4. rule 8: an unknown host answers exactly like an unauthorized one ---------------------
+
+SPELLINGS: dict[str, Callable[[str], str]] = {
+    "plain": lambda host: host,
+    "uppercase": str.upper,
+    "port": lambda host: f"{host}:443",
+    "trailing-dot": lambda host: f"{host}.",
+}
+# Callers for whom ahab is a real but unauthorized host.
+CALLERS = {"no-session": None, "no-active-challenge": "c", "active-on-another-game": "b"}
+
+
+@pytest.mark.parametrize("caller", list(CALLERS))
+@pytest.mark.parametrize("spelling", list(SPELLINGS))
+def test_an_unknown_host_and_an_unauthorized_one_answer_byte_identically(
+    player: Player, seeded: dict[str, Any], spelling: str, caller: str
+) -> None:
+    spell, cookie = SPELLINGS[spelling], token(seeded, CALLERS[caller])
+
+    unknown, unauthorized = player.send(
+        [
+            request(spell(UNKNOWN_HOST), token=cookie, request_id="rule-8"),
+            request(spell(seeded["hosts"]["ahab"]), token=cookie, request_id="rule-8"),
+        ]
+    )
+
+    assert unknown["status"] == 403
+    assert without_date(unauthorized) == without_date(unknown)
+
+
+# --- 5. /internal/ is refused everywhere; the API's /internal/ routes are reached by no router --
+
+INTERNAL_PATHS = [
+    "/internal/",
+    "/internal/forward-auth",
+    "/internal/traefik-config",
+    "/%69nternal/traefik-config",
+    "/internal%2Ftraefik-config",
+    "//internal/traefik-config",
+    "/./internal/traefik-config",
+    "/api/v1/../../internal/traefik-config",
+    "/api/v1/%2e%2e/%2e%2e/internal/traefik-config",
+]
+# (game, the player whose session rides along): the entitled team on its game's router; the
+# entitled team of the skipped game on the catch-all — the one caller forward-auth lets through
+# there, so the plugin is what answers; a player on the framework's own host, whose two routers
+# (/api/v1 and everything else) both sit behind the plugin's framework mode.
+ROUTES = {"game-router": ("ahab", "a"), "catch-all": ("gone", "b"), "framework": (None, "a")}
+
+
+@pytest.mark.parametrize("route", list(ROUTES))
+def test_internal_is_refused_with_404_and_the_apis_internal_routes_are_reached_by_no_router(
+    player: Player, seeded: dict[str, Any], route: str
+) -> None:
+    # ADR-0008 rule 6. The client carries a live session and the proxy secret, so a request that
+    # reached the API's /internal/traefik-config would answer 200 with the configuration, and one
+    # that reached a game would answer the game's 200: a 404 is neither.
+    game, label = ROUTES[route]
+    host = seeded["hosts"][game] if game else FRAMEWORK_HOST
+    secret = [(PROXY_SECRET_HEADER, REQUIRED["GF_PROXY_SECRET"])]
+
+    answers = player.send(
+        [request(host, path, token=token(seeded, label), headers=secret) for path in INTERNAL_PATHS]
+    )
+
+    paired = list(zip(INTERNAL_PATHS, answers, strict=True))
+    observed = {path: answer["status"] for path, answer in paired}
+    assert observed == dict.fromkeys(INTERNAL_PATHS, 404), {
+        path: body(answer)[:200] for path, answer in paired
+    }
+
+
+# --- 6. pause --------------------------------------------------------------------------------
+
+
+def test_a_paused_run_denies_the_entitled_team_and_a_resumed_one_admits_it(
+    stack: Stack, player: Player, seeded: dict[str, Any]
+) -> None:
+    # api-surface.md §2.6: a pause denies every team — with the one denial (rule 8) — and resuming
+    # restores access. The routers stay: a paused run keeps its HTTP routers (Task 6).
+    host, cookie = seeded["hosts"]["ahab"], token(seeded, "a")
+    set_run_status(stack, seeded["run_id"], "paused")
+    try:
+        paused, reference = player.send(
+            [
+                request(host, "/headers", token=cookie, request_id="pause"),
+                request(UNKNOWN_HOST, "/headers", token=cookie, request_id="pause"),
+            ]
+        )
+    finally:
+        set_run_status(stack, seeded["run_id"], "running")
+    resumed = player.send([request(host, "/headers", token=cookie)])[0]
+
+    assert reference["status"] == 403
+    assert without_date(paused) == without_date(reference)
+    assert resumed["status"] == 200
+
+
+# --- 7. a game whose router is skipped -------------------------------------------------------
+
+
+def test_the_skipped_games_host_answers_noop_to_its_team_and_the_denial_to_every_other(
+    player: Player, seeded: dict[str, Any]
+) -> None:
+    # Its host falls to the catch-all: forward-auth authorizes the team whose game it is, and then
+    # noop@internal answers. What that answer is, is recorded here, not judged (Daniel, Task 8).
+    gone = seeded["hosts"]["gone"]
+    callers = {"b-entitled": "b", "a": "a", "c": "c", "no-session": None}
+    answers = player.send(
+        [
+            request(host, token=token(seeded, label), request_id="skipped")
+            for label in callers.values()
+            for host in (gone, UNKNOWN_HOST)
+        ]
+    )
+    pairs = dict(zip(callers, zip(answers[::2], answers[1::2], strict=True), strict=True))
+
+    entitled, denial = pairs["b-entitled"]
+    print(  # the record this test exists for (run with -rP)
+        "noop@internal answered the entitled team:",
+        entitled["status"],
+        [(key, value) for key, value in entitled["headers"] if key.lower() != "date"],
+        body(entitled)[:200],
+    )
+    assert without_date(entitled) != without_date(denial)
+    for name in ("a", "c", "no-session"):
+        skipped, reference = pairs[name]
+        assert reference["status"] == 403, name
+        assert without_date(skipped) == without_date(reference), name
+
+
+# --- 8. the planted cookie, from a real browser (ADR-0007; ADR-0008 rule 5's client-side twin) --
+
+# The Path the game's page plants the other user's session at: the session cookie's own, and a
+# longer one, which RFC 6265 §5.4 sends first on every request under it.
+CASES = {"same-path": "/", "longer-path": "/api/v1"}
+
+
+@pytest.fixture(scope="module")
+def browsed(player: Player, seeded: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    records = browse(
+        player.network,
+        {
+            "proxy": player.proxy_address,
+            "framework": FRAMEWORK_HOST,
+            "game": seeded["hosts"]["ahab"],
+            "username": seeded["players"]["a"]["username"],
+            "password": seeded["password"],
+            "planted": token(seeded, "e"),
+            "cases": CASES,
+        },
+    )
+    print("browser cases:", json.dumps(records))  # the record (run with -rP)
+    return {record["case"]: record for record in records}
+
+
+def problem_code(answer: dict[str, Any]) -> str | None:
+    try:
+        return json.loads(answer["body"]).get("code")
+    except ValueError:
+        return None
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_before_the_planting_the_logged_in_player_reaches_the_api_and_the_game(
+    browsed: dict[str, dict[str, Any]], seeded: dict[str, Any], case: str
+) -> None:
+    # Daniel's ruling: the positive control, so the test cannot pass on a driver with no session.
+    record = browsed[case]
+    assert record["login"]["status"] == 200, record["login"]
+    assert record["control_api"]["status"] == 200, record["control_api"]
+    assert json.loads(record["control_api"]["body"])["user_id"] == seeded["players"]["a"]["user"]
+    assert record["control_game"]["status"] == 200, record["control_game"]
+
+
+def test_a_plant_at_the_session_cookies_own_path_is_refused_by_the_browser(
+    browsed: dict[str, dict[str, Any]], seeded: dict[str, Any]
+) -> None:
+    # Chrome's behaviour, measured on the pinned image (HeadlessChrome 159.0.8154.6): a script
+    # cannot overwrite an HttpOnly cookie of the same name, Domain and Path, so the page's
+    # document.cookie leaves the jar as it was — one cookie, the player's own, and the player is
+    # still player A (Daniel's ruling, Task 8 Step 3, Finding 2).
+    record = browsed["same-path"]
+    jar = record["jar_after_plant"]
+    assert [(c["path"], c["httpOnly"]) for c in jar] == [("/", True)], jar
+    assert jar[0]["value"] != token(seeded, "e")
+    player_a = seeded["players"]["a"]["user"]
+    assert record["game_after"]["status"] == 200, record["game_after"]
+    for step in ("api_first", "api_second"):
+        assert record[step]["status"] == 200, record[step]
+        assert json.loads(record[step]["body"])["user_id"] == player_a
+
+
+def test_a_plant_at_a_longer_path_leaves_no_session_at_all(
+    player: Player, browsed: dict[str, dict[str, Any]], seeded: dict[str, Any]
+) -> None:
+    # The planted value sorts first under /api/v1 (RFC 6265 §5.4). ADR-0007 with Daniel's ruling
+    # on Finding 1: both sessions are revoked, and every cookie of the name is expired.
+    record = browsed["longer-path"]
+    assert len(record["jar_after_plant"]) == 2, record["jar_after_plant"]
+    # The game host answers the forward-auth denial (rule 8's one answer).
+    assert record["game_after"]["status"] == 403, record["game_after"]
+    assert problem_code(record["game_after"]) == "forward_auth_denied"
+    # The next API call answers 401 session_cookie_ambiguous, and the jar is empty after it.
+    assert record["api_first"]["status"] == 401, record["api_first"]
+    assert problem_code(record["api_first"]) == "session_cookie_ambiguous"
+    assert record["jar_after_first"] == [], record["jar_after_first"]
+    # The call after that carries no session.
+    assert record["api_second"]["status"] == 401, record["api_second"]
+    assert problem_code(record["api_second"]) == "session_required"
+    # The other user's session, used alone, is refused now: it was revoked, not just expired.
+    alone = player.send([request(FRAMEWORK_HOST, "/api/v1/auth/session", token=token(seeded, "e"))])
+    assert alone[0]["status"] == 401, alone[0]
+    assert problem_code({"body": body(alone[0]).decode()}) == "session_invalid"
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_no_response_identifies_the_other_user(
+    browsed: dict[str, dict[str, Any]], seeded: dict[str, Any], case: str
+) -> None:
+    other = seeded["players"]["e"]
+    answers = {
+        step: answer
+        for step, answer in browsed[case].items()
+        if isinstance(answer, dict) and "status" in answer
+    }
+    for step, answer in answers.items():
+        text = json.dumps([answer["body"], answer["headers"]])
+        assert other["user"] not in text, step
+        assert other["username"] not in text, step
+        assert other["team"] not in text, step
+
+
+# --- 9. the source policy, HTTP half (ADR-0008 rule 7) ---------------------------------------
+
+
+@pytest.fixture(scope="module")
+def inside(stack: Stack, deployed: dict[str, dict[str, Any]]) -> tuple[str, str]:
+    """ahab's main container, and the proxy's address on that instance's own proxy network."""
+    answer = deployed["ahab"]
+    container = next(c["handle"] for c in answer["containers"] if c["role"] == "main")
+    network = next(n["name"] for n in answer["networks"] if n["kind"] == "proxy-main")
+    proxy = stack.inspect(stack.container("traefik"))["NetworkSettings"]["Networks"][network]
+    return container, proxy["IPAddress"]
+
+
+def targets(seeded: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Each published route, with a valid session cookie of the player entitled to it."""
+    return {
+        "framework-api": request(FRAMEWORK_HOST, "/api/v1/auth/session", token=token(seeded, "a")),
+        "framework-frontend": request(FRAMEWORK_HOST, "/", token=token(seeded, "a")),
+        "own-game": request(seeded["hosts"]["ahab"], "/headers", token=token(seeded, "a")),
+        "other-game": request(seeded["hosts"]["moby"], "/headers", token=token(seeded, "d")),
+    }
+
+
+def test_from_the_player_network_every_route_answers(
+    player: Player, seeded: dict[str, Any]
+) -> None:
+    # The positive control of the refusals below: the same requests, from inside the CIDR.
+    named = targets(seeded)
+    answers = player.send(list(named.values()))
+    assert {name: a["status"] for name, a in zip(named, answers, strict=True)} == dict.fromkeys(
+        named, 200
+    )
+
+
+def test_from_inside_an_instance_every_route_is_refused_by_the_allowlist(
+    player: Player, seeded: dict[str, Any], inside: tuple[str, str]
+) -> None:
+    # Over the instance's own proxy network, with a forged Host for the framework's routes, its
+    # own game's host and another game's: the allowlist answers, before forward-auth is asked.
+    # Traefik's ipAllowList refusal is a bare 403 "Forbidden", unlike forward-auth's denial.
+    container, proxy = inside
+    named = targets(seeded)
+    named["forwarded-for-inside-the-cidr"] = request(
+        seeded["hosts"]["ahab"],
+        "/headers",
+        token=token(seeded, "a"),
+        headers=[("X-Forwarded-For", "198.51.100.7")],
+    )
+    answers = send_from(container, proxy, list(named.values()))
+    observed = {name: (a["status"], body(a)) for name, a in zip(named, answers, strict=True)}
+    assert observed == dict.fromkeys(named, (403, b"Forbidden"))
+
+
+# --- 10. measured, not judged: what the proxy answers inside an instance -----------------------
+
+PING = """\
+import sys, urllib.error, urllib.request
+try:
+    with urllib.request.urlopen(f"http://{sys.argv[1]}:8080/ping", timeout=5) as response:
+        print(response.status, response.read()[:200])
+except urllib.error.HTTPError as error:
+    print(error.code, error.read()[:200])
+except OSError as error:
+    print("no answer:", error)
+"""
+
+
+def test_record_the_proxys_listening_ports_and_its_ping_from_inside_an_instance(
+    player: Player, inside: tuple[str, str]
+) -> None:
+    # Daniel's instruction: measure and report, do not judge.
+    container, proxy = inside
+    found = scan(container, [proxy])
+    ping = subprocess.run(
+        ["docker", "exec", container, "python", "-c", PING, proxy],
+        capture_output=True, text=True, check=True, timeout=60,
+    ).stdout.strip()  # fmt: skip
+    print("open ports on the proxy, from inside an instance:", [port for _, port in found])
+    print("the ping entrypoint, from inside an instance:", ping)
+    assert docker("inspect", container).returncode == 0
+
+
+# --- Step 4: forward-auth's cost ------------------------------------------------------------
+
+
+def nearest_rank(ordered: list[float], percent: float) -> float:
+    return ordered[max(0, math.ceil(percent / 100 * len(ordered)) - 1)]
+
+
+def test_forward_auth_p95_over_1000_sequential_calls_is_under_50_ms(
+    stack: Stack, player: Player, seeded: dict[str, Any]
+) -> None:
+    # M3-Task-Plan.md Task 8 Step 4: the allowed path, every query it makes, as Traefik calls it;
+    # warm (the stack has been serving this module) plus 50 untimed calls first.
+    timings = sorted(
+        time_forward_auth(
+            stack,
+            f"{SESSION_COOKIE_NAME}={token(seeded, 'a')}",
+            seeded["hosts"]["ahab"],
+            warm=50,
+            calls=1000,
+        )
+    )
+    p50, p95, p99 = (nearest_rank(timings, p) * 1000 for p in (50, 95, 99))
+    print(
+        f"forward-auth over {len(timings)} calls: p50 {p50:.2f} ms, p95 {p95:.2f} ms, "
+        f"p99 {p99:.2f} ms, max {timings[-1] * 1000:.2f} ms"
+    )
+    assert len(timings) == 1000
+    assert p95 < 50

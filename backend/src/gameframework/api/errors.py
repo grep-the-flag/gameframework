@@ -53,6 +53,7 @@ class ProblemError(Exception):
         detail: str | None = None,
         fields: Sequence[FieldError] | None = None,
         extensions: dict[str, object] | None = None,
+        headers: Sequence[tuple[str, str]] = (),
     ) -> None:
         super().__init__(detail or code)
         self.status = status
@@ -60,6 +61,10 @@ class ProblemError(Exception):
         self.detail = detail
         self.fields = fields
         self.extensions = extensions
+        # Response headers the error carries itself — a name may repeat, as Set-Cookie does. A
+        # header set on a route's injected Response before raising never reaches the client: the
+        # handler below builds a response of its own (M3 Task 8 Step 3, Finding 1).
+        self.headers = headers
 
 
 class RateLimitError(ProblemError):
@@ -140,7 +145,7 @@ def _problem_response(
 async def problem_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ProblemError)
     headers = {"Retry-After": str(exc.retry_after)} if isinstance(exc, RateLimitError) else None
-    return _problem_response(
+    response = _problem_response(
         status=exc.status,
         code=exc.code,
         request_id=get_request_id() or "",
@@ -149,6 +154,9 @@ async def problem_error_handler(request: Request, exc: Exception) -> JSONRespons
         extensions=exc.extensions,
         headers=headers,
     )
+    for name, value in exc.headers:
+        response.headers.append(name, value)
+    return response
 
 
 async def request_validation_handler(request: Request, exc: Exception) -> JSONResponse:

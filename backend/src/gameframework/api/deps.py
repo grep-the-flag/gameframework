@@ -56,20 +56,23 @@ def named_cookie_values(cookie_header: str, name: str) -> list[str]:
     return values
 
 
+EXPIRED_PATH_SEGMENTS = 16
+
+
 def _expiry_for_every_cookie_carried(request: Request) -> list[tuple[str, str]]:
     """A `Set-Cookie` expiring the session's name for every cookie this request can have carried
     (Daniel's ruling, M3 Task 8 Step 3): every `Domain` that is the request's host or a parent of
     it down to two labels, times `Path` `/` and every prefix of the request's path at a segment
     boundary, with and without the trailing slash — each with the attributes the `__Secure-`
     prefix needs. Nothing in the `Cookie` header says which `Domain` or `Path` a value came from,
-    so the server addresses all of them."""
+    so the server addresses all of them. Only the first `EXPIRED_PATH_SEGMENTS` segments are
+    enumerated: the response's size is not the request's to choose."""
     labels = (request.url.hostname or "").lower().rstrip(".").split(".")
     domains = [".".join(labels[start:]) for start in range(max(1, len(labels) - 1))]
     paths = ["/"]
     prefix = ""
-    for segment in request.url.path.split("/")[1:]:
-        if not segment:
-            continue
+    segments = [segment for segment in request.url.path.split("/") if segment]
+    for segment in segments[:EXPIRED_PATH_SEGMENTS]:
         prefix += f"/{segment}"
         paths += [prefix, f"{prefix}/"]
     scratch = Response()

@@ -16,9 +16,11 @@ from typing import Any
 
 import jwt
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from gameframework.api.deps import _expiry_for_every_cookie_carried  # pyright: ignore[reportPrivateUsage]
 from gameframework.config import get_settings
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.services.sessions import SESSION_COOKIE_NAME, issue_session
@@ -28,6 +30,7 @@ from ..conftest import make_user
 HOST = "app.event.example.com"
 URL = f"https://{HOST}/api/v1/auth/session"
 CAP = 8
+SEGMENTS = 16
 
 
 def _sessions(db_session: Session, count: int) -> list[tuple[str, uuid.UUID]]:
@@ -91,6 +94,41 @@ def test_the_401_expires_every_domain_and_path_the_request_can_have_carried(
         for slash in ("", "/")
     ]
     assert _expired(response) == {(domain, path) for domain in domains for path in paths}
+
+
+@pytest.mark.parametrize("depth", [SEGMENTS, SEGMENTS + 1])
+def test_the_expiry_enumerates_at_most_the_first_sixteen_path_segments(depth: int) -> None:
+    # The response's size is not the request's to choose: a deeper path gets the expiry for its
+    # first 16 segments and no more. No route takes a free-form path, so the helper is driven
+    # with a request of the given depth.
+    segments = [f"s{index}" for index in range(depth)]
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "https",
+            "path": "/" + "/".join(segments),
+            "query_string": b"",
+            "headers": [(b"host", HOST.encode())],
+            "server": (HOST, 443),
+        }
+    )
+
+    expired: set[tuple[str, str]] = set()
+    for _, value in _expiry_for_every_cookie_carried(request):
+        attributes = {
+            key.strip(): attribute.strip()
+            for key, _, attribute in (part.partition("=") for part in value.split(";")[1:])
+        }
+        expired.add((attributes["Domain"], attributes["Path"]))
+
+    paths = ["/"] + [
+        prefix + slash
+        for prefix in ("/" + "/".join(segments[: n + 1]) for n in range(SEGMENTS))
+        for slash in ("", "/")
+    ]
+    domains = [".app.event.example.com", ".event.example.com", ".example.com"]
+    assert expired == {(domain, path) for domain in domains for path in paths}
 
 
 @pytest.mark.parametrize("path", ["/api/v1/auth/session", "/api/v1/auth/csrf"])

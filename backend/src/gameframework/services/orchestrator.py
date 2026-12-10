@@ -49,6 +49,16 @@ _AGENT_DEADLINES_SECONDS = {
 CONNECT_TIMEOUT_SECONDS = 5
 
 
+def _read_timeout_seconds(command: str) -> int:
+    return _AGENT_DEADLINES_SECONDS[command] + _AGENT_DEADLINE_MARGIN_SECONDS
+
+
+def command_bound_seconds(command: str) -> int:
+    """The longest one call to `command` can block: the connect timeout, then the read timeout.
+    What a job holding a lease renews it for before making the call."""
+    return CONNECT_TIMEOUT_SECONDS + _read_timeout_seconds(command)
+
+
 class AgentError(Exception):
     """A command the agent did not carry out, or an answer that is not the contract's.
 
@@ -139,13 +149,14 @@ class HttpOrchestrator:
         }
         if request_id is not None:
             headers["X-Request-ID"] = request_id
-        deadline = _AGENT_DEADLINES_SECONDS[command] + _AGENT_DEADLINE_MARGIN_SECONDS
         try:
             response = self._client.post(
                 f"/v1/commands/{command}",
                 content=request.model_dump_json(context={REVEAL_SECRETS: True}),
                 headers=headers,
-                timeout=httpx.Timeout(deadline, connect=CONNECT_TIMEOUT_SECONDS),
+                timeout=httpx.Timeout(
+                    _read_timeout_seconds(command), connect=CONNECT_TIMEOUT_SECONDS
+                ),
             )
         except httpx.TransportError as exc:
             # A timeout, a refused connection, a dropped one: the call may succeed later.

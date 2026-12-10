@@ -13,6 +13,7 @@ It is checked against the real agent, not only against itself:
 `tests/orchestrator/test_round_trip.py` drives it through the agent's own app.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
@@ -99,6 +100,7 @@ class FakeAgent:
         self._late_failures: dict[str, list[AgentError]] = {}
         self._scripted_states: dict[tuple[str, Role], tuple[ContainerState, int | None]] = {}
         self._proxy_report: tuple[bool, list[int] | None] = (True, None)
+        self._hook: Callable[[str], None] | None = None
         self._runtime = Runtime(driver="compose", security_options=[])
         self._ingress: tuple[ContainerState, Health] = ("running", "healthy")
 
@@ -118,6 +120,12 @@ class FakeAgent:
         and `remove_instance` take it — the two a caller must read the observed state after."""
         queue = self._late_failures if after_effect else self._failures
         queue.setdefault(command, []).append(error)
+
+    def on_command(self, hook: Callable[[str], None]) -> None:
+        """Call `hook` with the command's name on every command, once it is recorded and before it
+        does anything or fails: where a test acts at a chosen moment of a job, such as taking its
+        lease or changing the database the job is reading."""
+        self._hook = hook
 
     def script_proxy(self, *, healthy: bool = True, configured: list[int] | None = None) -> None:
         """What `apply_proxy_entrypoints` reports of the proxy: whether its ping answered, and, when
@@ -153,6 +161,8 @@ class FakeAgent:
 
     def _receive(self, command: str, request: BaseModel) -> None:
         self.calls.append((command, request))
+        if self._hook is not None:
+            self._hook(command)
         queued = self._failures.get(command)
         if queued:
             raise queued.pop(0)

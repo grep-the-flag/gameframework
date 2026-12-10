@@ -427,3 +427,27 @@ def test_the_proxy_report_is_scriptable(agent: FakeAgent) -> None:
     )
 
     assert (response.proxy.healthy, response.configured) == (False, [9000])
+
+
+# ---------------------------------------------------------------- the command hook
+
+
+def test_a_command_hook_runs_for_every_command_after_it_is_recorded(agent: FakeAgent) -> None:
+    seen: list[tuple[str, int]] = []
+    agent.on_command(lambda command: seen.append((command, len(agent.calls))))
+
+    agent.deploy_instance(deploy())
+    agent.query_observed_state(QueryObservedStateRequest(instance_ids=None, image_refs=[]))
+
+    assert seen == [("deploy_instance", 1), ("query_observed_state", 2)]
+
+
+def test_a_command_hook_runs_before_a_scripted_failure_is_raised(agent: FakeAgent) -> None:
+    seen: list[str] = []
+    agent.on_command(seen.append)
+    agent.fail_next("remove_instance", AgentError(503, "runtime_unavailable", None, transient=True))
+
+    with pytest.raises(AgentError):
+        agent.remove_instance(InstanceRequest(instance_id=INSTANCE_ID))
+
+    assert seen == ["remove_instance"]

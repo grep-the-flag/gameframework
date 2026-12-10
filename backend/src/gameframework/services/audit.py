@@ -53,7 +53,10 @@ def write_audit(
     target_type: str,
     target_id: uuid.UUID,
     details: dict[str, Any],
+    commit: bool = True,
 ) -> AuditLog:
+    """Write one audit row. It commits by default; a caller that owns the transaction — a job step
+    that commits with its outcome — passes `commit=False` and the row lives or dies with it."""
     if scope is AuditScope.installation:
         leaked = _INSTALLATION_SCOPE_FORBIDDEN_KEYS & details.keys()
         if leaked:
@@ -71,5 +74,6 @@ def write_audit(
         details=details,
     )
     db.add(entry)
-    db.commit()
+    if commit:
+        db.commit()
     return entry

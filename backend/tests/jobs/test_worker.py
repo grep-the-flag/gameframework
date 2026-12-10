@@ -9,8 +9,11 @@ import os
 import re
 import signal
 import socket
+import subprocess
+import sys
 import threading
 import time
+import uuid
 from contextlib import nullcontext
 from typing import Any
 
@@ -232,3 +235,39 @@ def test_the_api_process_runs_no_job_loop(
 
     assert job_runner_calls == []
     assert _state(db_session, due) == (JobState.pending, 0)
+
+
+# --------------------------------------------------------------------------
+# the production registry
+# --------------------------------------------------------------------------
+
+
+def test_the_production_registry_runs_start(db_session: Session) -> None:
+    """`worker.run` with no registry given is the worker `main` starts. A `start` job whose run
+    does not exist reaches the handler and is refused there by name; with no handler registered it
+    would come back as the runner's `no handler registered` retry instead."""
+    job = make_job(
+        db_session,
+        job_type=jobs.START_JOB_TYPE,
+        business_key="no-such-run",
+        payload={"run_id": str(uuid.uuid4()), "actor_user_id": str(uuid.uuid4())},
+    )
+
+    worker.run(ScriptedStop(max_checks=1), worker_id="w", session_factory=_in(db_session))
+
+    db_session.refresh(job)
+    assert job.state is JobState.dead
+    assert (job.last_error or "").startswith("StartPreconditionError")
+
+
+def test_the_api_process_does_not_import_the_start_handler() -> None:
+    """The handler belongs to the worker (ADR-0021): an API process that imported it would carry
+    the agent client and the health probe it never uses."""
+    code = (
+        "import sys; import gameframework.main; "
+        "sys.exit(1 if 'gameframework.services.start_job' in sys.modules else 0)"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr

@@ -116,10 +116,6 @@ class Lease:
 
 Handler = Callable[[Session, Job, Lease], None]
 
-# `job_type` -> handler. The worker runs exactly these; the tasks that own a
-# job type add its entry (provision in Task 12, the composite `start` in Task 10).
-HANDLERS: dict[str, Handler] = {}
-
 
 def max_attempts(job_type: str) -> int:
     return MAX_ATTEMPTS.get(job_type, DEFAULT_MAX_ATTEMPTS)

@@ -29,7 +29,7 @@ from types import FrameType
 from sqlalchemy.orm import Session
 
 from gameframework.db.session import get_engine
-from gameframework.services import jobs
+from gameframework.services import jobs, start_job
 
 _logger = logging.getLogger(__name__)
 
@@ -46,6 +46,15 @@ def open_session() -> Session:
     return Session(get_engine())
 
 
+def production_handlers() -> dict[str, jobs.Handler]:
+    """`job_type` -> handler: the one place that says which handler runs which job, and the only
+    one the worker's `main` reads. It lives here and not in `jobs` because the handlers pull in the
+    agent client and the rest of what a job does, which the API process, importing `jobs` for
+    `enqueue`, has no use for. The tasks that own a job type add its entry (`provision` in
+    Task 12)."""
+    return {jobs.START_JOB_TYPE: start_job.handle}
+
+
 def run(
     stop: threading.Event,
     *,
@@ -57,7 +66,7 @@ def run(
     the next; a tick that found nothing waits one poll interval (or until
     `stop`)."""
     identity = worker_id if worker_id is not None else new_worker_id()
-    registry = jobs.HANDLERS if handlers is None else handlers
+    registry = production_handlers() if handlers is None else handlers
     _logger.info("worker %s started", identity)
     while not stop.is_set():
         with session_factory() as db:

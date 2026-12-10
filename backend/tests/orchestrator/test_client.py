@@ -9,6 +9,7 @@ from gameframework.config import Settings
 from gameframework.services.orchestrator import (
     AgentError,
     HttpOrchestrator,
+    command_bound_seconds,
     orchestrator_from_settings,
 )
 from gameframework.services.orchestrator_models import (
@@ -367,3 +368,19 @@ def test_a_client_built_from_the_settings_does_not_follow_a_redirect(
         client.preload_image(PreloadImageRequest(image_ref=MAIN_REF))
     assert (excinfo.value.status, excinfo.value.transient) == (307, False)
     assert hits == ["http://gf-agent:8000/v1/commands/preload_image"]
+
+
+@pytest.mark.parametrize("command", DEADLINES)
+def test_the_bound_a_caller_may_rely_on_is_what_the_client_actually_waits(command: str) -> None:
+    """A job renews its lease for one call's bound: the connect timeout, then the read timeout —
+    the two phases the client sets, summed."""
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(500)
+
+    with pytest.raises(AgentError):
+        _call(client_for(handler), command)
+
+    assert command_bound_seconds(command) == seen[0]["connect"] + seen[0]["read"]

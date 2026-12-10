@@ -72,11 +72,6 @@ class AgentError(Exception):
         self.transient = transient
 
 
-class AgentNotConfiguredError(Exception):
-    """`GF_AGENT_URL` or `GF_AGENT_SECRET` is absent where the agent is used: the same
-    fail-closed-at-use the vault key has."""
-
-
 class Orchestrator(Protocol):
     """The seven commands of the contract. `HttpOrchestrator` is the real one, `FakeAgent` the
     double every downstream unit test uses."""
@@ -205,8 +200,6 @@ class HttpOrchestrator:
 def orchestrator_from_settings(
     settings: Settings, *, transport: httpx.BaseTransport | None = None
 ) -> HttpOrchestrator:
-    if settings.agent_url is None or settings.agent_secret is None:
-        raise AgentNotConfiguredError("GF_AGENT_URL and GF_AGENT_SECRET are both required")
     # Redirects are not followed (httpx's default): the agent has no redirect, and following one
     # would carry the secret to wherever it points.
     client = httpx.Client(base_url=settings.agent_url, transport=transport)

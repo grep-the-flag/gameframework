@@ -11,13 +11,14 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session as DbSession
 
-from gameframework.api.deps import current_session, require_role
+from gameframework.api.deps import current_session, get_orchestrator, require_role
 from gameframework.api.errors import ProblemError, not_found
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import EventDefinition
 from gameframework.db.models.identity import Role
 from gameframework.db.models.runs import EventRun
 from gameframework.db.session import get_session
+from gameframework.services.orchestrator import Orchestrator
 from gameframework.services.preflight import RunNotCreatedError, run_preflight
 from gameframework.services.runs import (
     ActiveRunExistsError,
@@ -117,6 +118,7 @@ def preflight_route(
     auth: AuthContext = Depends(current_session(Role.admin)),
     db: DbSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
+    orchestrator: Orchestrator = Depends(get_orchestrator),
 ) -> PreflightResponse:
     """api-surface.md §2.6: the run-scoped half of Phase 0 — `created`-
     only, repeatable. Reports `{"passed", "errors"}` at `200` regardless of
@@ -125,7 +127,7 @@ def preflight_route(
     mismatch (not `created`) is a `409` before any check runs."""
     run = _get_run(db, run_id)
     try:
-        result = run_preflight(db, run, settings)
+        result = run_preflight(db, run, settings, orchestrator)
     except RunNotCreatedError as exc:
         raise ProblemError(409, "invalid_status_transition") from exc
     return PreflightResponse(passed=result.passed, errors=result.errors)

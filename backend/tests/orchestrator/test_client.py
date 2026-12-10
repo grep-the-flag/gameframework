@@ -8,7 +8,6 @@ from pydantic import SecretStr
 from gameframework.config import Settings
 from gameframework.services.orchestrator import (
     AgentError,
-    AgentNotConfiguredError,
     HttpOrchestrator,
     orchestrator_from_settings,
 )
@@ -349,21 +348,6 @@ def test_a_client_is_built_from_the_settings(monkeypatch: pytest.MonkeyPatch) ->
         ("gf-agent", 8000, f"Bearer {SECRET}"),
         ("10.0.0.9", 9000, f"Bearer {OTHER_SECRET}"),
     ]
-
-
-@pytest.mark.parametrize(
-    ("secret", "url"), [(None, "http://gf-agent:8000"), (SECRET, None), (None, None)]
-)
-def test_an_agent_that_is_not_configured_is_refused_where_it_is_used(
-    monkeypatch: pytest.MonkeyPatch, secret: str | None, url: str | None
-) -> None:
-    for name, value in (("GF_AGENT_SECRET", secret), ("GF_AGENT_URL", url)):
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
-    with pytest.raises(AgentNotConfiguredError):
-        orchestrator_from_settings(Settings())  # type: ignore[call-arg]
 
 
 def test_a_client_built_from_the_settings_does_not_follow_a_redirect(

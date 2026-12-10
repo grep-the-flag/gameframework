@@ -25,6 +25,7 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.db.models.runs import Team
 from gameframework.db.session import get_session
+from gameframework.services.orchestrator import Orchestrator, orchestrator_from_settings
 from gameframework.services.runs import resolve_current_team
 from gameframework.services.sessions import (
     CSRF_TOKEN_TTL,
@@ -54,6 +55,13 @@ def named_cookie_values(cookie_header: str, name: str) -> list[str]:
         if key == name:
             values.append(value)
     return values
+
+
+def get_orchestrator(settings: Settings = Depends(get_settings)) -> Orchestrator:
+    """The orchestrator agent's client. A route that commands the agent takes it from here, so a
+    test replaces it with `FakeAgent` through `app.dependency_overrides`, as it replaces the
+    session."""
+    return orchestrator_from_settings(settings)
 
 
 EXPIRED_PATH_SEGMENTS = 16

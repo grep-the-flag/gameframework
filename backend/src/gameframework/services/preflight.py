@@ -14,8 +14,9 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
+import gameframework_sdk.validation as sdk_validation
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -36,6 +37,8 @@ from gameframework.services.definitions import (
     pinned_resolver,
     validate_definition,
 )
+from gameframework.services.orchestrator import AgentError, Orchestrator
+from gameframework.services.orchestrator_models import QueryObservedStateRequest
 from gameframework.services.ports import PortRangeTooSmallError, apply_allocations, plan_allocations
 
 
@@ -265,7 +268,107 @@ def _materialize_instances(
     return instances
 
 
-def run_preflight(db: Session, run: EventRun, settings: Settings) -> PreflightResult:
+@dataclass(frozen=True)
+class _PinnedImage:
+    minigame_id: str
+    role: Literal["main", "companion"]
+    reference: str
+
+
+def _pinned_reference(image: str, digest: str) -> str:
+    """The reference the agent is asked about: the manifest's repository at the digest the run
+    pinned. The pin is the authority, so a digest the manifest's own `image` may carry is dropped
+    rather than compared (orchestrator-agent-contract.md §3.5: a digest-pinned reference)."""
+    return f"{image.split('@', 1)[0]}@{digest}"
+
+
+def _pinned_images(
+    challenges: list[Challenge], manifest_by_minigame_id: dict[str, dict[str, Any]]
+) -> list[_PinnedImage]:
+    """Every image the run deploys: each minigame's main image and, where its manifest declares a
+    `companion`, the companion's (ADR-0022). A definition names a minigame once (the SDK's
+    pipeline refuses a duplicate id), so no image appears twice."""
+    images: list[_PinnedImage] = []
+    for challenge in challenges:
+        manifest = manifest_by_minigame_id[challenge.minigame_id]
+        images.append(
+            _PinnedImage(
+                challenge.minigame_id,
+                "main",
+                _pinned_reference(manifest["image"], challenge.minigame_image_digest),
+            )
+        )
+        companion: dict[str, Any] | None = manifest.get("companion")
+        if companion is not None:
+            digest = challenge.minigame_companion_image_digest
+            assert (
+                digest is not None
+            )  # data-model.md §3.15: non-null exactly when there is a companion
+            images.append(
+                _PinnedImage(
+                    challenge.minigame_id,
+                    "companion",
+                    _pinned_reference(companion["image"], digest),
+                )
+            )
+    return images
+
+
+def _agent_error_message(exc: AgentError) -> str:
+    """A transient error (no answer, or a `5xx`) is the agent unreachable; a permanent one is the
+    agent answering an error. Either way the cause is the agent's code, else its status, else what
+    the client recorded of a failed transport — never a body, which the client does not keep."""
+    cause = exc.code or (
+        f"status {exc.status}" if exc.status is not None else exc.detail or "no answer"
+    )
+    if exc.transient:
+        return f"orchestrator agent unreachable ({cause})"
+    return f"orchestrator agent answered an error ({cause})"
+
+
+def _runtime_errors(
+    orchestrator: Orchestrator, images: list[_PinnedImage], settings: Settings
+) -> list[str]:
+    """M3's two checks (api-surface.md §2.6): the pinned images are in the agent's local store, and
+    the callback route is sound. Local image presence and the ingress's state come from one
+    `query_observed_state` for the whole run (orchestrator-agent-contract.md §5.5, §6), which only
+    looks: the dry-run pulls, the preflight never does.
+
+    The reserved-label half of the callback check needs no agent. SDK contract §3.4 check 14 makes
+    `callback` the floor of the reserved list; the effective set is that floor together with the
+    installation's labels, read the way `validate_event` reads it.
+    """
+    errors: list[str] = []
+    if "callback" not in sdk_validation.RESERVED_HOST_LABELS.union(settings.reserved_host_labels):
+        errors.append("'callback' is not among the reserved host labels")
+    try:
+        observed = orchestrator.query_observed_state(
+            QueryObservedStateRequest(
+                instance_ids=[], image_refs=[image.reference for image in images]
+            )
+        )
+    except AgentError as exc:
+        # Neither the images nor the ingress could be read, so neither is reported as failing.
+        return [*errors, _agent_error_message(exc)]
+
+    present = {image.image_ref: image.present for image in observed.images}
+    errors += [
+        f"minigame '{image.minigame_id}': {image.role} image {image.reference} "
+        "is not present in the local store"
+        for image in images
+        if not present.get(image.reference, False)
+    ]
+    ingress = observed.services.callback_ingress
+    if ingress.state != "running":
+        errors.append(f"callback ingress is not running (state: {ingress.state})")
+    elif ingress.health != "healthy":
+        errors.append(f"callback ingress is not healthy (health: {ingress.health})")
+    return errors
+
+
+def run_preflight(
+    db: Session, run: EventRun, settings: Settings, orchestrator: Orchestrator
+) -> PreflightResult:
     """api-surface.md §2.6, data-model.md §3.15/§3.16: the run-scoped half
     of Phase 0, available while the run is `created` and repeatable.
 
@@ -279,6 +382,12 @@ def run_preflight(db: Session, run: EventRun, settings: Settings) -> PreflightRe
     it would need rather than merely refusing. The gamemaster provider/
     reachability check is M3's (api-surface.md §2.6's M2/M3 split) and is
     deliberately not implemented here.
+
+    M3 adds two runtime checks to the same route (`_runtime_errors`): every
+    pinned image — a two-container minigame's companion included — is present
+    in the agent's local store, and the callback ingress is running and
+    healthy with `callback` among the effective reserved labels. Nothing
+    they read enters `compute_config_hash`.
 
     Success materializes `minigame_instance` rows and allocates
     `minigame_port` rows. Failure writes nothing at all — in particular it
@@ -317,6 +426,11 @@ def run_preflight(db: Session, run: EventRun, settings: Settings) -> PreflightRe
             plan = plan_allocations(db, run, tcp_ports_by_minigame_id, settings.tcp_port_range)
         except PortRangeTooSmallError as exc:
             errors.append(str(exc))
+
+    # The pins are known only where the pipeline resolved every manifest; where it did not, the
+    # missing pin is already reported and there is no image to ask about.
+    images = [] if pipeline_errors else _pinned_images(challenges, manifest_by_minigame_id)
+    errors += _runtime_errors(orchestrator, images, settings)
 
     if errors:
         return PreflightResult(passed=False, errors=errors)

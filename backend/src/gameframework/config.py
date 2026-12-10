@@ -164,13 +164,13 @@ class Settings(BaseSettings):
     # M3-Task-Plan.md Task 3, orchestrator-agent-contract.md §2.1 and §11: where the orchestrator
     # agent is and the secret it is authenticated with. `GF_AGENT_SECRET` is the name the agent
     # reads for the same secret, so one value in the deployment's secret mechanism serves both
-    # ends. Absent by default and refused where used (`services.orchestrator`), like
-    # `vault_key` and for the same reason: an installation whose stack does not run the agent
-    # yet is not a misconfigured one. A blank value is an absent one. The agent is the authority
-    # on what a valid secret is (printable ASCII, 32 characters at least) and refuses to start
-    # on any other; this side refuses only what HTTP header trimming would make unusable.
-    agent_url: str | None = None
-    agent_secret: SecretStr | None = None
+    # ends. Required, no default, like `proxy_secret`: the stack always runs the agent, so an
+    # installation without one is misconfigured and is refused at startup. A blank value is a
+    # missing one. The agent is the authority on what a valid secret is (printable ASCII, 32
+    # characters at least) and refuses to start on any other; this side refuses only what HTTP
+    # header trimming would make unusable.
+    agent_url: str
+    agent_secret: SecretStr
 
     @field_validator("frontend_origin")
     @classmethod
@@ -224,18 +224,19 @@ class Settings(BaseSettings):
 
     @field_validator("agent_url", "agent_secret", mode="before")
     @classmethod
-    def _blank_agent_setting_is_absent(cls, value: Any) -> Any:
+    def _blank_agent_setting_is_missing(cls, value: Any) -> Any:
+        # `GF_AGENT_URL=` arrives as "", a value, which no required string field would refuse.
         if isinstance(value, str) and not value.strip():
             return None
         return value
 
     @field_validator("agent_secret")
     @classmethod
-    def _agent_secret_survives_header_trimming(cls, value: SecretStr | None) -> SecretStr | None:
+    def _agent_secret_survives_header_trimming(cls, value: SecretStr) -> SecretStr:
         # HTTP trims the whitespace around a header value, so a secret that starts or ends with
         # one could never be sent to the agent as configured. The agent refuses it at its own
         # startup; refusing it here says so on this side too. The rule, never the value.
-        if value is not None and value.get_secret_value() != value.get_secret_value().strip():
+        if value.get_secret_value() != value.get_secret_value().strip():
             raise ValueError("must not start or end with whitespace")
         return value
 

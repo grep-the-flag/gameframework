@@ -82,7 +82,11 @@ class _Instance:
 
 
 class FakeAgent:
-    def __init__(self) -> None:
+    def __init__(self, *, all_images_present: bool = False) -> None:
+        # Opt-in and off by default: with it on, `query_observed_state` reports every image asked
+        # for as present, so a test that is not about the runtime need not stock the store. A test
+        # that is about image presence leaves it off and scripts `set_image`.
+        self._all_images_present = all_images_present
         # Every command received, in order, with its request. A request's credentials are
         # `SecretStr`s, so what is recorded does not render them.
         self.calls: list[tuple[str, BaseModel]] = []
@@ -256,6 +260,11 @@ class FakeAgent:
             ],
         )
 
+    def _observed_image(self, reference: str) -> ObservedImage:
+        if reference in self._images or self._all_images_present:
+            return ObservedImage(image_ref=reference, present=True, digest=_digest(reference))
+        return ObservedImage(image_ref=reference, present=False, digest=None)
+
     def query_observed_state(
         self, request: QueryObservedStateRequest, *, request_id: str | None = None
     ) -> ObservedState:
@@ -294,12 +303,7 @@ class FakeAgent:
             observed_at=datetime.now(UTC),
             runtime=self._runtime,
             instances=instances,
-            images=[
-                ObservedImage(
-                    image_ref=ref, present=ref in self._images, digest=self._images.get(ref)
-                )
-                for ref in request.image_refs
-            ],
+            images=[self._observed_image(ref) for ref in request.image_refs],
             services=Services(
                 proxy=ProxyService(
                     handle=PROXY,

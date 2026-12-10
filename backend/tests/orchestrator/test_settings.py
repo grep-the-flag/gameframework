@@ -7,16 +7,30 @@ from .conftest import OTHER_SECRET, SECRET
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GF_AGENT_SECRET", raising=False)
-    monkeypatch.delenv("GF_AGENT_URL", raising=False)
+def valid_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Both settings valid, so a test that spoils one is refused for that one alone.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_URL", "http://gf-agent:8000")
 
 
-def test_the_agent_settings_default_to_absent() -> None:
-    # Like the vault key: absence is refused where it is used (`orchestrator_from_settings`), not
-    # at boot, which would refuse an installation whose stack does not run the agent yet.
-    settings = Settings()  # type: ignore[call-arg]
-    assert (settings.agent_url, settings.agent_secret) == (None, None)
+AGENT_SETTINGS = [
+    pytest.param("GF_AGENT_URL", "agent_url", id="url"),
+    pytest.param("GF_AGENT_SECRET", "agent_secret", id="secret"),
+]
+
+
+@pytest.mark.parametrize(("variable", "field"), AGENT_SETTINGS)
+def test_startup_is_refused_without_an_agent_setting(
+    monkeypatch: pytest.MonkeyPatch, variable: str, field: str
+) -> None:
+    # Required, no default, like `proxy_secret`: the stack always runs the agent, so an
+    # installation without one is misconfigured, and `start` would find that out at the first
+    # command instead of at boot.
+    monkeypatch.delenv(variable)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [(field,)]
+    assert SECRET not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -36,13 +50,16 @@ def test_the_agent_settings_are_read_from_the_environment(
 
 
 @pytest.mark.parametrize("blank", ["", "   "])
-def test_a_blank_agent_setting_is_an_absent_one(
-    monkeypatch: pytest.MonkeyPatch, blank: str
+@pytest.mark.parametrize(("variable", "field"), AGENT_SETTINGS)
+def test_a_blank_agent_setting_is_refused_as_a_missing_one(
+    monkeypatch: pytest.MonkeyPatch, variable: str, field: str, blank: str
 ) -> None:
-    monkeypatch.setenv("GF_AGENT_SECRET", blank)
-    monkeypatch.setenv("GF_AGENT_URL", blank)
-    settings = Settings()  # type: ignore[call-arg]
-    assert (settings.agent_url, settings.agent_secret) == (None, None)
+    # `GF_AGENT_URL=` arrives as "", which is a value and not an absence; it is refused as the
+    # missing setting it is.
+    monkeypatch.setenv(variable, blank)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [(field,)]
 
 
 def test_the_agent_secret_is_not_rendered(monkeypatch: pytest.MonkeyPatch) -> None:

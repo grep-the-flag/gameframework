@@ -42,6 +42,8 @@ def _settings(data_dir: Path) -> Settings:
         tcp_port_range=(20000, 29999),
         player_network_cidr=ipaddress.ip_network("192.0.2.0/24"),
         proxy_secret=SecretStr("test-proxy-secret-0123456789-abcdef"),
+        agent_url="http://gf-agent:8000",
+        agent_secret=SecretStr("test-agent-secret-0123456789-abcdef"),
     )
 
 

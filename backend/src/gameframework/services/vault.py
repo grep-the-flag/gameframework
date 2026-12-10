@@ -1,9 +1,15 @@
 """Vault crypto and storage substrate (M2-Task-Plan.md Task 17; data-model.md
-§7; ADR-0010). Scope is exactly `vault_entry.encrypted_value` (§3.13) and
-nothing else — reward *generation* (what a `token`, `ssh_keypair`, `password`
-or `ssl_cert` is made of) is normative in SDK contract §6 and belongs to M3;
-this module is the crypto and storage substrate M3's reward generation and
-provisioning will call.
+§7; ADR-0010). Scope is the two columns that hold a reward: `vault_entry.
+encrypted_value` (§3.13) and `event_run.run_ca_encrypted` (§3.9) — reward
+*generation* (what a `token`, `ssh_keypair`, `password` or `ssl_cert` is made
+of) is normative in SDK contract §6 and lives in `services.rewards`, which
+calls this module for everything that touches the database or the key.
+
+Both columns are written so that two concurrent writers converge on one stored
+value, and both are read back after the write, because what a caller must use
+is what was stored, not what it drew: a vault entry by an insert that does
+nothing on the `(team_id, reward_definition_id)` key, the run's CA by an update
+that matches only while the column is null (§3.13, §3.9).
 
 Envelope, flat in the `bytea`, with no framing beyond fixed positions — §7's
 `{key_version, nonce, ciphertext+tag}` describes contents, not a JSON
@@ -80,7 +86,8 @@ import uuid
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from gameframework.config import Settings
@@ -183,6 +190,22 @@ class VaultCrypto:
             raise VaultAuthenticationError("vault envelope failed authentication") from exc
 
 
+def check_scope(
+    db: Session, *, run: EventRun, team: Team, reward_definition: RewardDefinition
+) -> None:
+    """§6 run/definition coherence for a vault entry: the team belongs to the run, and the
+    reward definition's producing challenge resolves against the run's own event definition.
+    Raises `TeamRunMismatchError`, or the resolver's own error for the challenge half.
+    """
+    if team.event_run_id != run.id:
+        raise TeamRunMismatchError(
+            f"team {team.id} belongs to run {team.event_run_id}, not {run.id}"
+        )
+    resolve_challenge_for_definition(
+        db, run.event_definition_id, reward_definition.producer_challenge_id
+    )
+
+
 def store_vault_value(
     db: Session,
     *,
@@ -192,34 +215,66 @@ def store_vault_value(
     value: bytes,
     settings: Settings,
 ) -> VaultEntry:
-    """Encrypts `value` and inserts the row. Does not commit (see module
-    docstring) — the caller's transaction owns the commit. Fail-closed: with
-    no vault key configured, `VaultCrypto(settings)` raises
-    `VaultUnavailableError` before the row's id is even generated, so
-    nothing is added to the session and nothing is written.
+    """Encrypts `value` and stores it for this team and reward, then returns the row that is
+    stored — which is the caller's own only when none existed. The insert does nothing on the
+    `(team_id, reward_definition_id)` key and the row is read back, so a repeat, or a writer
+    racing this one, leaves the first value in place and receives it; the value passed here is
+    simply dropped when it loses (data-model.md §3.13). Does not commit (see module docstring) —
+    the caller's transaction owns the commit. Fail-closed: with no vault key configured,
+    `VaultCrypto(settings)` raises `VaultUnavailableError` before the row's id is even
+    generated, so nothing is written.
     """
     crypto = VaultCrypto(settings)
-
-    if team.event_run_id != run.id:
-        raise TeamRunMismatchError(
-            f"team {team.id} belongs to run {team.event_run_id}, not {run.id}"
-        )
-    resolve_challenge_for_definition(
-        db, run.event_definition_id, reward_definition.producer_challenge_id
-    )
+    check_scope(db, run=run, team=team, reward_definition=reward_definition)
 
     row_id = uuid.uuid4()
-    encrypted_value = crypto.encrypt(value, row_id)
-    entry = VaultEntry(
-        id=row_id,
-        event_run_id=run.id,
-        team_id=team.id,
-        reward_definition_id=reward_definition.id,
-        encrypted_value=encrypted_value,
+    db.execute(
+        pg_insert(VaultEntry)
+        .values(
+            id=row_id,
+            event_run_id=run.id,
+            team_id=team.id,
+            reward_definition_id=reward_definition.id,
+            encrypted_value=crypto.encrypt(value, row_id),
+        )
+        .on_conflict_do_nothing(index_elements=["team_id", "reward_definition_id"])
     )
-    db.add(entry)
-    db.flush()
-    return entry
+    return db.execute(
+        select(VaultEntry).where(
+            VaultEntry.team_id == team.id,
+            VaultEntry.reward_definition_id == reward_definition.id,
+        )
+    ).scalar_one()
+
+
+def read_run_ca(db: Session, *, run: EventRun, settings: Settings) -> bytes | None:
+    """The run's CA plaintext, or `None` while the column is null. The column is re-read from
+    the database, never taken from the instance: another writer may have stored the CA since the
+    run was loaded (data-model.md §3.9).
+    """
+    crypto = VaultCrypto(settings)
+    db.refresh(run, ["run_ca_encrypted"])
+    if run.run_ca_encrypted is None:
+        return None
+    return crypto.decrypt(run.run_ca_encrypted, run.id)
+
+
+def store_run_ca(db: Session, *, run: EventRun, plaintext: bytes, settings: Settings) -> bytes:
+    """Stores `plaintext` as the run's CA only if the column is still null when the statement
+    runs, then returns what the column holds — this writer's CA, or the one that got there first
+    (data-model.md §3.9). Does not commit, for the reason `store_vault_value` does not.
+    """
+    crypto = VaultCrypto(settings)
+    db.execute(
+        update(EventRun)
+        .where(EventRun.id == run.id, EventRun.run_ca_encrypted.is_(None))
+        .values(run_ca_encrypted=crypto.encrypt(plaintext, run.id)),
+        execution_options={"synchronize_session": False},
+    )
+    db.refresh(run, ["run_ca_encrypted"])
+    stored = run.run_ca_encrypted
+    assert stored is not None  # written above, or by the writer that got there first
+    return crypto.decrypt(stored, run.id)
 
 
 def read_vault_value(

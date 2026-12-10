@@ -67,9 +67,10 @@ def _snapshot(world: World) -> dict[str, Any]:
     instances = world.db.execute(select(MinigameInstance)).scalars().all()
     return {
         "rows": sorted((str(r.team_id), r.state.value, r.provision_attempts) for r in rows),
+        # `health` is left out: recording it is an observation, which the sweep may write
+        # (test_crash_recovery.py); everything that corrects is a job.
         "instances": sorted(
-            (str(i.id), i.management_token_encrypted, i.container_ref, i.health.value)
-            for i in instances
+            (str(i.id), i.management_token_encrypted, i.container_ref) for i in instances
         ),
         "vault": world.vault_entries(),
         "teams": sorted(world.game.teams),

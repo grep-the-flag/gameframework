@@ -27,9 +27,17 @@ the domain and calls no command on the agent:
     instance that cannot be asked is skipped and named in the log, never acted on: its silence says
     nothing about its teams.
 
-The runtime's observed state is **not** read here: none of the three needs it (the first two are the
-database alone, the third is the minigame's own answer). Restarting a crashed game, which the agent
-contract's observed state is for, is a finding of its own that this sweep does not make yet.
+(d) **A crashed game.** There is no restart policy (orchestrator-agent-contract.md §3.4): a
+    container that exits stays exited until this sweep sees it, so the reconcile interval is the
+    longest a crashed game stays down. For the instances of a `running` or `paused` run the sweep
+    asks the agent **once** for the observed state, **records** each instance's health and
+    `last_health_at` — an observation, which the sweep may write — and enqueues a `start_instance`
+    job for an instance whose main or companion container is not running. An agent that cannot be
+    asked leaves the sweep recording and enqueuing nothing of this kind, and it says so.
+
+Findings (a) to (c) read no runtime state: the first two are the database alone, the third is the
+minigame's own answer. An instance the runtime holds nothing of needs a removal and a deploy, which
+`start_instance` cannot do; the sweep records it unhealthy and goes no further.
 """
 
 import logging
@@ -45,10 +53,17 @@ from gameframework.db.models.authoring import Challenge
 from gameframework.db.models.infrastructure import Job, JobState
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
-from gameframework.db.models.runtime import MinigameInstance
-from gameframework.services import jobs, provisioning, start_job
-from gameframework.services.jobs import Lease
-from gameframework.services.orchestrator import management_base_url, orchestrator_from_settings
+from gameframework.db.models.runtime import InstanceHealth, MinigameInstance
+from gameframework.services import definitions, jobs, provisioning, start_job
+from gameframework.services.jobs import Lease, PermanentJobError
+from gameframework.services.orchestrator import (
+    AgentError,
+    command_bound_seconds,
+    management_base_url,
+    orchestrator_from_settings,
+)
+from gameframework.services.orchestrator_models import InstanceRequest, QueryObservedStateRequest
+from gameframework.services.start_job import probe_health as probe_health
 
 _logger = logging.getLogger(__name__)
 
@@ -103,6 +118,7 @@ def handle(db: Session, job: Job, lease: Lease) -> None:
     _remove_what_a_created_run_left(db)
     _revive_provisions_without_a_job(db)
     _repair_teams_an_instance_lost(db, lease, settings)
+    _observe_the_runtime(db, lease, settings)
 
 
 def _live_keys(db: Session, job_type: str) -> set[str]:
@@ -255,3 +271,106 @@ def remove_instance_handle(db: Session, job: Job, lease: Lease) -> None:
     problem = start_job.remove_one(db, lease, orchestrator, instance)
     if problem is not None:
         raise RemovalError(problem)
+
+
+# ---------------------------------------------------------------------------
+# (d) the runtime: health recorded, a crashed game started again
+# ---------------------------------------------------------------------------
+
+
+def _observe_the_runtime(db: Session, lease: Lease, settings: Settings) -> None:
+    rows = db.execute(
+        select(MinigameInstance, EventRun)
+        .join(EventRun, EventRun.id == MinigameInstance.event_run_id)
+        .where(
+            EventRun.status.in_(_PLAYING),
+            MinigameInstance.management_token_encrypted.is_not(None),
+        )
+        .order_by(MinigameInstance.id)
+    ).all()
+    if not rows:
+        return
+    orchestrator = orchestrator_from_settings(settings)
+    jobs.fence(db, lease, command_bound_seconds("query_observed_state"))
+    try:
+        state = orchestrator.query_observed_state(
+            QueryObservedStateRequest(
+                instance_ids=[str(instance.id) for instance, _ in rows], image_refs=[]
+            )
+        )
+    except AgentError as exc:
+        _logger.warning(
+            "reconcile could not ask the agent for the observed state of %d instances (%s): "
+            "no health recorded, no instance started",
+            len(rows),
+            exc.code or exc.status or exc.detail,
+        )
+        return
+    observed = {i.instance_id: i for i in state.instances}
+    for instance, run in rows:
+        held = observed.get(str(instance.id))
+        states = {c.role: c.state for c in held.containers} if held is not None else {}
+        roles = ["main", "companion"] if instance.companion_image_ref is not None else ["main"]
+        stopped = [role for role in roles if states.get(role) != "running"]
+        if held is not None and stopped:
+            jobs.enqueue(
+                db,
+                jobs.START_INSTANCE_JOB_TYPE,
+                str(instance.id),
+                {"event_run_id": str(run.id), "instance_id": str(instance.id)},
+            )
+        healthy = not stopped and _main_answers(db, instance, run)
+        instance.health = InstanceHealth.healthy if healthy else InstanceHealth.unhealthy
+        instance.last_health_at = datetime.now(UTC)
+
+
+def _main_answers(db: Session, instance: MinigameInstance, run: EventRun) -> bool:
+    """SDK contract §4.6 through the worker's own probe: the main container answers
+    `/internal/health` with a `200`. No manifest to read the port from is no answer."""
+    challenge = db.execute(
+        select(Challenge)
+        .where(
+            Challenge.event_definition_id == run.event_definition_id,
+            Challenge.minigame_id == instance.minigame_id,
+        )
+        .order_by(Challenge.order_num)
+        .limit(1)
+    ).scalar_one()
+    manifest = definitions.pinned_manifest(db, challenge)
+    if manifest is None:
+        return False
+    base = management_base_url(instance.id, manifest["http"]["port"])
+    return probe_health(f"{base}/internal/health")
+
+
+class StartInstanceError(PermanentJobError):
+    """A `start_instance` the agent refuses for good, named. Nothing is removed."""
+
+
+def start_instance_handle(db: Session, job: Job, lease: Lease) -> None:
+    """Start an instance's containers again, main first (agent contract §5.4). Nothing to do for an
+    instance that is not deployed or whose run is not playing. A container missing from the
+    instance is `instance_conflict`: the agent recreates nothing, and the recovery — removing the
+    instance and deploying it again — is an operator's decision, so the job ends `dead` naming it
+    and removes nothing."""
+    instance = db.get(MinigameInstance, uuid.UUID(job.payload["instance_id"]))
+    if instance is None or instance.management_token_encrypted is None:
+        return
+    run = db.get(EventRun, instance.event_run_id)
+    if run is None or run.status not in _PLAYING:
+        return
+    orchestrator = orchestrator_from_settings(get_settings())
+    jobs.fence(db, lease, command_bound_seconds("start_instance"))
+    try:
+        orchestrator.start_instance(InstanceRequest(instance_id=str(instance.id)))
+    except AgentError as exc:
+        if exc.transient:
+            raise
+        if exc.code == "instance_conflict":
+            raise StartInstanceError(
+                f"instance {instance.id}: a container is missing (instance_conflict); nothing was "
+                "removed, and the instance needs a removal and a new deploy"
+            ) from exc
+        raise StartInstanceError(
+            f"instance {instance.id}: the agent refused start_instance ({exc.code or exc.status})"
+        ) from exc

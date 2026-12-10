@@ -58,6 +58,7 @@ def production_handlers() -> dict[str, jobs.Handler]:
         jobs.TEARDOWN_JOB_TYPE: provisioning.teardown,
         jobs.RECONCILE_JOB_TYPE: reconcile.handle,
         jobs.REMOVE_INSTANCE_JOB_TYPE: reconcile.remove_instance_handle,
+        jobs.START_INSTANCE_JOB_TYPE: reconcile.start_instance_handle,
     }
 
 

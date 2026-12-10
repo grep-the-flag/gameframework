@@ -70,6 +70,7 @@ PROVISION_JOB_TYPE: Final = "provision"
 TEARDOWN_JOB_TYPE: Final = "teardown"
 RECONCILE_JOB_TYPE: Final = "reconcile"
 REMOVE_INSTANCE_JOB_TYPE: Final = "remove_instance"
+START_INSTANCE_JOB_TYPE: Final = "start_instance"
 
 MAX_ATTEMPTS: dict[str, int] = {
     # Eight attempts back off for 1+2+4+8+16+32+60 = 123 s: long enough to ride out an agent or

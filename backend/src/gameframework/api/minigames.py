@@ -18,6 +18,7 @@ from gameframework.api.deps import current_session, get_orchestrator
 from gameframework.api.errors import ProblemError, not_found
 from gameframework.api.pagination import paginate
 from gameframework.db.models.authoring import Challenge
+from gameframework.db.models.feedback import AuditScope
 from gameframework.db.models.identity import Role
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
@@ -30,6 +31,7 @@ from gameframework.db.models.runtime import (
 )
 from gameframework.db.session import get_session
 from gameframework.services import definitions, jobs
+from gameframework.services.audit import write_audit
 from gameframework.services.orchestrator import AgentError, Orchestrator
 from gameframework.services.orchestrator_models import ObservedInstance, QueryObservedStateRequest
 from gameframework.services.runs import resolve_current_run
@@ -250,6 +252,9 @@ def provision_retry(
     row first, because a job that finds `provision_failed` does nothing. What the row recorded
     stays: when the team began the challenge, and how many calls were made so far.
 
+    Audited (api-surface.md §2.17), in `participant` scope — it acts on one team's challenge in this
+    run — and in the same transaction, so the state, the job and the record stand or fall together.
+
     Refused `409 run_not_running` outside `running`/`paused` (the instance is gone with the run),
     and `409 provision_not_failed` for a challenge of this minigame that is in any other state — a
     retry of something that is not parked would run a second provision beside the first."""
@@ -290,6 +295,21 @@ def provision_retry(
             "team_id": str(team.id),
             "challenge_id": str(challenge.id),
         },
+    )
+    write_audit(
+        db,
+        actor_user_id=auth.user.id,
+        scope=AuditScope.participant,
+        event_run_id=run.id,
+        action="provision_retried",
+        target_type="team",
+        target_id=team.id,
+        details={
+            "team_id": str(team.id),
+            "challenge_id": str(challenge.id),
+            "instance_id": str(instance.id),
+        },
+        commit=False,
     )
     db.commit()
     return ProvisionRetryOut(

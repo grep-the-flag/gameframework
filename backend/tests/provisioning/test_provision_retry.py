@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from gameframework.db.models.feedback import AuditLog, AuditScope
 from gameframework.db.models.identity import Role
 from gameframework.db.models.infrastructure import Job, JobState
 from gameframework.db.models.play import TeamChallengeState
@@ -227,3 +228,40 @@ def test_a_team_with_no_challenge_on_this_minigame_is_a_404(
 
     assert response.status_code == 404
     assert response.json()["code"] == "object_not_found"
+
+
+def test_a_retry_is_audited_with_the_ids_it_acted_on(
+    client: TestClient, make_world: MakeWorld
+) -> None:
+    world = _parked_world(make_world)
+    admin = login(client, world.db, Role.gameadmin)
+    assert _audits(world.db) == []  # none before
+
+    assert _retry(client, world).status_code == 202
+
+    [entry] = _audits(world.db)
+    assert entry.scope is AuditScope.participant
+    assert entry.event_run_id == world.run.id
+    assert entry.actor_user_id == admin.id
+    assert entry.target_type == "team"
+    assert entry.target_id == world.team.id
+    assert entry.details == {
+        "team_id": str(world.team.id),
+        "challenge_id": str(world.challenge.id),
+        "instance_id": str(world.instance.id),
+    }
+
+
+def test_a_refused_retry_writes_no_audit_row(client: TestClient, make_world: MakeWorld) -> None:
+    world = make_world(row_state=State.active)
+    login(client, world.db, Role.admin)
+
+    assert _retry(client, world).status_code == 409
+
+    assert _audits(world.db) == []
+
+
+def _audits(db: Session) -> list[AuditLog]:
+    return list(
+        db.execute(select(AuditLog).where(AuditLog.action == "provision_retried")).scalars()
+    )

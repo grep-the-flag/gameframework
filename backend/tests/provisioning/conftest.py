@@ -371,6 +371,7 @@ def make_world(
         monkeypatch.setattr(reconcile, "orchestrator_from_settings", agent_for)
         executor.register(jobs.RECONCILE_JOB_TYPE, reconcile.handle)
         executor.register(jobs.REMOVE_INSTANCE_JOB_TYPE, reconcile.remove_instance_handle)
+        executor.register(jobs.START_INSTANCE_JOB_TYPE, reconcile.start_instance_handle)
         monkeypatch.setattr(provisioning, "get_settings", lambda: settings)
         monkeypatch.setattr(provisioning, "open_client", game.client)
         monkeypatch.setattr(provisioning, "POLL_SECONDS", 0.001)

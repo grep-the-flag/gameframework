@@ -96,6 +96,9 @@ class FakeAgent:
         self._proxy_ports: list[int] = []
         self._unbound: set[int] = set()
         self._failures: dict[str, list[AgentError]] = {}
+        self._late_failures: dict[str, list[AgentError]] = {}
+        self._scripted_states: dict[tuple[str, Role], tuple[ContainerState, int | None]] = {}
+        self._proxy_report: tuple[bool, list[int] | None] = (True, None)
         self._runtime = Runtime(driver="compose", security_options=[])
         self._ingress: tuple[ContainerState, Health] = ("running", "healthy")
 
@@ -107,9 +110,19 @@ class FakeAgent:
         else:
             self._images.pop(reference, None)
 
-    def fail_next(self, command: str, error: AgentError) -> None:
-        """The next `command` raises `error` once; it is still recorded."""
-        self._failures.setdefault(command, []).append(error)
+    def fail_next(self, command: str, error: AgentError, *, after_effect: bool = False) -> None:
+        """The next `command` raises `error` once; it is still recorded.
+
+        With `after_effect` the command does what it does and *then* raises: a `504` the contract
+        defines as an unknown outcome (§1), which the runtime call outlives. Only `deploy_instance`
+        and `remove_instance` take it — the two a caller must read the observed state after."""
+        queue = self._late_failures if after_effect else self._failures
+        queue.setdefault(command, []).append(error)
+
+    def script_proxy(self, *, healthy: bool = True, configured: list[int] | None = None) -> None:
+        """What `apply_proxy_entrypoints` reports of the proxy: whether its ping answered, and, when
+        given, the entrypoint set it came up with in place of the requested one."""
+        self._proxy_report = (healthy, configured)
 
     def script_unbound_ports(self, ports: set[int]) -> None:
         self._unbound = set(ports)
@@ -125,7 +138,13 @@ class FakeAgent:
     def script_container_state(
         self, instance_id: str, role: Role, state: ContainerState, *, exit_code: int | None = None
     ) -> None:
-        for container in self._instances[instance_id].containers:
+        """Set a container's state. For an instance not deployed yet it takes effect once its
+        deploy has answered — a container that came up (§5.1 step 8) and then went down."""
+        instance = self._instances.get(instance_id)
+        if instance is None:
+            self._scripted_states[(instance_id, role)] = (state, exit_code)
+            return
+        for container in instance.containers:
             if container.role == role:
                 container.state = state
                 container.exit_code = exit_code
@@ -138,10 +157,20 @@ class FakeAgent:
         if queued:
             raise queued.pop(0)
 
+    def _raise_late(self, command: str) -> None:
+        queued = self._late_failures.get(command)
+        if queued:
+            raise queued.pop(0)
+
     def deploy_instance(
         self, request: DeployInstanceRequest, *, request_id: str | None = None
     ) -> DeployInstanceResponse:
         self._receive("deploy_instance", request)
+        response = self._deploy(request)
+        self._raise_late("deploy_instance")
+        return response
+
+    def _deploy(self, request: DeployInstanceRequest) -> DeployInstanceResponse:
         existing = self._instances.get(request.instance_id)
         if existing is not None:
             if existing.request != request:
@@ -180,7 +209,12 @@ class FakeAgent:
                 members.append(PROXY)
             instance.members[network.name] = members
         self._instances[request.instance_id] = instance
-        return self._deployed(instance, already=False)
+        response = self._deployed(instance, already=False)
+        for container in containers:
+            scripted = self._scripted_states.pop((request.instance_id, container.role), None)
+            if scripted is not None:
+                container.state, container.exit_code = scripted
+        return response
 
     @staticmethod
     def _joins(kind: NetworkKind, role: Role, request: DeployInstanceRequest) -> bool:
@@ -209,6 +243,11 @@ class FakeAgent:
         self, request: InstanceRequest, *, request_id: str | None = None
     ) -> RemoveInstanceResponse:
         self._receive("remove_instance", request)
+        response = self._remove(request)
+        self._raise_late("remove_instance")
+        return response
+
+    def _remove(self, request: InstanceRequest) -> RemoveInstanceResponse:
         instance = self._instances.pop(request.instance_id, None)
         if instance is None:
             return RemoveInstanceResponse(
@@ -328,11 +367,12 @@ class FakeAgent:
             # The set is final before the first deploy (§5.6).
             raise AgentError(409, "instances_present", None, transient=False)
         self._proxy_ports = list(request.ports)
+        healthy, configured = self._proxy_report
         return ApplyProxyEntrypointsResponse(
             run_id=request.run_id,
             recreated=changed,
-            proxy=ProxyReport(handle=PROXY, state="running", healthy=True),
-            configured=list(request.ports),
+            proxy=ProxyReport(handle=PROXY, state="running", healthy=healthy),
+            configured=list(request.ports) if configured is None else configured,
             bound=[p for p in request.ports if p not in self._unbound],
             missing=[p for p in request.ports if p in self._unbound],
         )

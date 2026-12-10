@@ -275,7 +275,7 @@ class _PinnedImage:
     reference: str
 
 
-def _pinned_reference(image: str, digest: str) -> str:
+def pinned_reference(image: str, digest: str) -> str:
     """The reference the agent is asked about: the manifest's repository at the digest the run
     pinned. The pin is the authority, so a digest the manifest's own `image` may carry is dropped
     rather than compared (orchestrator-agent-contract.md §3.5: a digest-pinned reference)."""
@@ -295,7 +295,7 @@ def _pinned_images(
             _PinnedImage(
                 challenge.minigame_id,
                 "main",
-                _pinned_reference(manifest["image"], challenge.minigame_image_digest),
+                pinned_reference(manifest["image"], challenge.minigame_image_digest),
             )
         )
         companion: dict[str, Any] | None = manifest.get("companion")
@@ -308,7 +308,7 @@ def _pinned_images(
                 _PinnedImage(
                     challenge.minigame_id,
                     "companion",
-                    _pinned_reference(companion["image"], digest),
+                    pinned_reference(companion["image"], digest),
                 )
             )
     return images

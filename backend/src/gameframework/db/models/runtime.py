@@ -41,6 +41,10 @@ class MinigameInstance(Base):
             "(companion_image_ref IS NULL) = (companion_image_digest IS NULL)",
             name="ck_minigame_instance_companion_image_pair",
         ),
+        CheckConstraint(
+            "peer_token_encrypted IS NULL OR companion_image_ref IS NOT NULL",
+            name="ck_minigame_instance_peer_token_needs_companion",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -57,6 +61,8 @@ class MinigameInstance(Base):
     resources_override: Mapped[dict[str, Any] | None]
     container_ref: Mapped[str | None]
     companion_container_ref: Mapped[str | None]
+    management_token_encrypted: Mapped[bytes | None]
+    peer_token_encrypted: Mapped[bytes | None]
     health: Mapped[InstanceHealth] = mapped_column(
         Enum(InstanceHealth, name="minigame_instance_health")
     )

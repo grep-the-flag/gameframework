@@ -151,6 +151,29 @@ def create_run(db: Session, definition: EventDefinition) -> EventRun:
     return run
 
 
+def check_start_preconditions(db: Session, run: EventRun, settings: Settings) -> None:
+    """The three things `start` requires before it acts (api-surface.md §2.6): the run is
+    `created`, no other run is `running` or `paused`, and its preflight is current — passed, hash
+    still matching, `compute_config_hash` re-run fresh and compared against the stored one, never
+    trusted stale. The route refuses on them and the `start` job checks them again before its first
+    step, so one function answers for both."""
+    if run.status is not RunStatus.created:
+        raise RunNotCreatedError()
+
+    active_exists = (
+        db.execute(select(EventRun.id).where(EventRun.status.in_(_ACTIVE_STATUSES)).limit(1))
+        .scalars()
+        .first()
+        is not None
+    )
+    if active_exists:
+        raise ActiveRunExistsError()
+
+    current_hash = compute_config_hash(db, run, settings)
+    if run.preflight_passed_at is None or run.preflight_config_hash != current_hash:
+        raise PreflightNotCurrentError()
+
+
 def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUID) -> None:
     """`POST /runs/{id}/transition` `start` (api-surface.md §2.6): admin-
     only at the route (checked there, not here — a role gate belongs
@@ -173,21 +196,7 @@ def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUI
     same table is marked `—` — the check stays unaudited, only the
     transition it gates is.
     """
-    if run.status is not RunStatus.created:
-        raise RunNotCreatedError()
-
-    active_exists = (
-        db.execute(select(EventRun.id).where(EventRun.status.in_(_ACTIVE_STATUSES)).limit(1))
-        .scalars()
-        .first()
-        is not None
-    )
-    if active_exists:
-        raise ActiveRunExistsError()
-
-    current_hash = compute_config_hash(db, run, settings)
-    if run.preflight_passed_at is None or run.preflight_config_hash != current_hash:
-        raise PreflightNotCurrentError()
+    check_start_preconditions(db, run, settings)
 
     teams = db.execute(select(Team).where(Team.event_run_id == run.id)).scalars().all()
     challenges = (

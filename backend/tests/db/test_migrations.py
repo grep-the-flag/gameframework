@@ -22,6 +22,9 @@ ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
 # The last revision of M2 — what an installation upgrades *from*.
 M2_HEAD = "747148e09c2b"
 
+# The revision before `event_run.run_ca_encrypted` — what that column's installation upgrades from.
+INSTANCE_CREDENTIALS_HEAD = "3c9d41e7b2a8"
+
 ADMIN_DATABASE_URL = os.environ.get(
     "GF_DATABASE_URL",
     "postgresql+psycopg://gameframework:gameframework@localhost:5432/gameframework",
@@ -262,3 +265,83 @@ def test_downgrade_to_the_m2_head_removes_the_companion_columns_and_the_containe
         "companion_container_ref",
     } & _column_names(fresh_database_url, "minigame_instance")
     assert "minigame_port_container" not in _enum_type_names(fresh_database_url)
+
+
+def _column_type(database_url: URL, table: str, column: str) -> tuple[str, str]:
+    """(data_type, is_nullable) of one column, from the catalog rather than from the model."""
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT data_type, is_nullable FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = :t AND column_name = :c"
+                ),
+                {"t": table, "c": column},
+            ).one()
+            return row[0], row[1]
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_adds_run_ca_encrypted_as_a_nullable_bytea_and_leaves_existing_runs_null(
+    fresh_database_url: URL,
+) -> None:
+    """data-model.md §3.9: `run_ca_encrypted` is a nullable `bytea` — null until the run first
+    needs a CA, and forever for an event producing no `ssl_cert`. A run row written before the
+    revision therefore has no CA after it, and nothing else about it moves."""
+    cfg = _alembic_config(fresh_database_url)
+    command.upgrade(cfg, INSTANCE_CREDENTIALS_HEAD)
+    assert "run_ca_encrypted" not in _column_names(fresh_database_url, "event_run")
+    ids = {name: uuid.uuid4() for name in ("definition", "run")}
+
+    engine = create_engine(fresh_database_url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO event_definition (id, slug, source_version, name, story, status, "
+                    "revision, unlock_mode, scoring_mode, language_default, contract_version, "
+                    "gamemaster_enabled, privacy_notice_md) VALUES (:id, 'old', '1.0.0', "
+                    "'{}', '{}', 'published', 1, 'manual', 'casual', 'en', '>=0.1,<1.0', "
+                    "false, 'notice')"
+                ),
+                {"id": ids["definition"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO event_run (id, event_definition_id, definition_revision, status, "
+                    "unlock_mode, scoring_mode, participation_mode, gamemaster_enabled, "
+                    "language_default, grace_period_days, export_state) VALUES (:id, :definition, "
+                    "7, 'created', 'manual', 'casual', 'teams', false, 'en', 11, 'pending')"
+                ),
+                {"id": ids["run"], "definition": ids["definition"]},
+            )
+
+        command.upgrade(cfg, "head")
+
+        with engine.connect() as conn:
+            run = conn.execute(
+                text(
+                    "SELECT run_ca_encrypted, definition_revision, grace_period_days FROM event_run"
+                )
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert _column_type(fresh_database_url, "event_run", "run_ca_encrypted") == ("bytea", "YES")
+    assert tuple(run) == (None, 7, 11)
+
+
+def test_downgrade_to_the_instance_credentials_head_removes_run_ca_encrypted(
+    fresh_database_url: URL,
+) -> None:
+    cfg = _alembic_config(fresh_database_url)
+    command.upgrade(cfg, "head")
+    assert "run_ca_encrypted" in _column_names(fresh_database_url, "event_run")
+
+    command.downgrade(cfg, INSTANCE_CREDENTIALS_HEAD)
+
+    assert "run_ca_encrypted" not in _column_names(fresh_database_url, "event_run")
+    # The revision below it is untouched: its own columns are still there.
+    assert "management_token_encrypted" in _column_names(fresh_database_url, "minigame_instance")

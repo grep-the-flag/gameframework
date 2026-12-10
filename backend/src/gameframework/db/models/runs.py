@@ -60,6 +60,7 @@ class EventRun(Base):
     language_default: Mapped[str]
     grace_period_days: Mapped[int]
     otp_lifetime_minutes: Mapped[int] = mapped_column(default=5, server_default="5")
+    run_ca_encrypted: Mapped[bytes | None]
     finished_at: Mapped[datetime | None]
     grace_deadline_at: Mapped[datetime | None]
     export_state: Mapped[ExportState] = mapped_column(

@@ -5,24 +5,18 @@ and lives elsewhere; this file is issuance only.
 """
 
 import secrets
-import string
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session as DbSession
 
 from gameframework.db.models.identity import User
 from gameframework.db.models.runs import EventRun
+from gameframework.services.alphabet import UNAMBIGUOUS_ALPHABET
 from gameframework.services.passwords import hash_password
 
 # ADR-0007 "OTP properties" — Format: "8 characters from an unambiguous
-# alphabet (no 0/O, 1/l)". Only those four are named as excluded; every
-# other digit and letter, upper- and lowercase, stays in.
-_AMBIGUOUS = frozenset("0O1l")
-_ALPHABET = "".join(
-    ch
-    for ch in string.ascii_uppercase + string.ascii_lowercase + string.digits
-    if ch not in _AMBIGUOUS
-)
+# alphabet (no 0/O, 1/l)"; the alphabet is `services.alphabet`'s, shared with
+# the password reward (SDK contract section 6).
 _OTP_LENGTH = 8
 
 
@@ -39,7 +33,7 @@ def issue_otp(db: DbSession, target_user: User, run: EventRun) -> str:
     a single overwrite, which is what clears `otp_consumed_at` even for a
     fresh code that was never consumed (data-model.md §3.1).
     """
-    raw_otp = "".join(secrets.choice(_ALPHABET) for _ in range(_OTP_LENGTH))
+    raw_otp = "".join(secrets.choice(UNAMBIGUOUS_ALPHABET) for _ in range(_OTP_LENGTH))
     target_user.otp_hash = hash_password(raw_otp)
     target_user.otp_expires_at = datetime.now(UTC) + timedelta(minutes=run.otp_lifetime_minutes)
     target_user.otp_consumed_at = None

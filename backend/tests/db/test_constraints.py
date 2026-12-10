@@ -1121,3 +1121,18 @@ def test_event_definition_delete_restricted_while_run_exists(db_session: Session
         db_session.flush()
     _assert_violates(exc_info, "event_run_event_definition_id_fkey")
     db_session.rollback()
+
+
+def test_event_run_ca_column_is_null_until_written_and_round_trips_bytes(
+    db_session: Session,
+) -> None:
+    """§3.9: `run_ca_encrypted` is null until the run first needs it, and holds the envelope
+    bytes verbatim once written."""
+    run = make_event_run(db_session)
+    assert run.run_ca_encrypted is None
+
+    run.run_ca_encrypted = b"\x01envelope"
+    db_session.flush()
+    db_session.expire(run)
+
+    assert run.run_ca_encrypted == b"\x01envelope"

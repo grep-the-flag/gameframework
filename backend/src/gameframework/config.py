@@ -1,5 +1,6 @@
 import base64
 import binascii
+import ipaddress
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -19,8 +20,9 @@ _VAULT_KEY_MAX_VERSION = 255
 # orchestrator-agent-contract.md §2.1's secret form, which Daniel ruled the proxy secret shares
 # (M3 Task 6): printable ASCII, at least 32 characters.
 _SHARED_SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
-# GF_EVENT_DOMAIN (Task 8): labels of [a-z0-9-], none empty, so no leading or trailing dot.
-_EVENT_DOMAIN_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
+# GF_EVENT_DOMAIN (Task 8) and GF_PLAYER_TCP_HOST (M3 Task 11): labels of [a-z0-9-], none empty,
+# so no leading or trailing dot.
+_LOWERCASE_DNS_NAME_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
 
 
 class VaultKey(NamedTuple):
@@ -201,11 +203,31 @@ class Settings(BaseSettings):
         # Daniel's ruling (M3 Task 8): instance hostnames are stored as `<label>.<event_domain>`,
         # and forward-auth compares them with the lowercased host Traefik routed, so a domain in
         # any other form would deny every team without a word.
-        if not _EVENT_DOMAIN_RE.fullmatch(value):
+        if not _LOWERCASE_DNS_NAME_RE.fullmatch(value):
             raise ValueError(
                 "must be a lowercase DNS name: labels of a-z, 0-9 and '-', "
                 "no leading or trailing dot"
             )
+        return value
+
+    @field_validator("player_tcp_host")
+    @classmethod
+    def _player_tcp_host_is_a_dns_name_or_an_ip_literal(cls, value: str) -> str:
+        # Daniel's ruling (M3 Task 11): the host is a certificate's subject alternative name (SDK
+        # contract section 6, the certificate profile) — a lowercase DNS name, or an IP literal,
+        # which the certificate then carries as an iPAddress rather than a dNSName. A zone id
+        # ("fe80::1%eth0") parses as an address but is not one a certificate can name.
+        if "%" not in value:
+            try:
+                ipaddress.ip_address(value)
+            except ValueError:
+                pass
+            else:
+                return value
+        # A name whose last label is all digits is no hostname (RFC 3696 section 2): `300.1.1.1`
+        # is a malformed address, and a certificate would carry it as a dNSName nothing matches.
+        if not _LOWERCASE_DNS_NAME_RE.fullmatch(value) or value.rsplit(".", 1)[-1].isdigit():
+            raise ValueError("must be a lowercase DNS name or an IP address literal")
         return value
 
     @field_validator("proxy_secret")

@@ -1056,15 +1056,15 @@ def test_the_pair_web_fixture_provisions_a_marker_in_its_companion_over_the_game
     management = _held(held, "mgmt")
     token = _token(body, "management_token") or ""
     assert _http(docker_client, management, "POST", provision, token, team) == (
-        200,
-        '{"team_id": "red"}',
+        202,
+        '{"state": "provisioning"}',
     )
     marker = _http(docker_client, _held(held, "game"), "GET", "http://companion:8080/marker/red")
     assert marker == (200, "marked:red")
     # Each credential opens only its own door.
     peer = _token(body, "peer_token") or ""
-    assert _http(docker_client, management, "POST", provision, peer, team) == (401, "{}")
-    assert _http(docker_client, management, "POST", provision, "", team) == (401, "{}")
+    assert _http(docker_client, management, "POST", provision, peer, team) == (401, "")
+    assert _http(docker_client, management, "POST", provision, "", team) == (401, "")
 
 
 def test_a_game_that_reaches_for_the_network_at_start_up_stays_running_and_never_becomes_healthy(

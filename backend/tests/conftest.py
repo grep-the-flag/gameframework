@@ -91,12 +91,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import Connection, create_engine, text
+from sqlalchemy import Connection, create_engine, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session
 
 from gameframework.api.deps import get_orchestrator
-from gameframework.config import get_settings
+from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import (
     Challenge,
     ChallengeDependency,
@@ -121,8 +121,11 @@ from gameframework.db.models.runtime import (
 )
 from gameframework.db.session import get_session
 from gameframework.main import app
+from gameframework.services import jobs, start_job
+from gameframework.services.preflight import pinned_reference
 
 from .fake_agent import FakeAgent
+from .jobs.conftest import JobExecutor
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
@@ -356,6 +359,59 @@ def client(db_session: Session) -> Iterator[TestClient]:
     need not fetch or attach one themselves.
     """
     yield from _test_client(db_session, _CsrfInjectingTestClient)
+
+
+class StartJobs:
+    """The one way a test gets a run started through the route (api-surface.md §2.6): `start`
+    enqueues a durable job and answers `202`, and the run is `created` until a worker has run it.
+    `settle` is that worker, for the jobs due now: the `start` handler on the H1 executor, over a
+    `FakeAgent` whose store holds every image the run's instances pin and whose instances all
+    answer health, so a start whose preconditions held runs to `running`. A test about the job
+    itself — a failing agent, an unhealthy instance, a lost lease — drives the executor itself
+    (tests/runs/test_start_job.py)."""
+
+    def __init__(self, db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._db = db
+        self.agent = FakeAgent()
+        settings = get_settings().model_copy(update={"vault_key": (1, os.urandom(32))})
+
+        def healthy(url: str) -> bool:
+            return True
+
+        def agent_for(_settings: Settings) -> FakeAgent:
+            return self.agent
+
+        monkeypatch.setattr(start_job, "get_settings", lambda: settings)
+        monkeypatch.setattr(start_job, "orchestrator_from_settings", agent_for)
+        monkeypatch.setattr(start_job, "probe_health", healthy)
+        self._executor = JobExecutor(db)
+        self._executor.register(jobs.START_JOB_TYPE, start_job.handle)
+
+    def settle(self) -> list[Job]:
+        """Run every job that is due, and return them in the order they ran."""
+        for instance in self._db.execute(select(MinigameInstance)).scalars():
+            self.agent.set_image(pinned_reference(instance.image_ref, instance.image_digest))
+            if instance.companion_image_ref and instance.companion_image_digest:
+                self.agent.set_image(
+                    pinned_reference(instance.companion_image_ref, instance.companion_image_digest)
+                )
+        ran: list[Job] = []
+        while (job := self._executor.tick()) is not None:
+            ran.append(job)
+        return ran
+
+    def start(self, client: TestClient, run_id: uuid.UUID | str) -> httpx.Response:
+        """`POST /runs/{id}/transition` `start`, then the job it enqueued, if it enqueued one.
+        Returns the route's own response."""
+        response = client.post(f"/api/v1/runs/{run_id}/transition", json={"action": "start"})
+        if response.status_code == 202:
+            self.settle()
+        return response
+
+
+@pytest.fixture()
+def start_jobs(db_session: Session, monkeypatch: pytest.MonkeyPatch) -> StartJobs:
+    return StartJobs(db_session, monkeypatch)
 
 
 # --------------------------------------------------------------------------

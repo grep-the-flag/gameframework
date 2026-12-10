@@ -245,6 +245,11 @@ class MatrixRow:
     covered_by: str | None = None
     """Where this row's authorization behavior is actually tested, when
     this generator does not — required whenever `generatable=False`."""
+    completes_in_job: bool = False
+    """The route accepts the action (`202`) and a durable job completes
+    it — `start` (api-surface.md §2.6). What the action writes, its audit
+    row included, lands when that job has run, so the audit test settles
+    the job before it looks."""
 
 
 # ---------------------------------------------------------------------------
@@ -687,6 +692,7 @@ MATRIX: list[MatrixRow] = [
         scoped_id_field="run_id",
         lifecycle=frozenset({RunStatus.created}),
         audited=True,
+        completes_in_job=True,
     ),
     MatrixRow(
         name="runs_pause",

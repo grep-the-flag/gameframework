@@ -45,6 +45,7 @@ from gameframework.services.passwords import hash_password
 from gameframework.services.preflight import compute_config_hash
 
 from ..conftest import (
+    StartJobs,
     make_blocked_address,
     make_challenge,
     make_event_definition,
@@ -831,7 +832,7 @@ _AUDITED_ROWS = [row for row in ACTIVE_ROWS if row.audited]
 
 @pytest.mark.parametrize("row", _AUDITED_ROWS, ids=[row.name for row in _AUDITED_ROWS])
 def test_audited_action_writes_audit_log(
-    row: MatrixRow, client: TestClient, db_session: Session
+    row: MatrixRow, client: TestClient, db_session: Session, start_jobs: StartJobs
 ) -> None:
     scenario = SCENARIOS[row.name](db_session)
     actor, password = next(iter(scenario.allowed.values()))
@@ -839,6 +840,8 @@ def test_audited_action_writes_audit_log(
     before = _audit_count(db_session, actor.id)
 
     response = _call(client, row, scenario.context)
+    if row.completes_in_job:
+        start_jobs.settle()
 
     assert response.status_code < 300, response.text
     after = _audit_count(db_session, actor.id)

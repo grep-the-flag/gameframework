@@ -29,6 +29,7 @@ from gameframework.services.passwords import hash_password
 from gameframework.services.runs import PATCH_WHITELIST_FIELDS, FieldNotWhitelistedError, patch_run
 
 from ..conftest import (
+    StartJobs,
     make_event_run,
     make_installed_artifact,
     make_minigame_manifest,
@@ -242,10 +243,6 @@ def _setup_preflighted_run(client: TestClient, db_session: Session) -> tuple[Eve
     return run_row, run_id
 
 
-def _start(client: TestClient, run_id: str) -> httpx.Response:
-    return client.post(f"/api/v1/runs/{run_id}/transition", json={"action": "start"})
-
-
 _GAMEADMIN_WHITELIST_PATCHES: list[tuple[str, object]] = [
     ("scheduled_end", "2026-09-01T12:00:00Z"),
     ("theme_ref", "midnight"),
@@ -257,7 +254,9 @@ _GAMEADMIN_WHITELIST_PATCHES: list[tuple[str, object]] = [
 
 
 def test_patch_of_gameadmin_whitelist_field_leaves_hash_unchanged_and_start_still_works(
-    client: TestClient, db_session: Session
+    client: TestClient,
+    db_session: Session,
+    start_jobs: StartJobs,
 ) -> None:
     _login_as_admin(client, db_session)
     run_row, run_id = _setup_preflighted_run(client, db_session)
@@ -271,12 +270,14 @@ def test_patch_of_gameadmin_whitelist_field_leaves_hash_unchanged_and_start_stil
     db_session.refresh(run_row)
     assert run_row.preflight_config_hash == hash_before
 
-    response = _start(client, run_id)
-    assert response.status_code == 200, response.text
+    response = start_jobs.start(client, run_id)
+    assert response.status_code == 202, response.text
 
 
 def test_patch_of_grace_period_days_leaves_hash_unchanged_and_start_still_works(
-    client: TestClient, db_session: Session
+    client: TestClient,
+    db_session: Session,
+    start_jobs: StartJobs,
 ) -> None:
     _login_as_admin(client, db_session)
     run_row, run_id = _setup_preflighted_run(client, db_session)
@@ -289,8 +290,8 @@ def test_patch_of_grace_period_days_leaves_hash_unchanged_and_start_still_works(
     db_session.refresh(run_row)
     assert run_row.preflight_config_hash == hash_before
 
-    response = _start(client, run_id)
-    assert response.status_code == 200, response.text
+    response = start_jobs.start(client, run_id)
+    assert response.status_code == 202, response.text
 
 
 def test_patch_run_service_itself_refuses_a_field_outside_the_whitelist(

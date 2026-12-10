@@ -63,6 +63,7 @@ until this reordering — see the Task 19 report.
 """
 
 import io
+import uuid
 from typing import cast
 
 import httpx
@@ -71,9 +72,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from gameframework.config import get_settings
+from gameframework.db.models.runs import EventRun, RunStatus
 from gameframework.services.bootstrap import credentials_path
 
-from ..conftest import make_installed_artifact, make_minigame_manifest
+from ..conftest import StartJobs, make_installed_artifact, make_minigame_manifest
 
 SESSION_COOKIE = "__Secure-gf_session"
 
@@ -146,7 +148,9 @@ def _import_event_document() -> bytes:
     return yaml.safe_dump(document).encode("utf-8")
 
 
-def test_four_role_auth_flow_across_run_lifecycle(client: TestClient, db_session: Session) -> None:
+def test_four_role_auth_flow_across_run_lifecycle(
+    client: TestClient, db_session: Session, start_jobs: StartJobs
+) -> None:
     settings = get_settings()
     credentials_file = credentials_path(settings)
 
@@ -296,9 +300,17 @@ def test_four_role_auth_flow_across_run_lifecycle(client: TestClient, db_session
     body = _expect_status(response, 200, "preflight run 1")
     assert body["passed"] is True, f"preflight run 1: expected passed, got errors {body['errors']}"
 
-    response = client.post(f"/api/v1/runs/{run1_id}/transition", json={"action": "start"})
-    body = _expect_status(response, 200, "start run 1")
-    assert body["status"] == "running", f"start run 1: expected running, got {body}"
+    response = start_jobs.start(client, cast(str, run1_id))
+    body = _expect_status(response, 202, "start run 1")
+    assert body["status"] == "created", (
+        f"start run 1: expected created until the job ran, got {body}"
+    )
+    started = db_session.get(EventRun, uuid.UUID(cast(str, run1_id)))
+    assert started is not None
+    db_session.refresh(started)
+    assert started.status is RunStatus.running, (
+        f"start run 1: expected running, got {started.status}"
+    )
 
     # --- Captain logs in on username, forced to change -------------------
     response = _switch_to(client, CAPTAIN_USERNAME, CAPTAIN_USERNAME, "captain first login")

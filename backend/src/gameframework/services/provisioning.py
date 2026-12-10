@@ -66,6 +66,7 @@ from gameframework.db.models.runtime import MinigameInstance, SolveMode
 from gameframework.services import jobs
 from gameframework.services.definitions import pinned_resolver
 from gameframework.services.jobs import Lease, LeaseLostError, PermanentJobError
+from gameframework.services.orchestrator import management_base_url
 from gameframework.services.rewards import Direction, generate_reward, project
 from gameframework.services.vault import VaultCrypto, VaultUnavailableError, read_vault_value
 
@@ -157,11 +158,11 @@ def _provision(db: Session, lease: Lease, context: _Context) -> None:
     token = _management_token(settings, instance)
     manifest = _manifest(db, context.challenge)
     payload = _payload(db, settings, context, instance, manifest)
-    base = f"http://gf-{instance.id.hex}-main:{manifest['http']['port']}/internal"
+    base = management_base_url(instance.id, manifest["http"]["port"]) + "/internal"
     headers = {"Authorization": f"Bearer {token}"}
     with open_client() as client:
         _count_attempt(db, context)
-        _fence(db, lease, REQUEST_TIMEOUT_SECONDS)
+        jobs.fence(db, lease, REQUEST_TIMEOUT_SECONDS)
         _classify("provision", _send(client, "POST", f"{base}/provision", headers, json=payload))
         _await_ready(db, lease, client, context, f"{base}/status", headers)
     _set_state(db, context, TeamChallengeState.provisioning, TeamChallengeState.active)
@@ -296,13 +297,6 @@ def _count_attempt(db: Session, context: _Context) -> None:
     )
 
 
-def _fence(db: Session, lease: Lease, bound_seconds: float) -> None:
-    """Renew for a unit's bound plus one ordinary lease, then commit: the renewal and everything
-    written since become durable together, under the fence, before the call that follows."""
-    lease.renew(bound_seconds + jobs.LEASE_SECONDS)
-    db.commit()
-
-
 def _send(
     client: httpx.Client, method: str, url: str, headers: dict[str, str], **kwargs: Any
 ) -> httpx.Response:
@@ -337,7 +331,7 @@ def _await_ready(
 ) -> None:
     deadline = time.monotonic() + PROVISION_DEADLINE_SECONDS
     while True:
-        _fence(db, lease, REQUEST_TIMEOUT_SECONDS + POLL_SECONDS)
+        jobs.fence(db, lease, REQUEST_TIMEOUT_SECONDS + POLL_SECONDS)
         state = _poll(client, url, headers, context.team.id)
         if state == "ready":
             return
@@ -393,7 +387,7 @@ def _park(db: Session, lease: Lease, context: _Context, reason: str) -> None:
     failed attempt had not committed — a value it generated, a half-written roster — goes first."""
     db.rollback()
     _set_state(db, context, TeamChallengeState.provisioning, TeamChallengeState.provision_failed)
-    _fence(db, lease, 0)
+    jobs.fence(db, lease, 0)
     db.refresh(context.row)
     _logger.error(
         "provision failed, challenge parked: run=%s team=%s challenge=%s minigame=%s "

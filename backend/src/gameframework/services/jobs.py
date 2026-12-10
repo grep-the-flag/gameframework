@@ -118,6 +118,19 @@ class Lease:
         if renewed is None:
             raise LeaseLostError(f"the lease of job {self._job_id} is no longer held")
 
+    def renew_for(self, bound_seconds: float) -> None:
+        """Renew for what one unit of waiting can take — an agent call, a poll — plus one ordinary
+        lease, so a unit that runs to its bound still leaves the job a full lease to commit in."""
+        self.renew(bound_seconds + LEASE_SECONDS)
+
+
+def fence(db: Session, lease: Lease, bound_seconds: float) -> None:
+    """Renew for a unit's bound, then commit: the renewal and everything written since become
+    durable together, under the lease fence, before the call that follows. The one place a handler
+    commits mid-job."""
+    lease.renew_for(bound_seconds)
+    db.commit()
+
 
 Handler = Callable[[Session, Job, Lease], None]
 

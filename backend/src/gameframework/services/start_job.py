@@ -79,6 +79,7 @@ from gameframework.services.orchestrator import (
     AgentError,
     Orchestrator,
     command_bound_seconds,
+    management_base_url,
     orchestrator_from_settings,
 )
 from gameframework.services.orchestrator_models import (
@@ -222,17 +223,6 @@ def _precondition_errors(run: EventRun) -> Generator[None]:
         raise StartPreconditionError(f"the preflight of run {run.id} is not current") from None
 
 
-def _renew(lease: Lease, bound_seconds: float) -> None:
-    lease.renew(bound_seconds + jobs.LEASE_SECONDS)
-
-
-def _fence(db: Session, lease: Lease, bound_seconds: float) -> None:
-    """Renew for a unit's bound, then commit: the renewal and everything written since become
-    durable together, under the fence, before the call that follows."""
-    _renew(lease, bound_seconds)
-    db.commit()
-
-
 def _instances(db: Session, run: EventRun) -> list[MinigameInstance]:
     return list(
         db.execute(
@@ -270,7 +260,7 @@ def _apply_entrypoints(
     requested port it did not bind, or a configured set other than exactly the requested one fails
     the start before any instance is deployed."""
     ports = _run_ports(db, run)
-    _fence(db, lease, command_bound_seconds("apply_proxy_entrypoints"))
+    jobs.fence(db, lease, command_bound_seconds("apply_proxy_entrypoints"))
     try:
         report = orchestrator.apply_proxy_entrypoints(
             ApplyProxyEntrypointsRequest(run_id=str(run.id), ports=ports)
@@ -400,7 +390,7 @@ def _credentials(
     """Contract §4: a credential is drawn only where its column is null, and committed before it is
     sent; what is sent, on every call, is what is read back from the row. The renewal for the
     deploy that follows is in the same transaction as that commit."""
-    _renew(lease, command_bound_seconds("deploy_instance"))
+    lease.renew_for(command_bound_seconds("deploy_instance"))
     if instance.management_token_encrypted is None:
         _store(db, crypto, instance, MinigameInstance.management_token_encrypted)
     if instance.companion_image_ref is not None and instance.peer_token_encrypted is None:
@@ -505,7 +495,7 @@ def _observe(
     db: Session, lease: Lease, orchestrator: Orchestrator, instance: MinigameInstance
 ) -> ObservedInstance | None:
     """One observed-state read as a unit of its own, with its own renewal."""
-    _fence(db, lease, command_bound_seconds("query_observed_state"))
+    jobs.fence(db, lease, command_bound_seconds("query_observed_state"))
     return _query(orchestrator, instance)
 
 
@@ -531,11 +521,12 @@ def _wait_healthy(
     manifest: dict[str, Any],
 ) -> None:
     # The main container's handle (contract §3.2) on the management network, at `http.port`.
-    url = f"http://gf-{instance.id.hex}-main:{manifest['http']['port']}/internal/health"
+    base = management_base_url(instance.id, manifest["http"]["port"])
+    url = f"{base}/internal/health"
     deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
     while True:
         # One iteration waits for an observed-state call, a probe and the pause after them.
-        _fence(
+        jobs.fence(
             db,
             lease,
             HEALTH_REQUEST_TIMEOUT_SECONDS
@@ -593,7 +584,7 @@ def _remove_every_instance(
     if holding:
         # The runner rolls back on the error that follows: what the removals cleared is committed
         # here, with a renewal of its own.
-        _fence(db, lease, 0)
+        jobs.fence(db, lease, 0)
     if stuck:
         cause.args = (f"{cause}; not removed: " + "; ".join(stuck),)
 
@@ -603,7 +594,7 @@ def _remove_one(
 ) -> str | None:
     """Remove one instance and reset what the job recorded of it, or say why it was not removed."""
     name = f"minigame {instance.minigame_id} (instance {instance.id})"
-    _fence(db, lease, command_bound_seconds("remove_instance"))
+    jobs.fence(db, lease, command_bound_seconds("remove_instance"))
     try:
         orchestrator.remove_instance(InstanceRequest(instance_id=str(instance.id)))
     except AgentError as exc:

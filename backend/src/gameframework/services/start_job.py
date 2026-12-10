@@ -59,7 +59,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.orm import InstrumentedAttribute, Session
 
@@ -79,6 +79,7 @@ from gameframework.services.orchestrator import (
     AgentError,
     Orchestrator,
     command_bound_seconds,
+    management_base_url,
     orchestrator_from_settings,
 )
 from gameframework.services.orchestrator_models import (
@@ -103,11 +104,8 @@ from gameframework.services.runs import (
     check_start_preconditions,
     start_run,
 )
+from gameframework.services.sizing import SizingError, effective_resources
 from gameframework.services.vault import VaultCrypto
-
-# SDK contract §2.1: the container PID limit a manifest may omit; the caller applies it so the
-# agent never invents one (orchestrator-agent-contract.md §5.1).
-_DEFAULT_PIDS = 256
 
 # How long an instance has, after its deploy answered, to report healthy, and how often it is
 # asked. Constants and not settings, like the other fixed deadlines of the framework: no
@@ -222,17 +220,6 @@ def _precondition_errors(run: EventRun) -> Generator[None]:
         raise StartPreconditionError(f"the preflight of run {run.id} is not current") from None
 
 
-def _renew(lease: Lease, bound_seconds: float) -> None:
-    lease.renew(bound_seconds + jobs.LEASE_SECONDS)
-
-
-def _fence(db: Session, lease: Lease, bound_seconds: float) -> None:
-    """Renew for a unit's bound, then commit: the renewal and everything written since become
-    durable together, under the fence, before the call that follows."""
-    _renew(lease, bound_seconds)
-    db.commit()
-
-
 def _instances(db: Session, run: EventRun) -> list[MinigameInstance]:
     return list(
         db.execute(
@@ -270,7 +257,7 @@ def _apply_entrypoints(
     requested port it did not bind, or a configured set other than exactly the requested one fails
     the start before any instance is deployed."""
     ports = _run_ports(db, run)
-    _fence(db, lease, command_bound_seconds("apply_proxy_entrypoints"))
+    jobs.fence(db, lease, command_bound_seconds("apply_proxy_entrypoints"))
     try:
         report = orchestrator.apply_proxy_entrypoints(
             ApplyProxyEntrypointsRequest(run_id=str(run.id), ports=ports)
@@ -342,35 +329,15 @@ def _pinned_manifest(db: Session, run: EventRun, instance: MinigameInstance) -> 
     return artifact.manifest
 
 
-def _resources(raw: dict[str, Any]) -> Resources:
-    """One container's effective resources, a full replacement of the manifest's (data-model.md
-    §3.15): `pids` is optional and defaults to the SDK contract's 256. The model refuses anything
-    else — a missing `cpu`, a `pids` that is not a number, a key it does not know."""
-    own = {key: value for key, value in raw.items() if key != "companion"}
-    return Resources.model_validate({"pids": _DEFAULT_PIDS, **own})
-
-
 def _sizing(
     instance: MinigameInstance, manifest: dict[str, Any]
 ) -> tuple[Resources, Resources | None]:
-    """The effective resources of the main container and, where the manifest declares one, the
-    companion: the instance's override where it carries one, the manifest's otherwise. Refused
-    here, before anything is drawn or sent for the instance."""
-    override: dict[str, Any] | None = instance.resources_override
-    companion: dict[str, Any] | None = manifest.get("companion")
-    source = "resources_override" if override is not None else "the manifest's resources"
+    """The effective resources of the main container and the companion, refused here, before
+    anything is drawn or sent for the instance."""
     try:
-        main = _resources(override if override is not None else manifest["resources"])
-        second = None
-        if companion is not None:
-            second = _resources((override or {}).get("companion", companion["resources"]))
-    except ValidationError as exc:
-        reasons = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
-        raise InstanceSpecError(
-            f"minigame {instance.minigame_id} (instance {instance.id}): "
-            f"{source} is refused: {reasons}"
-        ) from exc
-    return main, second
+        return effective_resources(instance, manifest)
+    except SizingError as exc:
+        raise InstanceSpecError(str(exc)) from exc
 
 
 def _draw() -> str:
@@ -400,7 +367,7 @@ def _credentials(
     """Contract §4: a credential is drawn only where its column is null, and committed before it is
     sent; what is sent, on every call, is what is read back from the row. The renewal for the
     deploy that follows is in the same transaction as that commit."""
-    _renew(lease, command_bound_seconds("deploy_instance"))
+    lease.renew_for(command_bound_seconds("deploy_instance"))
     if instance.management_token_encrypted is None:
         _store(db, crypto, instance, MinigameInstance.management_token_encrypted)
     if instance.companion_image_ref is not None and instance.peer_token_encrypted is None:
@@ -505,7 +472,7 @@ def _observe(
     db: Session, lease: Lease, orchestrator: Orchestrator, instance: MinigameInstance
 ) -> ObservedInstance | None:
     """One observed-state read as a unit of its own, with its own renewal."""
-    _fence(db, lease, command_bound_seconds("query_observed_state"))
+    jobs.fence(db, lease, command_bound_seconds("query_observed_state"))
     return _query(orchestrator, instance)
 
 
@@ -531,11 +498,12 @@ def _wait_healthy(
     manifest: dict[str, Any],
 ) -> None:
     # The main container's handle (contract §3.2) on the management network, at `http.port`.
-    url = f"http://gf-{instance.id.hex}-main:{manifest['http']['port']}/internal/health"
+    base = management_base_url(instance.id, manifest["http"]["port"])
+    url = f"{base}/internal/health"
     deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
     while True:
         # One iteration waits for an observed-state call, a probe and the pause after them.
-        _fence(
+        jobs.fence(
             db,
             lease,
             HEALTH_REQUEST_TIMEOUT_SECONDS
@@ -588,22 +556,22 @@ def _remove_every_instance(
     stuck = [
         problem
         for instance in holding
-        if (problem := _remove_one(db, lease, orchestrator, instance)) is not None
+        if (problem := remove_one(db, lease, orchestrator, instance)) is not None
     ]
     if holding:
         # The runner rolls back on the error that follows: what the removals cleared is committed
         # here, with a renewal of its own.
-        _fence(db, lease, 0)
+        jobs.fence(db, lease, 0)
     if stuck:
         cause.args = (f"{cause}; not removed: " + "; ".join(stuck),)
 
 
-def _remove_one(
+def remove_one(
     db: Session, lease: Lease, orchestrator: Orchestrator, instance: MinigameInstance
 ) -> str | None:
     """Remove one instance and reset what the job recorded of it, or say why it was not removed."""
     name = f"minigame {instance.minigame_id} (instance {instance.id})"
-    _fence(db, lease, command_bound_seconds("remove_instance"))
+    jobs.fence(db, lease, command_bound_seconds("remove_instance"))
     try:
         orchestrator.remove_instance(InstanceRequest(instance_id=str(instance.id)))
     except AgentError as exc:

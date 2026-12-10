@@ -6,10 +6,11 @@ Same image as the API, different command. **This is the only job loop in the
 system**: the API process never runs jobs (ADR-0021), so a restart of either
 one cannot stall or duplicate the other's work.
 
-One tick is `jobs.run_once` on a session of its own; an idle tick waits one
-poll interval. A `SIGTERM` or `SIGINT` lets the job in hand finish and ends the
-loop — a job cut off by a harder stop is recovered the ordinary way, by its
-lease expiring.
+One tick is `jobs.run_once` on a session of its own, after making sure the next
+reconciliation sweep is scheduled (`reconcile.ensure_scheduled`: the sweep is a recurring job,
+and this is what recurs it); an idle tick waits one poll interval. A `SIGTERM` or `SIGINT` lets
+the job in hand finish and ends the loop — a job cut off by a harder stop is recovered the
+ordinary way, by its lease expiring.
 
 An unexpected error (the database going away, say) ends the process rather
 than being swallowed: the restart policy brings it back, and a job it was
@@ -29,7 +30,7 @@ from types import FrameType
 from sqlalchemy.orm import Session
 
 from gameframework.db.session import get_engine
-from gameframework.services import jobs, start_job
+from gameframework.services import jobs, provisioning, reconcile, start_job
 
 _logger = logging.getLogger(__name__)
 
@@ -50,9 +51,15 @@ def production_handlers() -> dict[str, jobs.Handler]:
     """`job_type` -> handler: the one place that says which handler runs which job, and the only
     one the worker's `main` reads. It lives here and not in `jobs` because the handlers pull in the
     agent client and the rest of what a job does, which the API process, importing `jobs` for
-    `enqueue`, has no use for. The tasks that own a job type add its entry (`provision` in
-    Task 12)."""
-    return {jobs.START_JOB_TYPE: start_job.handle}
+    `enqueue`, has no use for. The tasks that own a job type add its entry."""
+    return {
+        jobs.START_JOB_TYPE: start_job.handle,
+        jobs.PROVISION_JOB_TYPE: provisioning.handle,
+        jobs.TEARDOWN_JOB_TYPE: provisioning.teardown,
+        jobs.RECONCILE_JOB_TYPE: reconcile.handle,
+        jobs.REMOVE_INSTANCE_JOB_TYPE: reconcile.remove_instance_handle,
+        jobs.START_INSTANCE_JOB_TYPE: reconcile.start_instance_handle,
+    }
 
 
 def run(
@@ -70,6 +77,7 @@ def run(
     _logger.info("worker %s started", identity)
     while not stop.is_set():
         with session_factory() as db:
+            reconcile.ensure_scheduled(db)
             job = jobs.run_once(db, identity, registry)
             if job is not None:
                 _logger.info(

@@ -248,7 +248,7 @@ def test_the_constants_shown_are_read_from_the_runners_module_not_copied(
         "poll_interval_seconds": 3,
         "lease_seconds": 90,
         "backoff": {"base_seconds": 2, "factor": 3, "cap_seconds": 120},
-        "max_attempts": {"default": 9, "by_type": {"start": 8}},
+        "max_attempts": {"default": 9, "by_type": {"provision": 5, "start": 8}},
     }
 
 

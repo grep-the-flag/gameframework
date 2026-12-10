@@ -10,6 +10,7 @@ The client is synchronous, like the runner and its handlers. It holds the shared
 renders it: not in an error, not in a repr, not in a log.
 """
 
+import uuid
 from typing import Protocol
 
 import httpx
@@ -57,6 +58,13 @@ def command_bound_seconds(command: str) -> int:
     """The longest one call to `command` can block: the connect timeout, then the read timeout.
     What a job holding a lease renews it for before making the call."""
     return CONNECT_TIMEOUT_SECONDS + _read_timeout_seconds(command)
+
+
+def management_base_url(instance_id: uuid.UUID, http_port: int) -> str:
+    """Where the worker reaches an instance's main container on the management network
+    (orchestrator-agent-contract.md §3.2: the container's handle, at the manifest's `http.port`).
+    The four lifecycle endpoints of SDK contract §4 hang under `/internal/` on it."""
+    return f"http://gf-{instance_id.hex}-main:{http_port}"
 
 
 class AgentError(Exception):

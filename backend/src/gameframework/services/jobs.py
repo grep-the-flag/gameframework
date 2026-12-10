@@ -60,18 +60,27 @@ LEASE_SECONDS: Final = 60
 BACKOFF_BASE_SECONDS: Final = 1
 BACKOFF_FACTOR: Final = 2
 BACKOFF_CAP_SECONDS: Final = 60
-# The M3 plan fixes the table's shape; the consuming tasks set its entries
-# (provision names its own in Task 12). The fallback is the M3 findings
-# document's example figure, not a number a handler was sized against.
+# The M3 plan fixes the table's shape; the consuming tasks set its entries.
+# The fallback is the M3 findings document's example figure, not a number a
+# handler was sized against.
 DEFAULT_MAX_ATTEMPTS: Final = 5
 
 START_JOB_TYPE: Final = "start"
+PROVISION_JOB_TYPE: Final = "provision"
+TEARDOWN_JOB_TYPE: Final = "teardown"
+RECONCILE_JOB_TYPE: Final = "reconcile"
+REMOVE_INSTANCE_JOB_TYPE: Final = "remove_instance"
+START_INSTANCE_JOB_TYPE: Final = "start_instance"
 
 MAX_ATTEMPTS: dict[str, int] = {
     # Eight attempts back off for 1+2+4+8+16+32+60 = 123 s: long enough to ride out an agent or
     # proxy container being recreated, and a 504'd operation still finishing. A retry is cheap
     # because every step of the job is a no-op where it is already done.
     START_JOB_TYPE: 8,
+    # Five attempts back off for 1+2+4+8 = 15 s: the M3 findings' figure, sized so that a team
+    # that cannot be provisioned is parked, and the operator alerted, soon after it started a
+    # challenge. Every attempt is idempotent against the minigame (SDK contract §4.3).
+    PROVISION_JOB_TYPE: 5,
 }
 
 
@@ -113,6 +122,19 @@ class Lease:
         if renewed is None:
             raise LeaseLostError(f"the lease of job {self._job_id} is no longer held")
 
+    def renew_for(self, bound_seconds: float) -> None:
+        """Renew for what one unit of waiting can take — an agent call, a poll — plus one ordinary
+        lease, so a unit that runs to its bound still leaves the job a full lease to commit in."""
+        self.renew(bound_seconds + LEASE_SECONDS)
+
+
+def fence(db: Session, lease: Lease, bound_seconds: float) -> None:
+    """Renew for a unit's bound, then commit: the renewal and everything written since become
+    durable together, under the lease fence, before the call that follows. The one place a handler
+    commits mid-job."""
+    lease.renew_for(bound_seconds)
+    db.commit()
+
 
 Handler = Callable[[Session, Job, Lease], None]
 
@@ -126,8 +148,16 @@ def backoff_seconds(attempts: int) -> int:
     return min(BACKOFF_BASE_SECONDS * BACKOFF_FACTOR ** (attempts - 1), BACKOFF_CAP_SECONDS)
 
 
-def enqueue(db: Session, job_type: str, business_key: str, payload: dict[str, Any]) -> Job:
-    """Write a `pending` row in the caller's transaction — no commit here.
+def enqueue(
+    db: Session,
+    job_type: str,
+    business_key: str,
+    payload: dict[str, Any],
+    *,
+    due: datetime | None = None,
+) -> Job:
+    """Write a `pending` row in the caller's transaction — no commit here. It is due now, or at
+    `due` for work that is scheduled rather than asked for.
 
     One statement does the whole job: `ON CONFLICT` on the non-terminal
     partial unique index (`uq_job_business_key_non_terminal`) turns a second
@@ -144,7 +174,7 @@ def enqueue(db: Session, job_type: str, business_key: str, payload: dict[str, An
             business_key=business_key,
             payload=payload,
             state=JobState.pending,
-            next_attempt_at=datetime.now(UTC),
+            next_attempt_at=due if due is not None else datetime.now(UTC),
         )
         .on_conflict_do_update(
             index_elements=[Job.job_type, Job.business_key],

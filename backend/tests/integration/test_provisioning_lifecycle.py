@@ -40,6 +40,7 @@ from .harness import (
     pair_flag_manifest,
     prepare_run,
     remove_every_instance,
+    set_run_status,
     sql,
     start_through_route,
 )
@@ -269,7 +270,13 @@ def world(stack: Stack) -> Iterator[World]:
         assert status == 200, answer
     built = World(stack)
     yield built
+    # The stack as the next module expects to find it: no instance, no running run (a seeded run
+    # is refused beside one), and the daemon holding none of the fixtures (test_stack asserts that
+    # each arrives through a preload that pulls it).
     remove_every_instance(stack)
+    set_run_status(stack, built.run, "finished")
+    for reference in stack.images.values():
+        docker("image", "rm", reference, check=False)
 
 
 def test_the_lifecycle_fixture_is_among_the_stacks_images(stack: Stack) -> None:

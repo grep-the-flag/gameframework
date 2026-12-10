@@ -18,8 +18,8 @@ from gameframework.db.models.infrastructure import Job, JobState, OutboxEvent
 from gameframework.services import jobs
 from gameframework.services.outbox import emit
 
-from ..conftest import make_job
-from .conftest import JobExecutor, fails_with, succeeds
+from ..conftest import JobExecutor, make_job
+from .conftest import fails_with, succeeds
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
 

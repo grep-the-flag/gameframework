@@ -314,6 +314,11 @@ def _pinned_images(
     return images
 
 
+# The start job stores every instance's credentials under the vault envelope before it deploys it,
+# so a run cannot start without a key: the preflight names it, and so does the job.
+VAULT_KEY_MISSING = "the vault key is not configured (GF_VAULT_KEY)"
+
+
 def _agent_error_message(exc: AgentError) -> str:
     """A transient error (no answer, or a `5xx`) is the agent unreachable; a permanent one is the
     agent answering an error. Either way the cause is the agent's code, else its status, else what
@@ -431,6 +436,8 @@ def run_preflight(
     # missing pin is already reported and there is no image to ask about.
     images = [] if pipeline_errors else _pinned_images(challenges, manifest_by_minigame_id)
     errors += _runtime_errors(orchestrator, images, settings)
+    if settings.vault_key is None:
+        errors.append(VAULT_KEY_MISSING)
 
     if errors:
         return PreflightResult(passed=False, errors=errors)

@@ -49,6 +49,7 @@ from gameframework.services.passwords import hash_password
 from gameframework.services.vault import VaultCrypto
 
 from ..conftest import (
+    JobExecutor,
     make_companion_block,
     make_event_run,
     make_installed_artifact,
@@ -58,7 +59,6 @@ from ..conftest import (
     make_user,
 )
 from ..fake_agent import FakeAgent
-from ..jobs.conftest import JobExecutor
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 _FLAG_REWARDS: dict[str, object] = {"produces": [{"name": "flag", "type": "token"}]}
@@ -501,6 +501,23 @@ def test_a_run_that_does_not_exist_is_a_named_error(db_session: Session, env: En
     assert (job.last_error or "").startswith("StartPreconditionError")
     assert "does not exist" in (job.last_error or "")
     assert env.agent.calls == []
+
+
+def test_a_missing_vault_key_is_a_named_precondition_and_nothing_is_applied(
+    client: TestClient, db_session: Session, env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenario = _scenario(client, db_session, env, Game("mini-web"))
+    unkeyed = env.settings.model_copy(update={"vault_key": None})
+    monkeypatch.setattr(start_job, "get_settings", lambda: unkeyed)
+
+    job = env.run(scenario)
+
+    # Named, and before step 1: the proxy was not restarted for a start that could not deploy.
+    assert job.state is JobState.dead
+    assert (job.last_error or "").startswith("StartPreconditionError")
+    assert "GF_VAULT_KEY" in (job.last_error or "")
+    assert env.agent.calls == []
+    _assert_left_created(db_session, scenario)
 
 
 @pytest.mark.parametrize("status", [RunStatus.running, RunStatus.finished])

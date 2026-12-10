@@ -4,7 +4,7 @@ api-surface.md §2.6; ADR-0020; orchestrator-agent-contract.md §4, §5.1, §5.6
 A job whose run is missing is a named error; one whose run is no longer `created` ends `succeeded`
 having done nothing — only a start job's step 3 moves a run out of `created`, so it is a retried or
 resumed job whose work is done. Otherwise the preconditions (a current preflight, no other running
-run) are re-checked, and then:
+run, a configured vault key) are re-checked, and then:
 
 1. **Proxy entrypoints.** `apply_proxy_entrypoints` with the run's complete host-port set, and the
    report judged here, not by the agent: the proxy healthy, no requested port unbound, and exactly
@@ -92,7 +92,11 @@ from gameframework.services.orchestrator_models import (
     QueryObservedStateRequest,
     Resources,
 )
-from gameframework.services.preflight import RunNotCreatedError, pinned_reference
+from gameframework.services.preflight import (
+    VAULT_KEY_MISSING,
+    RunNotCreatedError,
+    pinned_reference,
+)
 from gameframework.services.runs import (
     ActiveRunExistsError,
     PreflightNotCurrentError,
@@ -178,6 +182,10 @@ def _start(
     try:
         with _precondition_errors(run):
             check_start_preconditions(db, run, settings)
+        if settings.vault_key is None:
+            # Step 2 stores every credential under the envelope: a start that cannot is refused
+            # before step 1 restarts the proxy for it.
+            raise StartPreconditionError(VAULT_KEY_MISSING)
         _apply_entrypoints(db, lease, run, orchestrator)
         _deploy_instances(db, lease, settings, run, orchestrator)
         with _precondition_errors(run):

@@ -79,6 +79,10 @@ os.environ.setdefault("GF_PROXY_SECRET", "test-proxy-secret-0123456789-abcdef")
 # deployment's.
 os.environ.setdefault("GF_AGENT_URL", "http://gf-agent:8000")
 os.environ.setdefault("GF_AGENT_SECRET", "test-agent-secret-0123456789-abcdef")
+# The vault key (`<version>:<base64 of 32 bytes>`): the run preflight and the start job refuse to go
+# on without one, so a test that is not about the vault runs with one configured. A test of the
+# vault's absence builds its `Settings` with the key unset.
+os.environ.setdefault("GF_VAULT_KEY", "1:dGVzdC12YXVsdC1rZXktMDEyMzQ1Njc4OWFiY2RlZmc=")
 
 import uuid
 from collections.abc import Iterator
@@ -125,7 +129,6 @@ from gameframework.services import jobs, start_job
 from gameframework.services.preflight import pinned_reference
 
 from .fake_agent import FakeAgent
-from .jobs.conftest import JobExecutor
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
@@ -359,6 +362,48 @@ def client(db_session: Session) -> Iterator[TestClient]:
     need not fetch or attach one themselves.
     """
     yield from _test_client(db_session, _CsrfInjectingTestClient)
+
+
+class JobExecutor:
+    """H1 — the job executor helper (M3-Task-Plan.md, "How each orchestration task is verified
+    without a live event").
+
+    It drives **one tick** of the runner deterministically — claim, run, assert — with no
+    background loop and no sleeping, against real PostgreSQL through the one shared `db_session`
+    fixture. Time is the only thing it owns: the runner takes `now` as an argument, so a test moves
+    a lease past its expiry or a backoff past its due time by passing a later instant, not by
+    waiting.
+
+    It is a helper, not a second isolation mechanism: it takes the session the caller already
+    holds (M2 Task 1a).
+    """
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+        self.handlers: dict[str, jobs.Handler] = {}
+        # Ids of the jobs a handler was actually invoked for, in order — what
+        # "the handler was not called" is asserted against.
+        self.invoked: list[uuid.UUID] = []
+
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+    def register(self, job_type: str, handler: jobs.Handler) -> None:
+        def recording(db: Session, job: Job, lease: jobs.Lease) -> None:
+            self.invoked.append(job.id)
+            handler(db, job, lease)
+
+        self.handlers[job_type] = recording
+
+    def tick(self, worker_id: str = "worker-1", *, now: datetime | None = None) -> Job | None:
+        return jobs.run_once(
+            self.db, worker_id, self.handlers, now=now if now is not None else self.now()
+        )
+
+
+@pytest.fixture()
+def executor(db_session: Session) -> JobExecutor:
+    return JobExecutor(db_session)
 
 
 class StartJobs:

@@ -156,6 +156,51 @@ def test_the_same_crash_found_twice_is_one_job(make_world: MakeWorld, probe: lis
     assert len(_starts(world)) == 1
 
 
+def _start_job_in_state(world: World, state: JobState, created: datetime) -> Job:
+    job = Job(
+        job_type=jobs.START_INSTANCE_JOB_TYPE,
+        business_key=str(world.instance.id),
+        payload={},
+        state=state,
+        next_attempt_at=created,
+        created_at=created,
+    )
+    world.db.add(job)
+    world.db.commit()
+    return job
+
+
+def test_an_instance_whose_latest_start_job_is_dead_gets_no_new_one(
+    make_world: MakeWorld, probe: list[str]
+) -> None:
+    # A missing container cannot be started: the job died on `instance_conflict`, and what is
+    # done about it is the operator's, through /jobs.
+    world = make_world()
+    world.deploy()
+    _stop(world, "main")
+    dead = _start_job_in_state(world, JobState.dead, LONG_AGO)
+    assert dead.state is JobState.dead
+
+    _sweep(world)
+
+    assert _starts(world) == []
+
+
+def test_an_older_dead_start_job_does_not_stop_a_new_one(
+    make_world: MakeWorld, probe: list[str]
+) -> None:
+    # The instance was started again since, and it has crashed again: only the latest job counts.
+    world = make_world()
+    world.deploy()
+    _stop(world, "main")
+    _start_job_in_state(world, JobState.dead, LONG_AGO)
+    _start_job_in_state(world, JobState.succeeded, LONG_AGO + timedelta(days=1))
+
+    _sweep(world)
+
+    assert len(_starts(world)) == 1
+
+
 @pytest.mark.parametrize("status", [RunStatus.running, RunStatus.paused])
 def test_a_playing_run_is_observed(
     make_world: MakeWorld, probe: list[str], status: RunStatus

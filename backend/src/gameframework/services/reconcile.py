@@ -33,7 +33,9 @@ the domain and calls no command on the agent:
     asks the agent **once** for the observed state, **records** each instance's health and
     `last_health_at` — an observation, which the sweep may write — and enqueues a `start_instance`
     job for an instance whose main or companion container is not running. An agent that cannot be
-    asked leaves the sweep recording and enqueuing nothing of this kind, and it says so.
+    asked leaves the sweep recording and enqueuing nothing of this kind, and it says so. An
+    instance whose latest `start_instance` job is dead gets none: a missing container cannot be
+    started, and what is done about it is the operator's, through `/jobs`.
 
 Findings (a) to (c) read no runtime state: the first two are the database alone, the third is the
 minigame's own answer. An instance the runtime holds nothing of needs a removal and a deploy, which
@@ -127,6 +129,18 @@ def _live_keys(db: Session, job_type: str) -> set[str]:
             select(Job.business_key).where(Job.job_type == job_type, Job.state.in_(_LIVE))
         ).scalars()
     )
+
+
+def _keys_whose_latest_job_is_dead(db: Session, job_type: str) -> set[str]:
+    """The business keys whose most recent job of this type died: work the runner gave up on,
+    which only an operator can decide about."""
+    latest = (
+        select(Job.business_key, Job.state)
+        .where(Job.job_type == job_type)
+        .distinct(Job.business_key)
+        .order_by(Job.business_key, Job.created_at.desc())
+    )
+    return {key for key, state in db.execute(latest) if state is JobState.dead}
 
 
 def _remove_what_a_created_run_left(db: Session) -> None:
@@ -307,12 +321,13 @@ def _observe_the_runtime(db: Session, lease: Lease, settings: Settings) -> None:
         )
         return
     observed = {i.instance_id: i for i in state.instances}
+    given_up = _keys_whose_latest_job_is_dead(db, jobs.START_INSTANCE_JOB_TYPE)
     for instance, run in rows:
         held = observed.get(str(instance.id))
         states = {c.role: c.state for c in held.containers} if held is not None else {}
         roles = ["main", "companion"] if instance.companion_image_ref is not None else ["main"]
         stopped = [role for role in roles if states.get(role) != "running"]
-        if held is not None and stopped:
+        if held is not None and stopped and str(instance.id) not in given_up:
             jobs.enqueue(
                 db,
                 jobs.START_INSTANCE_JOB_TYPE,

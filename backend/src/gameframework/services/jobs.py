@@ -67,6 +67,9 @@ DEFAULT_MAX_ATTEMPTS: Final = 5
 
 START_JOB_TYPE: Final = "start"
 PROVISION_JOB_TYPE: Final = "provision"
+TEARDOWN_JOB_TYPE: Final = "teardown"
+RECONCILE_JOB_TYPE: Final = "reconcile"
+REMOVE_INSTANCE_JOB_TYPE: Final = "remove_instance"
 
 MAX_ATTEMPTS: dict[str, int] = {
     # Eight attempts back off for 1+2+4+8+16+32+60 = 123 s: long enough to ride out an agent or
@@ -144,8 +147,16 @@ def backoff_seconds(attempts: int) -> int:
     return min(BACKOFF_BASE_SECONDS * BACKOFF_FACTOR ** (attempts - 1), BACKOFF_CAP_SECONDS)
 
 
-def enqueue(db: Session, job_type: str, business_key: str, payload: dict[str, Any]) -> Job:
-    """Write a `pending` row in the caller's transaction — no commit here.
+def enqueue(
+    db: Session,
+    job_type: str,
+    business_key: str,
+    payload: dict[str, Any],
+    *,
+    due: datetime | None = None,
+) -> Job:
+    """Write a `pending` row in the caller's transaction — no commit here. It is due now, or at
+    `due` for work that is scheduled rather than asked for.
 
     One statement does the whole job: `ON CONFLICT` on the non-terminal
     partial unique index (`uq_job_business_key_non_terminal`) turns a second
@@ -162,7 +173,7 @@ def enqueue(db: Session, job_type: str, business_key: str, payload: dict[str, An
             business_key=business_key,
             payload=payload,
             state=JobState.pending,
-            next_attempt_at=datetime.now(UTC),
+            next_attempt_at=due if due is not None else datetime.now(UTC),
         )
         .on_conflict_do_update(
             index_elements=[Job.job_type, Job.business_key],

@@ -23,6 +23,7 @@ from gameframework.api.health import router as health_router
 from gameframework.api.info import router as info_router
 from gameframework.api.jobs import router as jobs_router
 from gameframework.api.middleware import RequestIdMiddleware
+from gameframework.api.minigames import router as minigames_router
 from gameframework.api.participants import router as participants_router
 from gameframework.api.proxy import router as proxy_router
 from gameframework.api.runs import router as runs_router
@@ -85,6 +86,7 @@ def create_app() -> FastAPI:
     app.include_router(event_router, prefix="/api/v1")
     app.include_router(challenges_router, prefix="/api/v1")
     app.include_router(jobs_router, prefix="/api/v1")
+    app.include_router(minigames_router, prefix="/api/v1")
     # Outside /api/v1 (api-surface.md §2.3): Traefik's alone, under the /internal/ prefix.
     app.include_router(proxy_router)
     app.include_router(forward_auth_router)

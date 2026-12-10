@@ -1,0 +1,257 @@
+"""The reconciliation sweep (M3-Task-Plan.md Task 12; ADR-0020: "compares desired state (database)
+against observed state and enqueues corrective jobs; it never mutates directly from the sweep";
+api-surface.md §2.6; SDK contract §4.4, §4.6).
+
+The sweep is a job of its own, `reconcile`, **recurring on the runner**: the worker loop keeps one
+scheduled `RECONCILE_INTERVAL_SECONDS` ahead (`ensure_scheduled`), so a sweep that ended — however
+it ended — is followed by the next, and a worker that was down starts the schedule again when it
+is back.
+There is one live sweep at a time, whatever the number of workers: the job's business key is
+the runner's idempotency handle.
+
+It makes three findings, and **enqueues**, for each, the job that corrects it. It writes no row of
+the domain and calls no command on the agent:
+
+(c) **A `created` run's leftover instances.** The desired state of a `created` run that no live
+    `start` job owns is *no instance*. An instance whose management credential is stored may be
+    deployed (data-model.md §3.15) — which is what a start job that ran out of attempts, or could
+    not reach the agent to clean up, leaves behind — so each is given a `remove_instance` job.
+(b) **A challenge left `provisioning` behind no live provision job.** The runner parks a job whose
+    lease expired with its budget spent without running the handler, and a job can end `dead` for
+    other reasons; the challenge stays `provisioning`. It is given a fresh `provision` job.
+(a) **A team the instance no longer holds.** The framework holds the challenge `active`; the
+    instance — recreated, with its volume but not its accounts, or with a companion that came back
+    empty — does not list the team in its instance-level status (SDK contract §4.4: the list "the
+    framework's reconciliation sweep compares against its own desired state"). It is given a
+    corrective `provision` job marked `repair`, which re-provisions without moving the row. An
+    instance that cannot be asked is skipped and named in the log, never acted on: its silence says
+    nothing about its teams.
+
+The runtime's observed state is **not** read here: none of the three needs it (the first two are the
+database alone, the third is the minigame's own answer). Restarting a crashed game, which the agent
+contract's observed state is for, is a finding of its own that this sweep does not make yet.
+"""
+
+import logging
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from gameframework.config import Settings, get_settings
+from gameframework.db.models.authoring import Challenge
+from gameframework.db.models.infrastructure import Job, JobState
+from gameframework.db.models.play import TeamChallenge, TeamChallengeState
+from gameframework.db.models.runs import EventRun, RunStatus, Team
+from gameframework.db.models.runtime import MinigameInstance
+from gameframework.services import jobs, provisioning, start_job
+from gameframework.services.jobs import Lease
+from gameframework.services.orchestrator import management_base_url, orchestrator_from_settings
+
+_logger = logging.getLogger(__name__)
+
+# How far ahead the next sweep is scheduled. The agent contract (§3.4) names the interval as the
+# downtime of a game that crashed; nothing else is sized against it yet. A constant, like the other
+# fixed intervals of the framework.
+RECONCILE_INTERVAL_SECONDS = 30
+_RECONCILE_KEY = "sweep"
+
+_PLAYING = (RunStatus.running, RunStatus.paused)
+_LIVE = (JobState.pending, JobState.leased)
+
+
+class RemovalError(Exception):
+    """An instance the agent could not remove; the runner retries the job."""
+
+
+# ---------------------------------------------------------------------------
+# the schedule
+# ---------------------------------------------------------------------------
+
+
+def ensure_scheduled(db: Session, *, now: datetime | None = None) -> Job | None:
+    """Keep a sweep scheduled: if none is `pending` or `leased`, enqueue one due one interval from
+    `now` and commit. Called by the worker loop on every tick, so it asks before it writes — an
+    enqueue that finds the key live would rewrite a row each time. Two workers asking at once
+    converge on one row (`jobs.enqueue`). Returns the job it enqueued, or `None`."""
+    live = db.execute(
+        select(Job.id).where(Job.job_type == jobs.RECONCILE_JOB_TYPE, Job.state.in_(_LIVE)).limit(1)
+    ).first()
+    if live is not None:
+        return None
+    moment = now if now is not None else datetime.now(UTC)
+    job = jobs.enqueue(
+        db,
+        jobs.RECONCILE_JOB_TYPE,
+        _RECONCILE_KEY,
+        {},
+        due=moment + timedelta(seconds=RECONCILE_INTERVAL_SECONDS),
+    )
+    db.commit()
+    return job
+
+
+# ---------------------------------------------------------------------------
+# the sweep
+# ---------------------------------------------------------------------------
+
+
+def handle(db: Session, job: Job, lease: Lease) -> None:
+    settings = get_settings()
+    _remove_what_a_created_run_left(db)
+    _revive_provisions_without_a_job(db)
+    _repair_teams_an_instance_lost(db, lease, settings)
+
+
+def _live_keys(db: Session, job_type: str) -> set[str]:
+    return set(
+        db.execute(
+            select(Job.business_key).where(Job.job_type == job_type, Job.state.in_(_LIVE))
+        ).scalars()
+    )
+
+
+def _remove_what_a_created_run_left(db: Session) -> None:
+    owned = _live_keys(db, jobs.START_JOB_TYPE)
+    leftovers = db.execute(
+        select(MinigameInstance)
+        .join(EventRun, EventRun.id == MinigameInstance.event_run_id)
+        .where(
+            EventRun.status == RunStatus.created,
+            MinigameInstance.management_token_encrypted.is_not(None),
+        )
+        .order_by(MinigameInstance.id)
+    ).scalars()
+    for instance in leftovers:
+        if str(instance.event_run_id) in owned:
+            continue
+        jobs.enqueue(
+            db,
+            jobs.REMOVE_INSTANCE_JOB_TYPE,
+            str(instance.id),
+            {"event_run_id": str(instance.event_run_id), "instance_id": str(instance.id)},
+        )
+
+
+def _provision_payload(team: Team, challenge: Challenge) -> dict[str, Any]:
+    return {
+        "event_run_id": str(team.event_run_id),
+        "team_id": str(team.id),
+        "challenge_id": str(challenge.id),
+    }
+
+
+def _revive_provisions_without_a_job(db: Session) -> None:
+    """Every `provisioning` challenge of a playing run gets its provision job enqueued: where one
+    is live the enqueue finds its key held and changes nothing, which is the whole of "behind no
+    live job"."""
+    stranded = db.execute(
+        select(Team, Challenge)
+        .join(TeamChallenge, TeamChallenge.team_id == Team.id)
+        .join(Challenge, Challenge.id == TeamChallenge.challenge_id)
+        .join(EventRun, EventRun.id == Team.event_run_id)
+        .where(
+            TeamChallenge.state == TeamChallengeState.provisioning, EventRun.status.in_(_PLAYING)
+        )
+        .order_by(Team.id, Challenge.id)
+    ).all()
+    for team, challenge in stranded:
+        key = f"{challenge.minigame_id}:{team.id}"
+        jobs.enqueue(db, jobs.PROVISION_JOB_TYPE, key, _provision_payload(team, challenge))
+
+
+def _repair_teams_an_instance_lost(db: Session, lease: Lease, settings: Settings) -> None:
+    instances = db.execute(
+        select(MinigameInstance)
+        .join(EventRun, EventRun.id == MinigameInstance.event_run_id)
+        .where(
+            EventRun.status.in_(_PLAYING),
+            MinigameInstance.management_token_encrypted.is_not(None),
+        )
+        .order_by(MinigameInstance.id)
+    ).scalars()
+    for instance in list(instances):
+        active = db.execute(
+            select(Team, Challenge)
+            .join(TeamChallenge, TeamChallenge.team_id == Team.id)
+            .join(Challenge, Challenge.id == TeamChallenge.challenge_id)
+            .where(
+                Team.event_run_id == instance.event_run_id,
+                Challenge.minigame_id == instance.minigame_id,
+                TeamChallenge.state == TeamChallengeState.active,
+            )
+            .order_by(Team.id)
+        ).all()
+        if not active:
+            continue
+        held = _teams_held(db, lease, settings, instance, active[0][1])
+        if held is None:
+            continue
+        for team, challenge in active:
+            if str(team.id) not in held:
+                jobs.enqueue(
+                    db,
+                    jobs.PROVISION_JOB_TYPE,
+                    f"{challenge.minigame_id}:{team.id}",
+                    {**_provision_payload(team, challenge), "repair": True},
+                )
+
+
+def _teams_held(
+    db: Session, lease: Lease, settings: Settings, instance: MinigameInstance, challenge: Challenge
+) -> set[str] | None:
+    """The ids of the teams the instance lists in its instance-level status, or `None` — with the
+    reason in the log — when it could not be asked or did not answer as the contract says."""
+    try:
+        token = provisioning.management_token(settings, instance)
+        manifest = provisioning.pinned_manifest(db, challenge)
+        url = management_base_url(instance.id, manifest["http"]["port"]) + "/internal/status"
+        with provisioning.open_client() as client:
+            jobs.fence(db, lease, provisioning.REQUEST_TIMEOUT_SECONDS)
+            response = provisioning.send(client, "GET", url, {"Authorization": f"Bearer {token}"})
+    except (provisioning.LifecycleError, provisioning.LifecycleTransientError) as exc:
+        _skipped(instance, str(exc))
+        return None
+    if response.status_code != 200:
+        _skipped(instance, f"it answered {response.status_code} to its status")
+        return None
+    try:
+        return {str(team["team_id"]) for team in response.json()["teams"]}
+    except (ValueError, KeyError, TypeError):
+        _skipped(instance, "its status is outside the contract")
+        return None
+
+
+def _skipped(instance: MinigameInstance, reason: str) -> None:
+    _logger.warning(
+        "reconcile skipped instance %s of minigame %s: %s",
+        instance.id,
+        instance.minigame_id,
+        reason,
+    )
+
+
+# ---------------------------------------------------------------------------
+# the removal job the sweep enqueues for (c)
+# ---------------------------------------------------------------------------
+
+
+def remove_instance_handle(db: Session, job: Job, lease: Lease) -> None:
+    """Remove one instance through the agent and clear what marked it deployed — what the failed
+    start's own cleanup does, by the same function. Checked again here, because the sweep that
+    enqueued it may be a sweep ago: the instance must still hold its credential, its run still be
+    `created`, and no start job live for it."""
+    instance = db.get(MinigameInstance, uuid.UUID(job.payload["instance_id"]))
+    if instance is None or instance.management_token_encrypted is None:
+        return
+    run = db.get(EventRun, instance.event_run_id)
+    if run is None or run.status is not RunStatus.created:
+        return
+    if str(run.id) in _live_keys(db, jobs.START_JOB_TYPE):
+        return
+    orchestrator = orchestrator_from_settings(get_settings())
+    problem = start_job.remove_one(db, lease, orchestrator, instance)
+    if problem is not None:
+        raise RemovalError(problem)

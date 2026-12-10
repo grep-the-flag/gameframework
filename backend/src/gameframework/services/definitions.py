@@ -308,6 +308,13 @@ def pinned_resolver(db: Session, challenge_rows: list[Challenge]) -> PinnedResol
     return PinnedResolver(db=db, pins=pins)
 
 
+def pinned_manifest(db: Session, challenge: Challenge) -> dict[str, Any] | None:
+    """The manifest of exactly what the challenge pinned, looked up by the pin and never
+    re-resolved; `None` when the pin has left the store."""
+    row = pinned_resolver(db, [challenge]).resolve_row(challenge.minigame_id, "")
+    return row.manifest if row is not None else None
+
+
 def _persist_challenges(
     db: Session,
     definition: EventDefinition,

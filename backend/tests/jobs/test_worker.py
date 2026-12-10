@@ -271,3 +271,18 @@ def test_the_api_process_does_not_import_the_start_handler() -> None:
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("module", ["provisioning", "reconcile"])
+def test_the_api_process_does_not_import_the_lifecycle_handlers_either(module: str) -> None:
+    """Nor the provision and teardown handlers or the sweep: what the API reads of a minigame's
+    sizing and manifest lives in modules it may import, and the `httpx` client to a minigame's
+    management network stays with the worker."""
+    code = (
+        "import sys; import gameframework.main; "
+        f"sys.exit(1 if 'gameframework.services.{module}' in sys.modules else 0)"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr

@@ -6,10 +6,11 @@ Same image as the API, different command. **This is the only job loop in the
 system**: the API process never runs jobs (ADR-0021), so a restart of either
 one cannot stall or duplicate the other's work.
 
-One tick is `jobs.run_once` on a session of its own; an idle tick waits one
-poll interval. A `SIGTERM` or `SIGINT` lets the job in hand finish and ends the
-loop — a job cut off by a harder stop is recovered the ordinary way, by its
-lease expiring.
+One tick is `jobs.run_once` on a session of its own, after making sure the next
+reconciliation sweep is scheduled (`reconcile.ensure_scheduled`: the sweep is a recurring job,
+and this is what recurs it); an idle tick waits one poll interval. A `SIGTERM` or `SIGINT` lets
+the job in hand finish and ends the loop — a job cut off by a harder stop is recovered the
+ordinary way, by its lease expiring.
 
 An unexpected error (the database going away, say) ends the process rather
 than being swallowed: the restart policy brings it back, and a job it was
@@ -29,7 +30,7 @@ from types import FrameType
 from sqlalchemy.orm import Session
 
 from gameframework.db.session import get_engine
-from gameframework.services import jobs, provisioning, start_job
+from gameframework.services import jobs, provisioning, reconcile, start_job
 
 _logger = logging.getLogger(__name__)
 
@@ -54,6 +55,9 @@ def production_handlers() -> dict[str, jobs.Handler]:
     return {
         jobs.START_JOB_TYPE: start_job.handle,
         jobs.PROVISION_JOB_TYPE: provisioning.handle,
+        jobs.TEARDOWN_JOB_TYPE: provisioning.teardown,
+        jobs.RECONCILE_JOB_TYPE: reconcile.handle,
+        jobs.REMOVE_INSTANCE_JOB_TYPE: reconcile.remove_instance_handle,
     }
 
 
@@ -72,6 +76,7 @@ def run(
     _logger.info("worker %s started", identity)
     while not stop.is_set():
         with session_factory() as db:
+            reconcile.ensure_scheduled(db)
             job = jobs.run_once(db, identity, registry)
             if job is not None:
                 _logger.info(

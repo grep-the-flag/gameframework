@@ -40,6 +40,12 @@ handler. Within one job they advance together; across jobs the row's accumulates
 challenge, the minigame, the attempts and the cause. No value is ever in any of them — a reward,
 the management token, what a minigame put in a response body: only our own words and a status code.
 
+**Teardown** is the same instance, the same token and the same classes of failure for one call:
+`POST /internal/teardown` for one team, a `200` whether or not the team was there (SDK contract
+§4.5). It changes no row — the challenge's state is its solve's, and the loot stays in the vault —
+and a teardown that fails for good, or runs out of attempts, raises the operator alert too, because
+a team that is still on the instance still has its access.
+
 **The lease** is renewed, and the transaction committed under it, before every call and every poll
 (`start_job` does the same), so a worker that lost its lease stops at the next unit and records
 nothing.
@@ -63,8 +69,7 @@ from gameframework.db.models.infrastructure import Job
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventParticipation, EventRun, RunStatus, Team
 from gameframework.db.models.runtime import MinigameInstance, SolveMode
-from gameframework.services import jobs
-from gameframework.services.definitions import pinned_resolver
+from gameframework.services import definitions, jobs
 from gameframework.services.jobs import Lease, LeaseLostError, PermanentJobError
 from gameframework.services.orchestrator import management_base_url
 from gameframework.services.rewards import Direction, generate_reward, project
@@ -83,12 +88,12 @@ _PLAYING = (RunStatus.running, RunStatus.paused)
 _STATES = frozenset({"provisioning", "ready", "error"})
 
 
-class ProvisionError(PermanentJobError):
+class LifecycleError(PermanentJobError):
     """A named failure no retry can fix: the runner parks the job `dead` at once, and the handler
     parks the challenge `provision_failed`. What `last_error` carries is our own words."""
 
 
-class ProvisionTransientError(Exception):
+class LifecycleTransientError(Exception):
     """A failure a retry may clear. Retried with backoff; on the last attempt, parked."""
 
 
@@ -108,16 +113,13 @@ def open_client() -> httpx.Client:
 
 def handle(db: Session, job: Job, lease: Lease) -> None:
     context = _load(db, job)
-    if (
-        context.run.status not in _PLAYING
-        or context.row.state is not TeamChallengeState.provisioning
-    ):
+    if context.run.status not in _PLAYING or not _provisionable(context.row, job):
         return
     try:
         _provision(db, lease, context)
     except LeaseLostError:
         raise
-    except ProvisionError as exc:
+    except LifecycleError as exc:
         _park(db, lease, context, str(exc))
         raise
     except Exception as exc:
@@ -128,8 +130,18 @@ def handle(db: Session, job: Job, lease: Lease) -> None:
         raise
 
 
+def _provisionable(row: TeamChallenge, job: Job) -> bool:
+    """A challenge being provisioned. A **repair** job, which the reconciliation sweep enqueues for
+    a team its instance no longer holds, also takes the one the framework holds `active`: it puts
+    the team back on the instance and leaves the row as it is."""
+    if row.state is TeamChallengeState.provisioning:
+        return True
+    return bool(job.payload.get("repair")) and row.state is TeamChallengeState.active
+
+
 def _reason(exc: Exception) -> str:
-    return str(exc) if isinstance(exc, ProvisionTransientError) else type(exc).__name__
+    named = isinstance(exc, LifecycleError | LifecycleTransientError)
+    return str(exc) if named else type(exc).__name__
 
 
 def _load(db: Session, job: Job) -> _Context:
@@ -141,7 +153,7 @@ def _load(db: Session, job: Job) -> _Context:
     challenge = db.get(Challenge, challenge_id)
     row = db.get(TeamChallenge, (team_id, challenge_id))
     if run is None or team is None or challenge is None or row is None:
-        raise ProvisionError(
+        raise LifecycleError(
             f"run {run_id}, team {team_id} or challenge {challenge_id} of the job does not exist"
         )
     return _Context(run, team, challenge, row)
@@ -155,15 +167,15 @@ def _load(db: Session, job: Job) -> _Context:
 def _provision(db: Session, lease: Lease, context: _Context) -> None:
     settings = get_settings()
     instance = _instance(db, context)
-    token = _management_token(settings, instance)
-    manifest = _manifest(db, context.challenge)
+    token = management_token(settings, instance)
+    manifest = pinned_manifest(db, context.challenge)
     payload = _payload(db, settings, context, instance, manifest)
     base = management_base_url(instance.id, manifest["http"]["port"]) + "/internal"
     headers = {"Authorization": f"Bearer {token}"}
     with open_client() as client:
         _count_attempt(db, context)
         jobs.fence(db, lease, REQUEST_TIMEOUT_SECONDS)
-        _classify("provision", _send(client, "POST", f"{base}/provision", headers, json=payload))
+        _classify("provision", send(client, "POST", f"{base}/provision", headers, json=payload))
         _await_ready(db, lease, client, context, f"{base}/status", headers)
     _set_state(db, context, TeamChallengeState.provisioning, TeamChallengeState.active)
 
@@ -177,31 +189,31 @@ def _instance(db: Session, context: _Context) -> MinigameInstance:
     ).scalar_one()
 
 
-def _management_token(settings: Settings, instance: MinigameInstance) -> str:
+def management_token(settings: Settings, instance: MinigameInstance) -> str:
     """The instance's stored management credential (data-model.md §3.15), decrypted for the one
     header it goes into."""
     try:
         crypto = VaultCrypto(settings)
     except VaultUnavailableError:
-        raise ProvisionError(
+        raise LifecycleError(
             "the vault is not available: no vault key is configured (GF_VAULT_KEY)"
         ) from None
     if instance.management_token_encrypted is None:
-        raise ProvisionError(
+        raise LifecycleError(
             f"instance {instance.id} holds no management credential: it is not deployed"
         )
     return crypto.decrypt(instance.management_token_encrypted, instance.id).decode()
 
 
-def _manifest(db: Session, challenge: Challenge) -> dict[str, Any]:
+def pinned_manifest(db: Session, challenge: Challenge) -> dict[str, Any]:
     """The manifest of exactly what the run pinned, looked up by the pin and not re-resolved."""
-    artifact = pinned_resolver(db, [challenge]).resolve_row(challenge.minigame_id, "")
-    if artifact is None:
-        raise ProvisionError(
+    manifest = definitions.pinned_manifest(db, challenge)
+    if manifest is None:
+        raise LifecycleError(
             f"the artifact the run pinned for minigame {challenge.minigame_id} "
             f"({challenge.minigame_version}) no longer resolves in the local store"
         )
-    return artifact.manifest
+    return manifest
 
 
 def _payload(
@@ -214,7 +226,7 @@ def _payload(
     """SDK contract §4.3. The roster is frozen for the run (api-surface.md §2.5), so every call for
     a team carries the same list, in the same order."""
     if instance.solve_mode is SolveMode.callback:
-        raise ProvisionError(
+        raise LifecycleError(
             "the minigame is a callback game, and no callback token can be minted yet (Task 13)"
         )
     names = manifest.get("provision_identity", "handles") == "names"
@@ -261,7 +273,7 @@ def _rewards(db: Session, settings: Settings, context: _Context) -> dict[str, An
             db, team=context.team, reward_definition=reward, settings=settings
         )
         if stored is None:
-            raise ProvisionError(
+            raise LifecycleError(
                 f"the reward {reward.name} is consumed by this challenge and the vault holds no "
                 "value for the team"
             )
@@ -297,7 +309,7 @@ def _count_attempt(db: Session, context: _Context) -> None:
     )
 
 
-def _send(
+def send(
     client: httpx.Client, method: str, url: str, headers: dict[str, str], **kwargs: Any
 ) -> httpx.Response:
     try:
@@ -305,7 +317,7 @@ def _send(
     except httpx.TransportError as exc:
         # Only the kind of failure: a timeout and a refused connection are one class (§4.6), and
         # nothing in an exception is ours to copy into a log.
-        raise ProvisionTransientError(
+        raise LifecycleTransientError(
             f"the minigame could not be reached ({type(exc).__name__})"
         ) from None
 
@@ -317,8 +329,8 @@ def _classify(endpoint: str, response: httpx.Response) -> None:
     if 200 <= status < 300:
         return
     if status >= 500:
-        raise ProvisionTransientError(f"the minigame answered {status} to {endpoint}")
-    raise ProvisionError(f"the minigame answered {status} to {endpoint}")
+        raise LifecycleTransientError(f"the minigame answered {status} to {endpoint}")
+    raise LifecycleError(f"the minigame answered {status} to {endpoint}")
 
 
 def _await_ready(
@@ -336,25 +348,25 @@ def _await_ready(
         if state == "ready":
             return
         if state == "error":
-            raise ProvisionTransientError("the minigame reports the team's provisioning as error")
+            raise LifecycleTransientError("the minigame reports the team's provisioning as error")
         if time.monotonic() >= deadline:
-            raise ProvisionTransientError(
+            raise LifecycleTransientError(
                 f"the team was still provisioning after {PROVISION_DEADLINE_SECONDS:g} s"
             )
         time.sleep(POLL_SECONDS)
 
 
 def _poll(client: httpx.Client, url: str, headers: dict[str, str], team_id: uuid.UUID) -> str:
-    response = _send(client, "GET", url, headers, params={"team_id": str(team_id)})
+    response = send(client, "GET", url, headers, params={"team_id": str(team_id)})
     if response.status_code == 404:
-        raise ProvisionTransientError("the minigame holds no state for the team (404 on status)")
+        raise LifecycleTransientError("the minigame holds no state for the team (404 on status)")
     _classify("status", response)
     try:
         state = response.json()["state"]
     except (ValueError, KeyError, TypeError):
         state = None
     if state not in _STATES:
-        raise ProvisionError("the status answer is outside the contract")
+        raise LifecycleError("the status answer is outside the contract")
     assert isinstance(state, str)
     return state
 
@@ -397,5 +409,54 @@ def _park(db: Session, lease: Lease, context: _Context, reason: str) -> None:
         context.challenge.id,
         context.challenge.minigame_id,
         context.row.provision_attempts,
+        reason,
+    )
+
+
+# ---------------------------------------------------------------------------
+# teardown: one team off one instance
+# ---------------------------------------------------------------------------
+
+
+def teardown(db: Session, job: Job, lease: Lease) -> None:
+    """The `teardown` job: `POST /internal/teardown` for the job's team. A run that is neither
+    `running` nor `paused` has no instance left to ask (SDK contract §4.1: the framework removes the
+    containers itself at the end of the run)."""
+    context = _load(db, job)
+    if context.run.status not in _PLAYING:
+        return
+    try:
+        _teardown(db, lease, context)
+    except LeaseLostError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, LifecycleError) or job.attempts >= jobs.max_attempts(job.job_type):
+            _alert_teardown(db, context, job.attempts, _reason(exc))
+        raise
+
+
+def _teardown(db: Session, lease: Lease, context: _Context) -> None:
+    settings = get_settings()
+    instance = _instance(db, context)
+    token = management_token(settings, instance)
+    manifest = pinned_manifest(db, context.challenge)
+    url = management_base_url(instance.id, manifest["http"]["port"]) + "/internal/teardown"
+    with open_client() as client:
+        jobs.fence(db, lease, REQUEST_TIMEOUT_SECONDS)
+        body = {"team_id": str(context.team.id)}
+        response = send(client, "POST", url, {"Authorization": f"Bearer {token}"}, json=body)
+        _classify("teardown", response)
+
+
+def _alert_teardown(db: Session, context: _Context, attempts: int, reason: str) -> None:
+    db.rollback()
+    _logger.error(
+        "teardown failed, the team may still hold access: run=%s team=%s challenge=%s "
+        "minigame=%s attempts=%d reason=%s",
+        context.run.id,
+        context.team.id,
+        context.challenge.id,
+        context.challenge.minigame_id,
+        attempts,
         reason,
     )

@@ -90,7 +90,7 @@ def test_a_stop_during_a_job_lets_it_finish_and_takes_no_further_one(
     in_flight = make_job(db_session, job_type="work")
     waiting = make_job(db_session, job_type="work")
 
-    def stops_the_worker(db: Session, job: Job) -> None:
+    def stops_the_worker(db: Session, job: Job, lease: jobs.Lease) -> None:
         stop.set()
 
     worker.run(

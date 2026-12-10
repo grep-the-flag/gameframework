@@ -29,8 +29,19 @@ WHERE state = 'leased' AND lease_owner = :worker`, in the same transaction as
 the handler's own writes. If it matches nothing the run is rolled back and
 nothing is recorded: the row, and the work, belong to someone else. The
 `UPDATE` takes the row lock, held to commit, so no claim can slip between the
-check and the commit. There is no heartbeat: a handler that needs longer than
-`LEASE_SECONDS` is a job-design question, not something the runner papers over.
+check and the commit.
+
+**Renewal.** A handler that waits on something longer than one lease — the
+`start` job, whose single deploy may take longer than `LEASE_SECONDS` — is handed
+a `Lease` and renews it before each such wait. A renewal is the same conditional
+`UPDATE`, run in the handler's current transaction and not committed by itself:
+the handler's next commit makes it durable together with whatever the
+transaction holds, so every commit a handler makes mid-job is fenced exactly like
+the outcome. It raises `LeaseLostError` when it matches nothing, and a handler
+that lets that propagate — or raises it itself — records nothing: the runner
+rolls back and leaves the row as it is. There is no background heartbeat: a
+heartbeat would keep a lease alive for a handler that is stuck, where a renewal
+before each wait is bounded by that wait.
 """
 
 import uuid
@@ -38,7 +49,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
-from sqlalchemy import and_, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -53,7 +64,15 @@ BACKOFF_CAP_SECONDS: Final = 60
 # (provision names its own in Task 12). The fallback is the M3 findings
 # document's example figure, not a number a handler was sized against.
 DEFAULT_MAX_ATTEMPTS: Final = 5
-MAX_ATTEMPTS: dict[str, int] = {}
+
+START_JOB_TYPE: Final = "start"
+
+MAX_ATTEMPTS: dict[str, int] = {
+    # Eight attempts back off for 1+2+4+8+16+32+60 = 123 s: long enough to ride out an agent or
+    # proxy container being recreated, and a 504'd operation still finishing. A retry is cheap
+    # because every step of the job is a no-op where it is already done.
+    START_JOB_TYPE: 8,
+}
 
 
 class PermanentJobError(Exception):
@@ -61,7 +80,41 @@ class PermanentJobError(Exception):
     the job `dead` at once instead of backing off."""
 
 
-Handler = Callable[[Session, Job], None]
+class LeaseLostError(Exception):
+    """The row is no longer this claim's: another worker holds it, or it was released. Raised by
+    `Lease.renew`; the runner records nothing for a handler that raises it."""
+
+
+def _held_by(job_id: uuid.UUID, owner: str) -> tuple[ColumnElement[bool], ...]:
+    """The predicate of every write the runner makes on a claim: the row is still leased, to this
+    owner. One definition, shared by the outcome and the renewal."""
+    return (Job.id == job_id, Job.state == JobState.leased, Job.lease_owner == owner)
+
+
+class Lease:
+    """What a handler is given to keep its claim alive. The owner is this claim's, handed over by
+    the runner — never read back from the row, where after a reclaim it is someone else's."""
+
+    def __init__(self, db: Session, job_id: uuid.UUID, owner: str) -> None:
+        self._db = db
+        self._job_id = job_id
+        self._owner = owner
+
+    def renew(self, seconds: float) -> None:
+        """Hold the lease for `seconds` more from now, in the caller's transaction and without
+        committing it. Raises `LeaseLostError` if the claim is gone."""
+        renewed = self._db.execute(
+            update(Job)
+            .where(*_held_by(self._job_id, self._owner))
+            .values(lease_expires_at=datetime.now(UTC) + timedelta(seconds=seconds))
+            .returning(Job.id),
+            execution_options={"synchronize_session": False},
+        ).scalar_one_or_none()
+        if renewed is None:
+            raise LeaseLostError(f"the lease of job {self._job_id} is no longer held")
+
+
+Handler = Callable[[Session, Job, Lease], None]
 
 # `job_type` -> handler. The worker runs exactly these; the tasks that own a
 # job type add its entry (provision in Task 12, the composite `start` in Task 10).
@@ -164,14 +217,14 @@ def run_once(
     if attempt > budget:
         # Reclaimed after an expired lease with the budget already spent:
         # the handler is not run again.
-        outcome: dict[str, Any] = {
+        outcome: dict[str, Any] | None = {
             "state": JobState.dead,
             "last_error": f"attempts exhausted: lease expired before completion (budget {budget})",
         }
     else:
-        outcome = _run_handler(db, handlers, job, attempt, budget, moment)
+        outcome = _run_handler(db, handlers, job, attempt, budget, moment, worker_id)
 
-    if _record(db, job_id, worker_id, outcome):
+    if outcome is not None and _record(db, job_id, worker_id, outcome):
         db.commit()
     else:
         db.rollback()
@@ -185,14 +238,19 @@ def _run_handler(
     attempt: int,
     budget: int,
     now: datetime,
-) -> dict[str, Any]:
+    worker_id: str,
+) -> dict[str, Any] | None:
+    """The outcome to record, or `None` when the handler lost its lease and nothing is to be."""
     job_type = job.job_type
     try:
         handler = handlers.get(job_type)
         if handler is None:
             # A rolling deploy, not a bad job: back off like any failure.
             raise LookupError(f"no handler registered for job_type {job_type!r}")
-        handler(db, job)
+        handler(db, job, Lease(db, job.id, worker_id))
+    except LeaseLostError:
+        db.rollback()
+        return None
     except Exception as exc:
         db.rollback()
         error = f"{type(exc).__name__}: {exc}"
@@ -214,7 +272,7 @@ def _record(db: Session, job_id: uuid.UUID, worker_id: str, outcome: dict[str, A
         # `state = 'leased'` is implied by every release clearing `lease_owner`;
         # it is kept only against a future path that changes state without
         # clearing the owner, and no test binds it for that reason.
-        .where(Job.id == job_id, Job.state == JobState.leased, Job.lease_owner == worker_id)
+        .where(*_held_by(job_id, worker_id))
         .values(**outcome, lease_owner=None, lease_expires_at=None)
         .returning(Job.id),
         execution_options={"synchronize_session": False},

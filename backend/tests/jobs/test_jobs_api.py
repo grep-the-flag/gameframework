@@ -224,7 +224,7 @@ def test_the_response_carries_the_operating_constants_the_runner_uses(
         "poll_interval_seconds": 1,
         "lease_seconds": 60,
         "backoff": {"base_seconds": 1, "factor": 2, "cap_seconds": 60},
-        "max_attempts": {"default": 5, "by_type": {"provision": 7}},
+        "max_attempts": {"default": 5, "by_type": {"provision": 7, "start": 8}},
     }
     by_type = {item["job_type"]: item["max_attempts"] for item in body["items"]}
     assert by_type == {"provision": 7, "teardown": 5}
@@ -248,7 +248,7 @@ def test_the_constants_shown_are_read_from_the_runners_module_not_copied(
         "poll_interval_seconds": 3,
         "lease_seconds": 90,
         "backoff": {"base_seconds": 2, "factor": 3, "cap_seconds": 120},
-        "max_attempts": {"default": 9, "by_type": {}},
+        "max_attempts": {"default": 9, "by_type": {"start": 8}},
     }
 
 

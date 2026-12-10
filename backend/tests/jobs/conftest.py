@@ -33,9 +33,9 @@ class JobExecutor:
         return datetime.now(UTC)
 
     def register(self, job_type: str, handler: jobs.Handler) -> None:
-        def recording(db: Session, job: Job) -> None:
+        def recording(db: Session, job: Job, lease: jobs.Lease) -> None:
             self.invoked.append(job.id)
-            handler(db, job)
+            handler(db, job, lease)
 
         self.handlers[job_type] = recording
 
@@ -45,12 +45,12 @@ class JobExecutor:
         )
 
 
-def succeeds(db: Session, job: Job) -> None:
+def succeeds(db: Session, job: Job, lease: jobs.Lease) -> None:
     return None
 
 
 def fails_with(exc: Exception) -> jobs.Handler:
-    def handler(db: Session, job: Job) -> None:
+    def handler(db: Session, job: Job, lease: jobs.Lease) -> None:
         raise exc
 
     return handler

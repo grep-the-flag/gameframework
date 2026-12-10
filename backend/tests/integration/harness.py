@@ -67,6 +67,9 @@ CLIENT_IMAGE = (
 # beside a frontend companion. Both serve on 8080; the main container's is the port its lifecycle
 # endpoints answer on, the management port.
 PAIR_WEB = {"main": "pair-web/main", "companion": "pair-web/companion"}
+# The single-container flag game of Task 12 (fixtures/minigames/lifecycle-web/): the whole
+# lifecycle of SDK contract §4, with a per-team record in memory, on the management port.
+LIFECYCLE_WEB = "lifecycle-web"
 MANAGEMENT_PORT = 8080
 # The single-container web fixture of Task 7 (fixtures/minigames/streaming-web/), on 8000, whose
 # /headers path answers every request header it received.
@@ -197,6 +200,7 @@ def production_stack() -> Generator[Stack]:
             {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
         )
         images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
+        images[LIFECYCLE_WEB] = pushed(LIFECYCLE_WEB, FIXTURES / LIFECYCLE_WEB)
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -443,10 +447,12 @@ with Session(get_engine()) as db:
 
 def in_backend(stack: Stack, script: str, *args: str) -> str:
     """Run `script` with the backend image's Python inside the stack's backend container."""
-    return subprocess.run(
+    done = subprocess.run(
         ["docker", "exec", "--interactive", stack.container("backend"), "python", "-", *args],
-        input=script, capture_output=True, text=True, check=True, timeout=120,
-    ).stdout  # fmt: skip
+        input=script, capture_output=True, text=True, check=False, timeout=120,
+    )  # fmt: skip
+    assert done.returncode == 0, f"the script failed ({done.returncode}):\n{done.stderr[-4000:]}"
+    return done.stdout
 
 
 def seed_event(stack: Stack) -> dict[str, Any]:
@@ -892,7 +898,10 @@ for order, game in enumerate(config["games"], start=1):
     if game.get("tcp_port"):
         port = game["tcp_port"]
         challenge["text"] = {"en": "ssh p@{{minigame.host}} -p {{minigame.port.%d}}" % port}
-        challenge["rewards"] = {"produces": [{"name": "flag", "type": "token"}]}
+    if game.get("tcp_port") or game.get("flag"):
+        # A reward name is unique in an event: a game that is not the first names its own.
+        name = game["flag"] if isinstance(game.get("flag"), str) else "flag"
+        challenge["rewards"] = {"produces": [{"name": name, "type": "token"}]}
     challenges.append(challenge)
 
 with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as client:
@@ -912,25 +921,33 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
     )
     published = call("POST", f"/event-definitions/{patched['id']}/publish")
     run = call("POST", f"/event-definitions/{published['id']}/runs")
+    players = []
     with Session(get_engine()) as db:
-        user = User(
-            username=f"player-{uuid.uuid4().hex[:8]}", password_hash="hash", role=Role.player,
-            is_active=True, must_change_password=False, preferred_language="en",
-        )
-        db.add(user)
-        db.flush()
-        team = Team(
-            event_run_id=uuid.UUID(run["id"]), name="Team", handle="team", captain_user_id=user.id
-        )
-        db.add(team)
-        db.flush()
-        db.add(EventParticipation(
-            user_id=user.id, event_run_id=uuid.UUID(run["id"]), handle="p", team_id=team.id,
-        ))
+        for handle in config.get("teams", ["team"]):
+            user = User(
+                username=f"player-{uuid.uuid4().hex[:8]}", password_hash=hash_password(PASSWORD),
+                role=Role.player, is_active=True, must_change_password=False,
+                preferred_language="en",
+            )
+            db.add(user)
+            db.flush()
+            team = Team(
+                event_run_id=uuid.UUID(run["id"]), name=f"Team {handle}", handle=handle,
+                captain_user_id=user.id,
+            )
+            db.add(team)
+            db.flush()
+            db.add(EventParticipation(
+                user_id=user.id, event_run_id=uuid.UUID(run["id"]), handle=f"p-{handle}",
+                team_id=team.id,
+            ))
+            players.append({"team": handle, "team_id": str(team.id), "username": user.username})
         db.commit()
     preflight = call("POST", f"/runs/{run['id']}/preflight")
     assert preflight["passed"], preflight["errors"]
-    print(json.dumps({"run_id": run["id"], "username": username, "password": PASSWORD}))
+    print(json.dumps({
+        "run_id": run["id"], "username": username, "password": PASSWORD, "players": players,
+    }))
 """
 
 # Run inside the backend container as `python - <config as JSON>`: the administrator logs in and
@@ -986,6 +1003,45 @@ def pair_web_manifest(images: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def lifecycle_web_manifest(images: dict[str, str]) -> dict[str, Any]:
+    """The single-container lifecycle fixture as a flag game: no player surface, no TCP port,
+    nothing but the four lifecycle endpoints on the management port."""
+    reference = images[LIFECYCLE_WEB]
+    return {
+        "digest": reference.split("@", 1)[1],
+        "manifest": {
+            "schema_version": 1,
+            "contract": ">=0.1,<1.0",
+            "id": "d-life",
+            "version": "1.0.0",
+            "name": {"en": "life"},
+            "description": {"en": "life"},
+            "image": reference.split("@", 1)[0],
+            "http": {"port": MANAGEMENT_PORT, "player_facing": False},
+            "solve_mode": "flag",
+            "rewards": {"produces": [{"name": "flag", "type": "token"}]},
+            "resources": {"cpu": "0.5", "memory": "128M", "pids": 64},
+        },
+        "id": "d-life",
+        "flag": True,
+    }
+
+
+def pair_flag_manifest(images: dict[str, str]) -> dict[str, Any]:
+    """The two-container fixture as a flag game: the same images as `pair_web_manifest`, which a
+    provision can serve (a callback game it refuses until its token exists)."""
+    game = pair_web_manifest(images)
+    game["id"] = "c-pair"
+    game["flag"] = "pair_flag"
+    game["manifest"] = {
+        **game["manifest"],
+        "id": "c-pair",
+        "solve_mode": "flag",
+        "rewards": {"produces": [{"name": "pair_flag", "type": "token"}]},
+    }
+    return game
+
+
 def streaming_web_manifest(images: dict[str, str], *, health_port: int) -> dict[str, Any]:
     """The single-container fixture as a flag game publishing a TCP port: what the proxy binds in
     step 1, whatever listens behind it. The port its `/internal/health` is probed on is
@@ -1013,13 +1069,18 @@ def streaming_web_manifest(images: dict[str, str], *, health_port: int) -> dict[
     }
 
 
-def prepare_run(stack: Stack, games: list[dict[str, Any]]) -> dict[str, str]:
-    """A published definition of `games`, a run of it with one team, and a passed preflight."""
-    config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "games": games})
+def prepare_run(
+    stack: Stack, games: list[dict[str, Any]], teams: list[str] | None = None
+) -> dict[str, Any]:
+    """A published definition of `games`, a run of it with one team — or the teams `teams` names,
+    each of one player — and a passed preflight."""
+    config = json.dumps(
+        {"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "games": games, "teams": teams or ["team"]}
+    )
     return json.loads(in_backend(stack, SETUP_RUN, config))
 
 
-def start_through_route(stack: Stack, prepared: dict[str, str]) -> dict[str, Any]:
+def start_through_route(stack: Stack, prepared: dict[str, Any]) -> dict[str, Any]:
     """`POST /runs/{id}/transition` `start` through the real route: the status and the body."""
     config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], **prepared})
     return json.loads(in_backend(stack, START_RUN, config))

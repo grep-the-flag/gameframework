@@ -33,8 +33,7 @@ _OCCUPYING_STATES = (
 # not a conflict — this is the idempotent case the job's business key is
 # meant to cover (api-surface.md §1). `provision_failed` is excluded
 # deliberately: retrying a failed provision is §2.8's manual-retry route,
-# not this one, and no worker exists in M2 to ever produce the state this
-# route would need to replay against.
+# not this one.
 _REPLAY_STATES = (TeamChallengeState.provisioning, TeamChallengeState.active)
 # A row not in one of these two states is not a start candidate at all —
 # already solved, or already occupying (caught above first).
@@ -136,9 +135,9 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
     built, where a participation's `team_id` may still be null.
 
     Writes `provisioning` and the `provision` job row in the same
-    transaction (data-model.md §3.24) — no worker consumes it in M2, so a
-    started challenge stays `provisioning` for the rest of the milestone,
-    which is what makes the occupancy rule testable here at all.
+    transaction (data-model.md §3.24); the worker's `services.provisioning`
+    handler consumes the row and moves the challenge on to `active` or
+    `provision_failed`.
     """
     if run.status is not RunStatus.running:
         raise RunNotRunningError()

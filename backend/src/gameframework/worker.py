@@ -29,7 +29,7 @@ from types import FrameType
 from sqlalchemy.orm import Session
 
 from gameframework.db.session import get_engine
-from gameframework.services import jobs, start_job
+from gameframework.services import jobs, provisioning, start_job
 
 _logger = logging.getLogger(__name__)
 
@@ -50,9 +50,11 @@ def production_handlers() -> dict[str, jobs.Handler]:
     """`job_type` -> handler: the one place that says which handler runs which job, and the only
     one the worker's `main` reads. It lives here and not in `jobs` because the handlers pull in the
     agent client and the rest of what a job does, which the API process, importing `jobs` for
-    `enqueue`, has no use for. The tasks that own a job type add its entry (`provision` in
-    Task 12)."""
-    return {jobs.START_JOB_TYPE: start_job.handle}
+    `enqueue`, has no use for. The tasks that own a job type add its entry."""
+    return {
+        jobs.START_JOB_TYPE: start_job.handle,
+        jobs.PROVISION_JOB_TYPE: provisioning.handle,
+    }
 
 
 def run(

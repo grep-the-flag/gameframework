@@ -25,8 +25,9 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from gameframework.db.models.authoring import Challenge, EventDefinition, UnlockMode
@@ -521,3 +522,121 @@ def test_start_with_no_current_run_is_404(client: TestClient, db_session: Sessio
 
     assert response.status_code == 404
     assert response.json()["code"] == "object_not_found"
+
+
+# ---------------------------------------------------------------------------
+# the provision job: a started challenge has it, a refused start has none (M3 Task 12)
+# ---------------------------------------------------------------------------
+
+
+def _provision_jobs(db_session: Session) -> list[Job]:
+    return list(db_session.execute(select(Job).where(Job.job_type == "provision")).scalars().all())
+
+
+def test_a_started_challenge_has_its_pending_provision_job_carrying_ids_only(
+    client: TestClient, db_session: Session
+) -> None:
+    definition, run, team, player = _setup_team_in_run(db_session)
+    challenge = make_challenge(db_session, definition=definition, minigame_id="mini-solo")
+    row = make_team_challenge(db_session, team, challenge, state=TeamChallengeState.startable)
+    _login(client, player)
+    assert _provision_jobs(db_session) == []  # nothing before the start
+
+    response = _start(client, challenge.id)
+
+    assert response.status_code == 200, response.text
+    db_session.refresh(row)
+    assert row.state is TeamChallengeState.provisioning
+    [job] = _provision_jobs(db_session)
+    assert job.business_key == f"mini-solo:{team.id}"
+    assert job.state.value == "pending"
+    assert job.payload == {
+        "event_run_id": str(run.id),
+        "team_id": str(team.id),
+        "challenge_id": str(challenge.id),
+    }
+
+
+def test_the_provisioning_state_and_its_job_are_committed_together(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The savepoint isolation of Task 1a lets a commit through whatever it holds, so what binds
+    "the same transaction" is what each commit carries: the one the start makes must hold the
+    state and the job both, and be the only one."""
+    definition, _run, team, player = _setup_team_in_run(db_session)
+    challenge = make_challenge(db_session, definition=definition, minigame_id="mini-solo")
+    make_team_challenge(db_session, team, challenge, state=TeamChallengeState.startable)
+    _login(client, player)
+    real_commit = db_session.commit
+    carried: list[tuple[TeamChallengeState, int]] = []
+
+    def commit() -> None:
+        db_session.flush()
+        state = db_session.execute(
+            select(TeamChallenge.state).where(TeamChallenge.team_id == team.id)
+        ).scalar_one()
+        jobs = db_session.execute(
+            select(func.count()).select_from(Job).where(Job.job_type == "provision")
+        ).scalar_one()
+        carried.append((state, jobs))
+        real_commit()
+
+    monkeypatch.setattr(db_session, "commit", commit)
+
+    response = _start(client, challenge.id)
+
+    assert response.status_code == 200, response.text
+    assert carried == [(TeamChallengeState.provisioning, 1)]
+
+
+def test_a_start_refused_for_the_run_leaves_no_job_and_no_change(
+    client: TestClient, db_session: Session
+) -> None:
+    definition, _run, team, player = _setup_team_in_run(db_session, run_status=RunStatus.paused)
+    challenge = make_challenge(db_session, definition=definition)
+    row = make_team_challenge(db_session, team, challenge, state=TeamChallengeState.startable)
+    _login(client, player)
+
+    response = _start(client, challenge.id)
+
+    assert response.json()["code"] == "run_not_running"
+    db_session.refresh(row)
+    assert (row.state, row.started_at) == (TeamChallengeState.startable, None)
+    assert _provision_jobs(db_session) == []
+
+
+def test_a_start_refused_for_occupancy_leaves_no_job_and_no_change(
+    client: TestClient, db_session: Session
+) -> None:
+    definition, _run, team, player = _setup_team_in_run(db_session)
+    held = make_challenge(db_session, definition=definition, order_num=1, minigame_id="mini-a")
+    wanted = make_challenge(db_session, definition=definition, order_num=2, minigame_id="mini-b")
+    make_team_challenge(db_session, team, held, state=TeamChallengeState.active)
+    row = make_team_challenge(db_session, team, wanted, state=TeamChallengeState.startable)
+    _login(client, player)
+
+    response = _start(client, wanted.id)
+
+    assert response.json()["code"] == "team_occupied"
+    db_session.refresh(row)
+    assert (row.state, row.started_at) == (TeamChallengeState.startable, None)
+    assert _provision_jobs(db_session) == []
+
+
+def test_a_start_refused_as_not_offered_leaves_no_job_and_no_change(
+    client: TestClient, db_session: Session
+) -> None:
+    definition, _run, team, player = _setup_team_in_run(db_session)
+    first = make_challenge(db_session, definition=definition, order_num=1, minigame_id="mini-a")
+    locked = make_challenge(db_session, definition=definition, order_num=2, minigame_id="mini-b")
+    make_challenge_dependency(db_session, locked, first)
+    make_team_challenge(db_session, team, first, state=TeamChallengeState.startable)
+    row = make_team_challenge(db_session, team, locked, state=TeamChallengeState.locked)
+    _login(client, player)
+
+    response = _start(client, locked.id)
+
+    assert response.json()["code"] == "challenge_not_offered"
+    db_session.refresh(row)
+    assert (row.state, row.started_at) == (TeamChallengeState.locked, None)
+    assert _provision_jobs(db_session) == []

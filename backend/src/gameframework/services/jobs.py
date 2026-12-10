@@ -60,18 +60,23 @@ LEASE_SECONDS: Final = 60
 BACKOFF_BASE_SECONDS: Final = 1
 BACKOFF_FACTOR: Final = 2
 BACKOFF_CAP_SECONDS: Final = 60
-# The M3 plan fixes the table's shape; the consuming tasks set its entries
-# (provision names its own in Task 12). The fallback is the M3 findings
-# document's example figure, not a number a handler was sized against.
+# The M3 plan fixes the table's shape; the consuming tasks set its entries.
+# The fallback is the M3 findings document's example figure, not a number a
+# handler was sized against.
 DEFAULT_MAX_ATTEMPTS: Final = 5
 
 START_JOB_TYPE: Final = "start"
+PROVISION_JOB_TYPE: Final = "provision"
 
 MAX_ATTEMPTS: dict[str, int] = {
     # Eight attempts back off for 1+2+4+8+16+32+60 = 123 s: long enough to ride out an agent or
     # proxy container being recreated, and a 504'd operation still finishing. A retry is cheap
     # because every step of the job is a no-op where it is already done.
     START_JOB_TYPE: 8,
+    # Five attempts back off for 1+2+4+8 = 15 s: the M3 findings' figure, sized so that a team
+    # that cannot be provisioned is parked, and the operator alerted, soon after it started a
+    # challenge. Every attempt is idempotent against the minigame (SDK contract §4.3).
+    PROVISION_JOB_TYPE: 5,
 }
 
 

@@ -224,7 +224,9 @@ class Settings(BaseSettings):
                 pass
             else:
                 return value
-        if not _LOWERCASE_DNS_NAME_RE.fullmatch(value):
+        # A name whose last label is all digits is no hostname (RFC 3696 section 2): `300.1.1.1`
+        # is a malformed address, and a certificate would carry it as a dNSName nothing matches.
+        if not _LOWERCASE_DNS_NAME_RE.fullmatch(value) or value.rsplit(".", 1)[-1].isdigit():
             raise ValueError("must be a lowercase DNS name or an IP address literal")
         return value
 

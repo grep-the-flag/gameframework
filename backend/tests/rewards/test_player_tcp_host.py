@@ -20,8 +20,19 @@ from gameframework.config import Settings
         "192.0.2.10",
         "2001:db8::1",
         "::1",
+        "host.example.4c",
+        "1st.example.com",
     ],
-    ids=["dns", "dns-hyphen-digits", "single-label", "ipv4", "ipv6", "ipv6-loopback"],
+    ids=[
+        "dns",
+        "dns-hyphen-digits",
+        "single-label",
+        "ipv4",
+        "ipv6",
+        "ipv6-loopback",
+        "last-label-letters-and-digits",
+        "first-label-starts-with-a-digit",
+    ],
 )
 def test_a_lowercase_dns_name_or_an_ip_literal_is_accepted_as_the_player_tcp_host(
     monkeypatch: pytest.MonkeyPatch, host: str
@@ -48,6 +59,9 @@ def test_a_lowercase_dns_name_or_an_ip_literal_is_accepted_as_the_player_tcp_hos
         "[::1]",
         "fe80::1%eth0",
         "192.0.2.10:22",
+        "300.1.1.1",
+        "play.example.123",
+        "1234",
     ],
     ids=[
         "blank",
@@ -65,6 +79,9 @@ def test_a_lowercase_dns_name_or_an_ip_literal_is_accepted_as_the_player_tcp_hos
         "bracketed-ipv6",
         "ipv6-zone-id",
         "ipv4-with-port",
+        "numeric-last-label-that-is-no-ip",
+        "numeric-last-label-after-a-name",
+        "single-numeric-label",
     ],
 )
 def test_a_player_tcp_host_that_is_neither_is_refused_at_startup(

@@ -120,6 +120,14 @@ def _stored_run_ca(db: Session, run: EventRun, settings: Settings) -> dict[str, 
     return json.loads(VaultCrypto(settings).decrypt(run.run_ca_encrypted, run.id))
 
 
+def _column_envelope(db: Session, run: EventRun) -> bytes | None:
+    """The CA column as the database holds it now, by a fresh SELECT: never the ORM instance's
+    attribute, which can be stale."""
+    return db.execute(
+        text("SELECT run_ca_encrypted FROM event_run WHERE id = :id"), {"id": run.id}
+    ).scalar_one()
+
+
 def _cert(pem: str) -> x509.Certificate:
     return x509.load_pem_x509_certificate(pem.encode())
 
@@ -607,6 +615,19 @@ def test_the_leaf_names_the_player_tcp_host_and_localhost_and_nothing_else(
     assert names.get_values_for_type(x509.IPAddress) == expected_ips
 
 
+@pytest.mark.parametrize("host", ["localhost", "LOCALHOST"], ids=["lowercase", "uppercase"])
+def test_when_the_player_tcp_host_is_localhost_the_san_holds_it_once(
+    db_session: Session, host: str
+) -> None:
+    world = _world(db_session)
+    # Settings refuses the uppercase form at startup; the certificate does not rely on that.
+    settings = _settings().model_copy(update={"player_tcp_host": host})
+
+    _value, leaf, _ca = _leaf(db_session, world, settings)
+
+    assert list(_alternative_names(leaf)) == [x509.DNSName("localhost")]
+
+
 def test_a_dns_host_is_lowercased_in_the_certificate(db_session: Session) -> None:
     world = _world(db_session)
     # Settings refuses an uppercase host at startup; the certificate does not rely on that.
@@ -672,7 +693,8 @@ def test_two_ssl_certs_of_one_run_chain_to_the_one_stored_ca(db_session: Session
     settings = _settings()
 
     first_value, first, first_ca = _leaf(db_session, world, settings, name="first_cert")
-    envelope_after_first = world.run.run_ca_encrypted
+    envelope_after_first = _column_envelope(db_session, world.run)
+    assert envelope_after_first is not None  # the first leaf stored the CA
     second_value, second, second_ca = _leaf(db_session, world, settings, name="second_cert")
 
     stored = _stored_run_ca(db_session, world.run, settings)
@@ -681,7 +703,7 @@ def test_two_ssl_certs_of_one_run_chain_to_the_one_stored_ca(db_session: Session
     second.verify_directly_issued_by(_cert(stored["certificate"]))
     assert first_ca == second_ca
     # The second leaf left the column alone: the very same envelope, not a re-encrypted copy.
-    assert world.run.run_ca_encrypted == envelope_after_first
+    assert _column_envelope(db_session, world.run) == envelope_after_first
 
 
 def test_two_runs_have_two_cas(db_session: Session) -> None:
@@ -716,6 +738,46 @@ def test_the_ca_is_generated_lazily_and_only_for_ssl_cert(
 
     db_session.refresh(world.run, ["run_ca_encrypted"])
     assert world.run.run_ca_encrypted is None
+
+
+@pytest.mark.parametrize(
+    "after_expiry", [timedelta(0), timedelta(days=30)], ids=["at-expiry", "long-after"]
+)
+def test_a_leaf_requested_after_the_ca_expired_is_a_named_error(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, after_expiry: timedelta
+) -> None:
+    created = datetime(2030, 3, 1, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(rewards, "_now", _frozen(created))
+    world = _world(db_session)
+    settings = _settings()
+    _leaf(db_session, world, settings, name="first_cert")
+    monkeypatch.setattr(rewards, "_now", _frozen(created + timedelta(days=365) + after_expiry))
+
+    with pytest.raises(rewards.RunCaExpiredError) as excinfo:
+        _leaf(db_session, world, settings, name="second_cert")
+
+    # The library's own ValueError is what a leaf outliving its CA used to raise (or, at the very
+    # moment of expiry, nothing at all: an already-expired leaf).
+    assert not isinstance(excinfo.value, ValueError)
+    assert str(world.run.id) in str(excinfo.value)
+    assert db_session.execute(select(func.count()).select_from(VaultEntry)).scalar_one() == 1
+
+
+def test_a_leaf_requested_the_second_before_the_ca_expires_is_still_issued(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = datetime(2030, 3, 1, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(rewards, "_now", _frozen(created))
+    world = _world(db_session)
+    settings = _settings()
+    _leaf(db_session, world, settings, name="first_cert")
+    monkeypatch.setattr(
+        rewards, "_now", _frozen(created + timedelta(days=365) - timedelta(seconds=1))
+    )
+
+    _value, leaf, ca = _leaf(db_session, world, settings, name="second_cert")
+
+    assert leaf.not_valid_after_utc == ca.not_valid_after_utc
 
 
 # --- per team, and stored once ---------------------------------------------------------------

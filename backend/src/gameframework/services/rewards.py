@@ -22,9 +22,11 @@ import base64
 import ipaddress
 import json
 import secrets
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from enum import StrEnum
+from typing import Any, NamedTuple
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -101,11 +103,25 @@ def _generate_password() -> Value:
     return {"password": password, "password_hash": sha512_crypt(password, f"$6${salt}")}
 
 
-def _new_ca(run: EventRun) -> Value:
+class RunCaExpiredError(Exception):
+    """The run's CA has expired, so a leaf asked for now would be signed by an expired issuer —
+    already invalid at issue, or past what the certificate library will build. A run's `ssl_cert`
+    rewards do not outlive one year from the first (SDK contract section 6); a run that long needs
+    a new CA, which is not something generation does silently.
+    """
+
+
+class _Ca(NamedTuple):
+    key: Ed25519PrivateKey
+    certificate: x509.Certificate
+    pem: str
+
+
+def _new_ca(run_id: uuid.UUID) -> Value:
     """The run's CA: Ed25519, self-signed, `CN=Gameframework Run CA <run id>`, a CA with path length
     zero, signing certificates and nothing else, valid from one hour before now for 365 days."""
     key = Ed25519PrivateKey.generate()
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Gameframework Run CA {run.id}")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Gameframework Run CA {run_id}")])
     now = _now()
     certificate = (
         x509.CertificateBuilder()
@@ -136,36 +152,47 @@ def _new_ca(run: EventRun) -> Value:
     return {"private_key": _private_key_pem(key), "certificate": _certificate_pem(certificate)}
 
 
-def _run_ca(
-    db: Session, run: EventRun, settings: Settings
-) -> tuple[Ed25519PrivateKey, x509.Certificate, str]:
+def _load_ca(plaintext: bytes) -> _Ca:
+    ca: Value = json.loads(plaintext)
+    key = serialization.load_pem_private_key(ca["private_key"].encode("ascii"), password=None)
+    assert isinstance(key, Ed25519PrivateKey)  # it was written as one, by whichever writer won
+    certificate = x509.load_pem_x509_certificate(ca["certificate"].encode("ascii"))
+    return _Ca(key, certificate, ca["certificate"])
+
+
+def _run_ca(db: Session, run: EventRun, settings: Settings) -> _Ca:
     """The run's CA, made on the run's first `ssl_cert` and stored on the run. Where two first
     leaves race, each draws a CA but only the first to be stored survives, and both sign with that
     one: `store_run_ca` answers with what the column holds, not with what was passed."""
     stored = read_run_ca(db, run=run, settings=settings)
     if stored is None:
-        stored = store_run_ca(db, run=run, plaintext=_dump(_new_ca(run)), settings=settings)
-    ca: Value = json.loads(stored)
-    key = serialization.load_pem_private_key(ca["private_key"].encode("ascii"), password=None)
-    assert isinstance(key, Ed25519PrivateKey)  # it was written as one, above or by the first writer
-    certificate = x509.load_pem_x509_certificate(ca["certificate"].encode("ascii"))
-    return key, certificate, ca["certificate"]
+        stored = store_run_ca(db, run=run, plaintext=_dump(_new_ca(run.id)), settings=settings)
+    return _load_ca(stored)
 
 
-def _player_host_name(host: str) -> x509.GeneralName:
-    """The player TCP host as a subject alternative name: an `iPAddress` for an IP literal, a
-    lowercased `dNSName` otherwise (`Settings` already requires one of the two)."""
+def _subject_alternative_names(host: str) -> list[x509.GeneralName]:
+    """The player TCP host — an `iPAddress` for an IP literal, a lowercased `dNSName` otherwise
+    (`Settings` already requires one of the two) — and `localhost`, which is not listed twice when
+    the host is itself `localhost`."""
+    localhost = x509.DNSName(_LOCALHOST)
     try:
-        return x509.IPAddress(ipaddress.ip_address(host))
+        names: list[x509.GeneralName] = [x509.IPAddress(ipaddress.ip_address(host))]
     except ValueError:
-        return x509.DNSName(host.lower())
+        names = [x509.DNSName(host.lower())]
+    return names if localhost in names else [*names, localhost]
 
 
-def _generate_ssl_cert(db: Session, run: EventRun, name: str, settings: Settings) -> Value:
-    """An Ed25519 leaf for the reward `name`, signed by the run's CA: a server certificate for
-    exactly the player TCP host and `localhost` — never a game's HTTP hostname — valid from one
-    hour before now until the CA expires."""
-    ca_key, ca_certificate, ca_pem = _run_ca(db, run, settings)
+def _issue_leaf(ca: _Ca, name: str, settings: Settings) -> Value:
+    """An Ed25519 leaf for the reward `name`, signed by `ca`: a server certificate for exactly the
+    player TCP host and `localhost` — never a game's HTTP hostname — valid from one hour before now
+    until the CA expires."""
+    now = _now()
+    if ca.certificate.not_valid_after_utc <= now:
+        raise RunCaExpiredError(
+            f"the CA {ca.certificate.subject.rfc4514_string()} expired at "
+            f"{ca.certificate.not_valid_after_utc.isoformat()}; no leaf can be issued under it"
+        )
+    ca_key, ca_certificate, ca_pem = ca
     key = Ed25519PrivateKey.generate()
     certificate = (
         x509.CertificateBuilder()
@@ -173,7 +200,7 @@ def _generate_ssl_cert(db: Session, run: EventRun, name: str, settings: Settings
         .issuer_name(ca_certificate.subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(_now() - _CLOCK_SKEW)
+        .not_valid_before(now - _CLOCK_SKEW)
         .not_valid_after(ca_certificate.not_valid_after_utc)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
@@ -196,9 +223,7 @@ def _generate_ssl_cert(db: Session, run: EventRun, name: str, settings: Settings
         )
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
         .add_extension(
-            x509.SubjectAlternativeName(
-                [_player_host_name(settings.player_tcp_host), x509.DNSName(_LOCALHOST)]
-            ),
+            x509.SubjectAlternativeName(_subject_alternative_names(settings.player_tcp_host)),
             critical=False,
         )
         .sign(ca_key, None)
@@ -208,6 +233,52 @@ def _generate_ssl_cert(db: Session, run: EventRun, name: str, settings: Settings
         "certificate": _certificate_pem(certificate),
         "ca_certificate": ca_pem,
     }
+
+
+def _generate_ssl_cert(db: Session, run: EventRun, name: str, settings: Settings) -> Value:
+    return _issue_leaf(_run_ca(db, run, settings), name, settings)
+
+
+class Direction(StrEnum):
+    """Which way a reward flows relative to the game it is handed to (SDK contract section 6): the
+    producing game receives the loot to embed, a consuming game the material that grants access."""
+
+    produces = "produces"
+    consumes = "consumes"
+
+
+# The one projected member that is not selected from the stored value: the scheme the stored
+# `password_hash` is in, which section 4.3 names beside it.
+_PASSWORD_HASH_SCHEME = "sha512-crypt"
+
+Projection = str | dict[str, str]
+
+
+def project(value: Value, reward_type: RewardType, direction: Direction) -> Projection:
+    """The section 4.3 `rewards.<name>.value` for `direction`: a selection of the stored members,
+    nothing recomputed (data-model.md section 3.13). Least privilege generates every shape
+    (section 6): a consumer receives verifier or public material only, with `ssl_cert` the one
+    recorded exception — its consumer operates the TLS endpoint, so it receives the private key,
+    and the player's loot is the public half.
+    """
+    produces = direction is Direction.produces
+    match reward_type:
+        case RewardType.token:
+            return value["token"]
+        case RewardType.ssh_keypair:
+            if produces:
+                return {"private_key": value["private_key"], "public_key": value["public_key"]}
+            return {"public_key": value["public_key"]}
+        case RewardType.password:
+            if produces:
+                return {"password": value["password"]}
+            return {"password_hash": value["password_hash"], "scheme": _PASSWORD_HASH_SCHEME}
+        case RewardType.ssl_cert:
+            public = {
+                "certificate": value["certificate"],
+                "ca_certificate": value["ca_certificate"],
+            }
+            return public if produces else {"private_key": value["private_key"], **public}
 
 
 _GENERATORS: dict[RewardType, Callable[[], Value]] = {

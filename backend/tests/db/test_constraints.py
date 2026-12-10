@@ -499,6 +499,37 @@ def test_minigame_instance_companion_image_pair_check(db_session: Session) -> No
     db_session.rollback()
 
 
+def test_minigame_instance_credential_columns_and_the_peer_credential_check(
+    db_session: Session,
+) -> None:
+    """§3.15, §6: the two credential columns are null until the first deploy, and a peer
+    credential is a secret a container holds only where there is a companion — so it may be set
+    only beside `companion_image_ref`. One direction only: a companion instance with no peer
+    credential yet is the state before its first deploy."""
+    fresh = make_minigame_instance(db_session)
+    assert fresh.management_token_encrypted is None
+    assert fresh.peer_token_encrypted is None
+
+    make_minigame_instance(db_session, management_token_encrypted=b"management")
+    make_minigame_instance(
+        db_session,
+        companion_image_ref="registry/demo-companion:1.0.0",
+        companion_image_digest="sha256:" + "2" * 64,
+        management_token_encrypted=b"management",
+        peer_token_encrypted=b"peer",
+    )
+    make_minigame_instance(
+        db_session,
+        companion_image_ref="registry/demo-companion:1.0.0",
+        companion_image_digest="sha256:" + "2" * 64,
+    )
+
+    with pytest.raises(IntegrityError) as exc_info:
+        make_minigame_instance(db_session, peer_token_encrypted=b"peer")
+    _assert_violates(exc_info, "ck_minigame_instance_peer_token_needs_companion")
+    db_session.rollback()
+
+
 def test_minigame_port_host_port_live_partial_unique(db_session: Session) -> None:
     """§6 line 898. Installation-wide, not per-instance: uses two different
     instances with two different container_ports (so the OTHER unique

@@ -495,3 +495,28 @@ def test_what_the_agent_reports_is_not_part_of_the_config_hash(
     assert _preflight(client, run) == (True, [])
     db_session.refresh(run)
     assert run.preflight_config_hash == first
+
+
+# ---------------------------------------------------------------------------
+# the vault key
+# ---------------------------------------------------------------------------
+
+
+def test_a_missing_vault_key_is_its_own_named_preflight_failure(
+    client: TestClient, db_session: Session, agent: FakeAgent
+) -> None:
+    """The start job draws every instance's credentials under the vault envelope, so a run that
+    could not even begin to deploy is not passed — and the report names the key, not the job that
+    would have failed on it."""
+    game = Game("mini-solo", "a")
+    _stock(agent, game)
+    run = _run_of(client, db_session, game)
+
+    with _settings(vault_key=None):
+        passed, errors = _preflight(client, run)
+
+    assert passed is False
+    assert errors == ["the vault key is not configured (GF_VAULT_KEY)"]
+    db_session.refresh(run)
+    assert run.preflight_passed_at is None
+    assert db_session.execute(select(MinigameInstance)).scalars().all() == []

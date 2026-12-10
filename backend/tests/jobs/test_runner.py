@@ -10,7 +10,7 @@ cannot produce the interleaving (M2 connection-identity standard).
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import Engine, func, select, text
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -18,8 +18,8 @@ from gameframework.db.models.infrastructure import Job, JobState, OutboxEvent
 from gameframework.services import jobs
 from gameframework.services.outbox import emit
 
-from ..conftest import make_job
-from .conftest import JobExecutor, fails_with, succeeds
+from ..conftest import JobExecutor, make_job
+from .conftest import fails_with, succeeds
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
 
@@ -424,7 +424,7 @@ def test_a_job_type_with_no_handler_is_a_retryable_failure(
 
 
 def _emit_then(outcome: Exception | None) -> jobs.Handler:
-    def handler(db: Session, job: Job) -> None:
+    def handler(db: Session, job: Job, lease: jobs.Lease) -> None:
         db.add(OutboxEvent(topic="t", event_type="e", payload={}))
         if outcome is not None:
             raise outcome
@@ -539,10 +539,10 @@ def _run_two_workers(
     when worker-1 finishes.
     """
 
-    def second_handler(db: Session, job: Job) -> None:
+    def second_handler(db: Session, job: Job, lease: jobs.Lease) -> None:
         db.add(OutboxEvent(topic="second", event_type="e", payload={}))
 
-    def first_handler(db: Session, job: Job) -> None:
+    def first_handler(db: Session, job: Job, lease: jobs.Lease) -> None:
         db.add(OutboxEvent(topic="first", event_type="e", payload={}))
         db.flush()
         if second_completes:
@@ -698,11 +698,11 @@ def test_a_worker_restart_mid_job_loses_nothing_and_completes_it_exactly_once(
         next_attempt_at=NOW - timedelta(seconds=1),
     )
 
-    def crashing(db: Session, claimed: Job) -> None:
+    def crashing(db: Session, claimed: Job, lease: jobs.Lease) -> None:
         emit(db, "run.r1.status", "provisioned-by-a", {})
         raise WorkerCrash
 
-    def provisioning(db: Session, claimed: Job) -> None:
+    def provisioning(db: Session, claimed: Job, lease: jobs.Lease) -> None:
         emit(db, "run.r1.status", "provisioned-by-b", {})
 
     # --- worker A claims, starts, and dies -------------------------------
@@ -745,3 +745,145 @@ def test_a_worker_restart_mid_job_loses_nothing_and_completes_it_exactly_once(
     assert row.attempts == 2
     assert row.lease_owner is None
     assert events == ["provisioned-by-b"]
+
+
+# --------------------------------------------------------------------------
+# lease renewal — a handler that outlives one lease extends it, fenced like
+# its outcome (data-model.md §3.24)
+# --------------------------------------------------------------------------
+
+
+def _lease_expiry(db: Session, job_id: object) -> datetime:
+    expiry = db.execute(select(Job.lease_expires_at).where(Job.id == job_id)).scalar_one()
+    assert expiry is not None
+    return expiry
+
+
+def _steal(db: Session, job_id: object, new_owner: str = "worker-2") -> None:
+    """Another worker takes the row, as a reclaim after the lease lapsed does."""
+    db.execute(
+        update(Job)
+        .where(Job.id == job_id)
+        .values(lease_owner=new_owner, lease_expires_at=datetime.now(UTC) + timedelta(hours=1))
+    )
+
+
+def test_a_renewal_extends_the_lease_but_does_not_commit_by_itself(
+    executor: JobExecutor, db_session: Session
+) -> None:
+    make_job(db_session, job_type="slow")
+    seen: dict[str, datetime] = {}
+
+    def handler(db: Session, job: Job, lease: jobs.Lease) -> None:
+        lease.renew(1000)
+        seen["in_transaction"] = _lease_expiry(db, job.id)
+        db.rollback()
+        seen["after_rollback"] = _lease_expiry(db, job.id)
+
+    executor.register("slow", handler)
+    started = datetime.now(UTC)
+
+    executor.tick()
+
+    assert seen["in_transaction"] >= started + timedelta(seconds=1000)
+    # Rolled back with the rest of the handler's transaction: the claim's lease again.
+    assert seen["after_rollback"] < started + timedelta(seconds=jobs.LEASE_SECONDS + 5)
+
+
+def test_the_handlers_next_commit_makes_the_renewal_durable(
+    executor: JobExecutor, db_session: Session
+) -> None:
+    make_job(db_session, job_type="slow")
+    seen: dict[str, datetime] = {}
+
+    def handler(db: Session, job: Job, lease: jobs.Lease) -> None:
+        lease.renew(1000)
+        db.commit()
+        db.rollback()
+        seen["after_commit"] = _lease_expiry(db, job.id)
+
+    executor.register("slow", handler)
+    started = datetime.now(UTC)
+
+    executor.tick()
+
+    assert seen["after_commit"] >= started + timedelta(seconds=1000)
+
+
+def test_a_renewal_of_a_lease_that_is_no_longer_this_claims_raises(
+    executor: JobExecutor, db_session: Session
+) -> None:
+    make_job(db_session, job_type="slow")
+    seen: dict[str, object] = {}
+
+    def handler(db: Session, job: Job, lease: jobs.Lease) -> None:
+        _steal(db, job.id)
+        try:
+            lease.renew(1000)
+        except jobs.LeaseLostError:
+            seen["raised"] = True
+            return
+        seen["raised"] = False
+        seen["expiry"] = _lease_expiry(db, job.id)
+
+    executor.register("slow", handler)
+
+    executor.tick()
+
+    # The owner the renewal checks is this claim's, handed over by the runner: re-reading it from
+    # the row would find worker-2 there and renew another worker's lease.
+    assert seen["raised"] is True
+
+
+def test_a_handler_that_raises_lease_lost_records_nothing(
+    executor: JobExecutor, db_session: Session
+) -> None:
+    job = make_job(db_session, job_type="slow")
+
+    def handler(db: Session, job: Job, lease: jobs.Lease) -> None:
+        db.add(OutboxEvent(topic="lost", event_type="e", payload={}))
+        db.flush()
+        raise jobs.LeaseLostError("the lease is gone")
+
+    executor.register("slow", handler)
+
+    executor.tick(worker_id="worker-1")
+
+    # Not retried, not dead, not succeeded: the row is left exactly as the claim made it, whoever
+    # holds it now. The handler's own writes are gone.
+    db_session.refresh(job)
+    assert (job.state, job.lease_owner, job.attempts, job.last_error) == (
+        JobState.leased,
+        "worker-1",
+        1,
+        None,
+    )
+    assert db_session.execute(select(OutboxEvent.topic)).scalars().all() == []
+
+
+def test_a_renewal_that_finds_the_lease_gone_ends_the_handler_with_nothing_recorded(
+    executor: JobExecutor, db_session: Session
+) -> None:
+    job = make_job(db_session, job_type="slow")
+    reached: list[str] = []
+
+    def handler(db: Session, job: Job, lease: jobs.Lease) -> None:
+        _steal(db, job.id)
+        db.commit()  # the other worker's claim is durable, whatever becomes of this transaction
+        db.add(OutboxEvent(topic="lost", event_type="e", payload={}))
+        lease.renew(1000)
+        reached.append("after the renewal")
+
+    executor.register("slow", handler)
+
+    executor.tick(worker_id="worker-1")
+
+    assert reached == []
+    db_session.refresh(job)
+    assert (job.state, job.lease_owner, job.last_error) == (JobState.leased, "worker-2", None)
+    assert db_session.execute(select(OutboxEvent.topic)).scalars().all() == []
+
+
+def test_start_has_an_attempt_budget_of_eight() -> None:
+    assert jobs.max_attempts(jobs.START_JOB_TYPE) == 8
+    assert jobs.START_JOB_TYPE == "start"

@@ -79,6 +79,10 @@ os.environ.setdefault("GF_PROXY_SECRET", "test-proxy-secret-0123456789-abcdef")
 # deployment's.
 os.environ.setdefault("GF_AGENT_URL", "http://gf-agent:8000")
 os.environ.setdefault("GF_AGENT_SECRET", "test-agent-secret-0123456789-abcdef")
+# The vault key (`<version>:<base64 of 32 bytes>`): the run preflight and the start job refuse to go
+# on without one, so a test that is not about the vault runs with one configured. A test of the
+# vault's absence builds its `Settings` with the key unset.
+os.environ.setdefault("GF_VAULT_KEY", "1:dGVzdC12YXVsdC1rZXktMDEyMzQ1Njc4OWFiY2RlZmc=")
 
 import uuid
 from collections.abc import Iterator
@@ -91,12 +95,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import Connection, create_engine, text
+from sqlalchemy import Connection, create_engine, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session
 
 from gameframework.api.deps import get_orchestrator
-from gameframework.config import get_settings
+from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import (
     Challenge,
     ChallengeDependency,
@@ -121,6 +125,8 @@ from gameframework.db.models.runtime import (
 )
 from gameframework.db.session import get_session
 from gameframework.main import app
+from gameframework.services import jobs, start_job
+from gameframework.services.preflight import pinned_reference
 
 from .fake_agent import FakeAgent
 
@@ -356,6 +362,101 @@ def client(db_session: Session) -> Iterator[TestClient]:
     need not fetch or attach one themselves.
     """
     yield from _test_client(db_session, _CsrfInjectingTestClient)
+
+
+class JobExecutor:
+    """H1 — the job executor helper (M3-Task-Plan.md, "How each orchestration task is verified
+    without a live event").
+
+    It drives **one tick** of the runner deterministically — claim, run, assert — with no
+    background loop and no sleeping, against real PostgreSQL through the one shared `db_session`
+    fixture. Time is the only thing it owns: the runner takes `now` as an argument, so a test moves
+    a lease past its expiry or a backoff past its due time by passing a later instant, not by
+    waiting.
+
+    It is a helper, not a second isolation mechanism: it takes the session the caller already
+    holds (M2 Task 1a).
+    """
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+        self.handlers: dict[str, jobs.Handler] = {}
+        # Ids of the jobs a handler was actually invoked for, in order — what
+        # "the handler was not called" is asserted against.
+        self.invoked: list[uuid.UUID] = []
+
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+    def register(self, job_type: str, handler: jobs.Handler) -> None:
+        def recording(db: Session, job: Job, lease: jobs.Lease) -> None:
+            self.invoked.append(job.id)
+            handler(db, job, lease)
+
+        self.handlers[job_type] = recording
+
+    def tick(self, worker_id: str = "worker-1", *, now: datetime | None = None) -> Job | None:
+        return jobs.run_once(
+            self.db, worker_id, self.handlers, now=now if now is not None else self.now()
+        )
+
+
+@pytest.fixture()
+def executor(db_session: Session) -> JobExecutor:
+    return JobExecutor(db_session)
+
+
+class StartJobs:
+    """The one way a test gets a run started through the route (api-surface.md §2.6): `start`
+    enqueues a durable job and answers `202`, and the run is `created` until a worker has run it.
+    `settle` is that worker, for the jobs due now: the `start` handler on the H1 executor, over a
+    `FakeAgent` whose store holds every image the run's instances pin and whose instances all
+    answer health, so a start whose preconditions held runs to `running`. A test about the job
+    itself — a failing agent, an unhealthy instance, a lost lease — drives the executor itself
+    (tests/runs/test_start_job.py)."""
+
+    def __init__(self, db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._db = db
+        self.agent = FakeAgent()
+        settings = get_settings().model_copy(update={"vault_key": (1, os.urandom(32))})
+
+        def healthy(url: str) -> bool:
+            return True
+
+        def agent_for(_settings: Settings) -> FakeAgent:
+            return self.agent
+
+        monkeypatch.setattr(start_job, "get_settings", lambda: settings)
+        monkeypatch.setattr(start_job, "orchestrator_from_settings", agent_for)
+        monkeypatch.setattr(start_job, "probe_health", healthy)
+        self._executor = JobExecutor(db)
+        self._executor.register(jobs.START_JOB_TYPE, start_job.handle)
+
+    def settle(self) -> list[Job]:
+        """Run every job that is due, and return them in the order they ran."""
+        for instance in self._db.execute(select(MinigameInstance)).scalars():
+            self.agent.set_image(pinned_reference(instance.image_ref, instance.image_digest))
+            if instance.companion_image_ref and instance.companion_image_digest:
+                self.agent.set_image(
+                    pinned_reference(instance.companion_image_ref, instance.companion_image_digest)
+                )
+        ran: list[Job] = []
+        while (job := self._executor.tick()) is not None:
+            ran.append(job)
+        return ran
+
+    def start(self, client: TestClient, run_id: uuid.UUID | str) -> httpx.Response:
+        """`POST /runs/{id}/transition` `start`, then the job it enqueued, if it enqueued one.
+        Returns the route's own response."""
+        response = client.post(f"/api/v1/runs/{run_id}/transition", json={"action": "start"})
+        if response.status_code == 202:
+            self.settle()
+        return response
+
+
+@pytest.fixture()
+def start_jobs(db_session: Session, monkeypatch: pytest.MonkeyPatch) -> StartJobs:
+    return StartJobs(db_session, monkeypatch)
 
 
 # --------------------------------------------------------------------------

@@ -151,28 +151,12 @@ def create_run(db: Session, definition: EventDefinition) -> EventRun:
     return run
 
 
-def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUID) -> None:
-    """`POST /runs/{id}/transition` `start` (api-surface.md §2.6): admin-
-    only at the route (checked there, not here — a role gate belongs
-    beside the session, not the domain logic); `created`-only, refused
-    against a second concurrent run, and gated on a current successful
-    preflight — passed, hash still matching (`compute_config_hash` re-run
-    fresh and compared against the stored one, never trusted stale).
-
-    data-model.md §6: "the start transition materializes progress: one
-    team_challenge row per team and per challenge of the run's
-    definition, written in the same transaction as the status change" —
-    `startable` where the challenge carries no dependency row (explicit or
-    reward-derived, data-model.md §3.12), `locked` otherwise. `_audit_run`'s
-    own commit is what covers the inserts, the status write and the audit
-    row together (Task 14 Step 2 correction — Task 13 built this transition
-    and left it unaudited, even though api-surface.md §2.17's run-lifecycle
-    row is marked audited and names `start` by name: "start is admin's,
-    like the preflight that gates it"). The contrast is deliberate, not an
-    oversight to mirror here: the *preflight* row directly above it in the
-    same table is marked `—` — the check stays unaudited, only the
-    transition it gates is.
-    """
+def check_start_preconditions(db: Session, run: EventRun, settings: Settings) -> None:
+    """The three things `start` requires before it acts (api-surface.md §2.6): the run is
+    `created`, no other run is `running` or `paused`, and its preflight is current — passed, hash
+    still matching, `compute_config_hash` re-run fresh and compared against the stored one, never
+    trusted stale. The route refuses on them and the `start` job checks them again before its first
+    step, so one function answers for both."""
     if run.status is not RunStatus.created:
         raise RunNotCreatedError()
 
@@ -188,6 +172,27 @@ def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUI
     current_hash = compute_config_hash(db, run, settings)
     if run.preflight_passed_at is None or run.preflight_config_hash != current_hash:
         raise PreflightNotCurrentError()
+
+
+def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUID) -> None:
+    """The `start` job's step 3 (api-surface.md §2.6; data-model.md §3.12, §6): `created`-only,
+    refused against a second concurrent run, and gated on a current successful preflight, all
+    through `check_start_preconditions`. The admin-only gate is the route's, beside the session.
+
+    data-model.md §6: "the start transition materializes progress: one team_challenge row per team
+    and per challenge of the run's definition, written in the same transaction as the status
+    change" — `startable` where the challenge carries no dependency row (explicit or
+    reward-derived, data-model.md §3.12), `locked` otherwise, and the audit row beside them
+    (api-surface.md §2.17 marks `start` audited — "start is admin's, like the preflight that
+    gates it" — while the preflight row directly above it in that table is marked `—`: the check
+    stays unaudited, only the transition it gates is).
+
+    **It does not commit.** Its only caller is the `start` job, whose step 3 commits with the
+    job's own outcome under the runner's lease fence, so a run is never `running` behind a job
+    that says otherwise. The caller flushes, so a constraint violation surfaces where it can be
+    handled.
+    """
+    check_start_preconditions(db, run, settings)
 
     teams = db.execute(select(Team).where(Team.event_run_id == run.id)).scalars().all()
     challenges = (
@@ -225,14 +230,17 @@ def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUI
             )
 
     run.status = RunStatus.running
-    _audit_run(db, run, actor_user_id, "event_run_started")
+    _audit_run(db, run, actor_user_id, "event_run_started", commit=False)
 
 
-def _audit_run(db: Session, run: EventRun, actor_user_id: UUID, action: str) -> None:
+def _audit_run(
+    db: Session, run: EventRun, actor_user_id: UUID, action: str, *, commit: bool = True
+) -> None:
     """The `write_audit`/status-change ordering that lands both in one
     transaction: it is called last, after every column mutation, so its
     own `db.commit()` is the one that finalizes them together (the same
     pattern `services/teams.py`'s `create_team` uses) — data-model.md §6.
+    A caller that owns the transaction passes `commit=False`.
     """
     write_audit(
         db,
@@ -243,6 +251,7 @@ def _audit_run(db: Session, run: EventRun, actor_user_id: UUID, action: str) -> 
         target_type="event_run",
         target_id=run.id,
         details={},
+        commit=commit,
     )
 
 

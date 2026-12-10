@@ -275,7 +275,7 @@ class _PinnedImage:
     reference: str
 
 
-def _pinned_reference(image: str, digest: str) -> str:
+def pinned_reference(image: str, digest: str) -> str:
     """The reference the agent is asked about: the manifest's repository at the digest the run
     pinned. The pin is the authority, so a digest the manifest's own `image` may carry is dropped
     rather than compared (orchestrator-agent-contract.md §3.5: a digest-pinned reference)."""
@@ -295,7 +295,7 @@ def _pinned_images(
             _PinnedImage(
                 challenge.minigame_id,
                 "main",
-                _pinned_reference(manifest["image"], challenge.minigame_image_digest),
+                pinned_reference(manifest["image"], challenge.minigame_image_digest),
             )
         )
         companion: dict[str, Any] | None = manifest.get("companion")
@@ -308,10 +308,15 @@ def _pinned_images(
                 _PinnedImage(
                     challenge.minigame_id,
                     "companion",
-                    _pinned_reference(companion["image"], digest),
+                    pinned_reference(companion["image"], digest),
                 )
             )
     return images
+
+
+# The start job stores every instance's credentials under the vault envelope before it deploys it,
+# so a run cannot start without a key: the preflight names it, and so does the job.
+VAULT_KEY_MISSING = "the vault key is not configured (GF_VAULT_KEY)"
 
 
 def _agent_error_message(exc: AgentError) -> str:
@@ -431,6 +436,8 @@ def run_preflight(
     # missing pin is already reported and there is no image to ask about.
     images = [] if pipeline_errors else _pinned_images(challenges, manifest_by_minigame_id)
     errors += _runtime_errors(orchestrator, images, settings)
+    if settings.vault_key is None:
+        errors.append(VAULT_KEY_MISSING)
 
     if errors:
         return PreflightResult(passed=False, errors=errors)

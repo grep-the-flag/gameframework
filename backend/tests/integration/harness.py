@@ -31,6 +31,7 @@ import json
 import re
 import secrets
 import subprocess
+import threading
 import time
 import urllib.request
 import uuid
@@ -43,6 +44,10 @@ from typing import Any
 from ..stack.compose_cli import COMPOSE_FILE, REPO, REQUIRED, compose, socket_gid
 
 COMPOSE_MINIMUM = (2, 24)
+
+# The stack's vault key: the run preflight and the start job refuse to go on without one. A test
+# value of the key's form (`<version>:<base64 of 32 bytes>`), never an installation's.
+VAULT_KEY = "1:dGVzdC12YXVsdC1rZXktMDEyMzQ1Njc4OWFiY2RlZmc="
 
 FIXTURES = REPO / "fixtures" / "minigames"
 # The registry the agent's own harness uses (agent/tests/harness.py), on the port measured there:
@@ -67,6 +72,8 @@ MANAGEMENT_PORT = 8080
 # /headers path answers every request header it received.
 STREAMING_WEB = "streaming-web"
 STREAMING_WEB_PORT = 8000
+# The TCP port the start tests publish it under: a declared port may not be its `http.port`.
+STREAMING_WEB_TCP_PORT = 9000
 
 
 def docker(
@@ -174,7 +181,7 @@ def production_stack() -> Generator[Stack]:
     project = f"gfh4-{secrets.token_hex(4)}"
     registry = f"{project}-registry"
     client = f"{project}-client"
-    env = {**REQUIRED, "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE)}
+    env = {**REQUIRED, "GF_VAULT_KEY": VAULT_KEY, "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE)}
     resolved = json.loads(compose("config", "--format", "json", env=env).stdout)
     agent_address = resolved["services"]["agent"]["networks"]["control-plane"]["ipv4_address"]
     images: dict[str, str] = {}
@@ -808,3 +815,363 @@ def time_forward_auth(stack: Stack, cookie: str, host: str, warm: int, calls: in
     )  # fmt: skip
     assert result.returncode == 0, result.stderr[-4000:]
     return json.loads(result.stdout)
+
+
+# --- Task 10 Step 4: a run started through the real route ---------------------------------------
+
+# Run inside the backend container as `python - <config as JSON>`: everything a start needs short of
+# the start itself, through the real application — the real routes (authoring, publication, run
+# creation, the preflight, which asks the stack's own agent) over the stack's own database. The
+# application is driven in-process (`TestClient`, over the real `app`) because the API's port is not
+# published and its session cookies are `Secure`; nothing of the application is replaced.
+#
+# What it writes directly is what no route writes: an administrator with a password, the installed
+# artifacts (the drop-in import is Task 14's), and the roster — one team of one. Any run still
+# running or paused from an earlier test is finished first, since a start is refused beside one,
+# and any start job still live is parked.
+# Prints the run's id and the administrator's login.
+SETUP_RUN = """\
+import json, sys, uuid
+from datetime import UTC, datetime
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from gameframework.db.models.identity import Role, User
+from gameframework.db.models.infrastructure import ArtifactType, InstalledArtifact, Job, JobState
+from gameframework.db.models.runs import EventParticipation, EventRun, RunStatus, Team
+from gameframework.db.session import get_engine
+from gameframework.main import app
+from gameframework.services.passwords import hash_password
+
+config = json.loads(sys.argv[1])
+PASSWORD = "correct horse battery staple"
+username = f"admin-{uuid.uuid4().hex[:8]}"
+
+with Session(get_engine()) as db:
+    active = (RunStatus.running, RunStatus.paused)
+    for run in db.execute(select(EventRun).where(EventRun.status.in_(active))).scalars():
+        run.status = RunStatus.finished
+        run.paused_at = None
+        run.finished_at = datetime.now(UTC)
+    # And any `start` job an earlier test left live, which the worker would otherwise run for a run
+    # that is no longer the one under test.
+    for job in db.execute(select(Job).where(
+        Job.job_type == "start", Job.state.in_((JobState.pending, JobState.leased))
+    )).scalars():
+        job.state = JobState.dead
+        job.lease_owner = None
+        job.lease_expires_at = None
+    db.add(User(
+        username=username, password_hash=hash_password(PASSWORD), role=Role.admin,
+        is_active=True, must_change_password=False, preferred_language="en",
+    ))
+    for game in config["games"]:
+        stale = db.execute(select(InstalledArtifact).where(
+            InstalledArtifact.type == ArtifactType.minigame,
+            InstalledArtifact.artifact_id == game["id"],
+        )).scalars().all()
+        for row in stale:
+            db.delete(row)
+        db.flush()
+        db.add(InstalledArtifact(
+            type=ArtifactType.minigame, artifact_id=game["id"], version="1.0.0", verified=False,
+            image_digest=game["digest"], companion_image_digest=game.get("companion_digest"),
+            manifest=game["manifest"],
+        ))
+    db.commit()
+
+challenges = []
+for order, game in enumerate(config["games"], start=1):
+    challenge = {
+        "id": f"chal-{order}", "order": order, "title": {"en": game["id"]},
+        "text": {"en": game["id"]}, "points": 10,
+        "minigame": {"id": game["id"], "version": ">=1.0,<2.0"},
+    }
+    if game.get("tcp_port"):
+        port = game["tcp_port"]
+        challenge["text"] = {"en": "ssh p@{{minigame.host}} -p {{minigame.port.%d}}" % port}
+        challenge["rewards"] = {"produces": [{"name": "flag", "type": "token"}]}
+    challenges.append(challenge)
+
+with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as client:
+    def call(method, path, **kwargs):
+        headers = kwargs.pop("headers", {})
+        if method != "GET":
+            headers["X-CSRF-Token"] = client.get("/api/v1/auth/csrf").json()["csrf_token"]
+        response = client.request(method, "/api/v1" + path, headers=headers, **kwargs)
+        assert response.status_code < 300, (method, path, response.status_code, response.text)
+        return response.json()
+
+    call("POST", "/auth/login", json={"username": username, "password": PASSWORD})
+    draft = call("POST", "/event-definitions")
+    patched = call(
+        "PATCH", f"/event-definitions/{draft['id']}", json={"challenges": challenges},
+        headers={"If-Match": "1"},
+    )
+    published = call("POST", f"/event-definitions/{patched['id']}/publish")
+    run = call("POST", f"/event-definitions/{published['id']}/runs")
+    with Session(get_engine()) as db:
+        user = User(
+            username=f"player-{uuid.uuid4().hex[:8]}", password_hash="hash", role=Role.player,
+            is_active=True, must_change_password=False, preferred_language="en",
+        )
+        db.add(user)
+        db.flush()
+        team = Team(
+            event_run_id=uuid.UUID(run["id"]), name="Team", handle="team", captain_user_id=user.id
+        )
+        db.add(team)
+        db.flush()
+        db.add(EventParticipation(
+            user_id=user.id, event_run_id=uuid.UUID(run["id"]), handle="p", team_id=team.id,
+        ))
+        db.commit()
+    preflight = call("POST", f"/runs/{run['id']}/preflight")
+    assert preflight["passed"], preflight["errors"]
+    print(json.dumps({"run_id": run["id"], "username": username, "password": PASSWORD}))
+"""
+
+# Run inside the backend container as `python - <config as JSON>`: the administrator logs in and
+# sends `start`, through the real route, and the answer is printed. The job it enqueues is the
+# worker container's to run.
+START_RUN = """\
+import json, sys
+
+from fastapi.testclient import TestClient
+
+from gameframework.main import app
+
+config = json.loads(sys.argv[1])
+with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as client:
+    def post(path, **kwargs):
+        token = client.get("/api/v1/auth/csrf").json()["csrf_token"]
+        return client.post("/api/v1" + path, headers={"X-CSRF-Token": token}, **kwargs)
+
+    credentials = {"username": config["username"], "password": config["password"]}
+    login = post("/auth/login", json=credentials)
+    assert login.status_code == 200, login.text
+    answer = post(f"/runs/{config['run_id']}/transition", json={"action": "start"})
+    print(json.dumps({"status": answer.status_code, "body": answer.json()}))
+"""
+
+
+def pair_web_manifest(images: dict[str, str]) -> dict[str, Any]:
+    """The `minigame.yaml` of the two-container fixture: a callback game whose main container
+    answers its lifecycle endpoints on the management port and whose companion serves the page."""
+    main, companion = images["main"], images["companion"]
+    return {
+        "digest": main.split("@", 1)[1],
+        "companion_digest": companion.split("@", 1)[1],
+        "manifest": {
+            "schema_version": 1,
+            "contract": ">=0.1,<1.0",
+            "id": "a-pair",
+            "version": "1.0.0",
+            "name": {"en": "pair"},
+            "description": {"en": "pair"},
+            "image": main.split("@", 1)[0],
+            "http": {"port": MANAGEMENT_PORT, "player_facing": False},
+            "solve_mode": "callback",
+            "rewards": {},
+            "resources": {"cpu": "0.5", "memory": "128M", "pids": 64},
+            "companion": {
+                "image": companion,
+                "http_port": MANAGEMENT_PORT,
+                "resources": {"cpu": "0.5", "memory": "128M", "pids": 64},
+            },
+        },
+        "id": "a-pair",
+    }
+
+
+def streaming_web_manifest(images: dict[str, str], *, health_port: int) -> dict[str, Any]:
+    """The single-container fixture as a flag game publishing a TCP port: what the proxy binds in
+    step 1, whatever listens behind it. The port its `/internal/health` is probed on is
+    `health_port`: the container's own (8000) for a game that comes up healthy, any other for one
+    that never does."""
+    reference = images[STREAMING_WEB]
+    return {
+        "digest": reference.split("@", 1)[1],
+        "manifest": {
+            "schema_version": 1,
+            "contract": ">=0.1,<1.0",
+            "id": "b-stream",
+            "version": "1.0.0",
+            "name": {"en": "stream"},
+            "description": {"en": "stream"},
+            "image": reference.split("@", 1)[0],
+            "http": {"port": health_port, "player_facing": False},
+            "tcp_ports": [{"port": STREAMING_WEB_TCP_PORT, "protocol": "tcp"}],
+            "solve_mode": "flag",
+            "rewards": {"produces": [{"name": "flag", "type": "token"}]},
+            "resources": {"cpu": "0.5", "memory": "128M", "pids": 64},
+        },
+        "id": "b-stream",
+        "tcp_port": STREAMING_WEB_TCP_PORT,
+    }
+
+
+def prepare_run(stack: Stack, games: list[dict[str, Any]]) -> dict[str, str]:
+    """A published definition of `games`, a run of it with one team, and a passed preflight."""
+    config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "games": games})
+    return json.loads(in_backend(stack, SETUP_RUN, config))
+
+
+def start_through_route(stack: Stack, prepared: dict[str, str]) -> dict[str, Any]:
+    """`POST /runs/{id}/transition` `start` through the real route: the status and the body."""
+    config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], **prepared})
+    return json.loads(in_backend(stack, START_RUN, config))
+
+
+# --- Task 10 Step 4: watching a start from outside --------------------------------------------
+
+
+def sql(stack: Stack, statement: str) -> str:
+    """One statement against the stack's database, through psql in its own container: the rows as
+    a test outside the stack sees them, with no application in between."""
+    return docker(
+        "exec", f"{stack.project}-db-1", "psql", "--username", "gameframework", "--dbname",
+        "gameframework", "--no-align", "--tuples-only", "--command", statement,
+    ).stdout.strip()  # fmt: skip
+
+
+SNAPSHOT = """
+select json_build_object(
+  'run', (select status from event_run where id = '{run}'),
+  'job', (select json_build_object('state', state, 'attempts', attempts, 'error', last_error)
+          from job where job_type = 'start' and business_key = '{run}'
+          order by created_at desc limit 1),
+  'instances', coalesce((select json_agg(json_build_object(
+          'game', minigame_id, 'id', id, 'credentials', management_token_encrypted is not null,
+          'container', container_ref, 'health', health, 'healthy_at', last_health_at)
+          order by minigame_id)
+      from minigame_instance where event_run_id = '{run}'), '[]'::json))
+"""
+
+
+def snapshot(stack: Stack, run_id: str) -> dict[str, Any]:
+    """The run, its start job and its instances, as the database holds them this instant."""
+    return json.loads(sql(stack, SNAPSHOT.format(run=run_id)))
+
+
+def managed(*kind: str) -> list[str]:
+    """The instance ids of every `gf.managed` object of `kind` (`container` or `network`) the
+    daemon holds, running or not — what a run leaves behind if it is not removed."""
+    listed = docker(
+        *kind, "ls", "--all" if kind == ("container",) else "--no-trunc",
+        "--filter", "label=gf.managed=1", "--format", '{{.Label "gf.instance"}}',
+    ).stdout  # fmt: skip
+    return sorted({line for line in listed.splitlines() if line})
+
+
+def remove_every_instance(stack: Stack) -> None:
+    """Every instance the agent holds, removed through the agent: a test's own clean-up, so the
+    next one starts on a stack that carries no instance (the agent refuses a changed entrypoint
+    set while one exists)."""
+    for instance_id in sorted({*managed("container"), *managed("network")}):
+        status, answer = stack.command("remove_instance", {"instance_id": instance_id})
+        assert status == 200, answer
+
+
+# Run inside the backend container as `python - <run id>`: the credentials the database holds for
+# each instance of the run, decrypted under the stack's own vault key — what the containers' files
+# are compared against. Prints {instance id: {"management": ..., "peer": ... or null}}.
+STORED_CREDENTIALS = """\
+import json, sys, uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from gameframework.config import get_settings
+from gameframework.db.models.runtime import MinigameInstance
+from gameframework.db.session import get_engine
+from gameframework.services.vault import VaultCrypto
+
+crypto = VaultCrypto(get_settings())
+out = {}
+with Session(get_engine()) as db:
+    for instance in db.execute(
+        select(MinigameInstance).where(MinigameInstance.event_run_id == uuid.UUID(sys.argv[1]))
+    ).scalars():
+        def plain(column):
+            return None if column is None else crypto.decrypt(column, instance.id).decode()
+        out[str(instance.id)] = {
+            "management": plain(instance.management_token_encrypted),
+            "peer": plain(instance.peer_token_encrypted),
+        }
+print(json.dumps(out))
+"""
+
+
+def stored_credentials(stack: Stack, run_id: str) -> dict[str, dict[str, str | None]]:
+    return json.loads(in_backend(stack, STORED_CREDENTIALS, run_id))
+
+
+def credential_file(container: str, name: str) -> str | None:
+    """What a container holds in `/run/gameframework/<name>` (contract §4), or None if it holds no
+    such file."""
+    result = docker(
+        "exec", container, "cat", f"/run/gameframework/{name}", check=False
+    )  # fmt: skip
+    return result.stdout if result.returncode == 0 else None
+
+
+class Creations:
+    """What the daemon does to the agent's containers and networks (named `gf-...`, contract §3)
+    from construction until `stop`, read live from `docker events`: each creation, start, exit and
+    removal, in order, with the time it was seen. Live, because the daemon keeps only the most
+    recent events: a stack whose health checks run every few seconds has dropped a run's from its
+    history within minutes, and a count read afterwards would find too few.
+
+    Each creation is one entry, so an object created twice — a deploy done twice — appears twice."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[float, str, str, str]] = []
+        self._begun = time.monotonic()
+        self._process = subprocess.Popen(
+            ["docker", "events", "--filter", "type=container", "--filter", "type=network",
+             "--filter", "event=create", "--filter", "event=start", "--filter", "event=die",
+             "--filter", "event=destroy",
+             "--format", "{{.Type}} {{.Action}} {{.Actor.Attributes.name}}"],
+            stdout=subprocess.PIPE, text=True,
+        )  # fmt: skip
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+        # The stream is established before the caller does anything that creates.
+        time.sleep(1)
+
+    def _read(self) -> None:
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            kind, action, name = line.strip().split(" ", 2)
+            if name.startswith("gf-"):
+                self.events.append((time.monotonic() - self._begun, kind, action, name))
+
+    def of(self, kind: str, action: str) -> list[str]:
+        return [name for _, k, a, name in self.events if (k, a) == (kind, action)]
+
+    def lifecycles(self, kind: str) -> dict[str, list[list[str]]]:
+        """Per object, each life it had: the actions seen from its creation on, a new life at each
+        creation. An object deployed once has one life; one the agent rolled back and created
+        again has two, the first ending in its removal."""
+        lives: dict[str, list[list[str]]] = {}
+        for _, k, action, name in self.events:
+            if k != kind:
+                continue
+            if action == "create":
+                lives.setdefault(name, []).append([])
+            lives[name][-1].append(action)
+        return lives
+
+    def timeline(self) -> str:
+        return "\n".join(
+            f"{at:8.1f} s  {kind} {action} {name}" for at, kind, action, name in self.events
+        )
+
+    def stop(self) -> None:
+        time.sleep(1)  # whatever the daemon had already sent
+        self._process.terminate()
+        self._process.wait(timeout=30)
+        self._reader.join(timeout=30)

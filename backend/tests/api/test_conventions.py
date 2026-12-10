@@ -19,7 +19,7 @@ from collections.abc import Iterator
 import pytest
 from fastapi import APIRouter, Depends
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from gameframework.api.errors import (
@@ -31,7 +31,7 @@ from gameframework.api.errors import (
 )
 from gameframework.api.pagination import paginate
 from gameframework.config import get_settings
-from gameframework.db.models.feedback import AuditScope
+from gameframework.db.models.feedback import AuditLog, AuditScope
 from gameframework.db.models.infrastructure import Job
 from gameframework.main import app
 from gameframework.services.audit import AuditDetailsError, write_audit
@@ -281,3 +281,48 @@ def test_write_audit_allows_participant_pii_shaped_keys_in_participant_scope(
         details={"reason": "stuck team", "username": "not actually gated here"},
     )
     assert entry.details["username"] == "not actually gated here"
+
+
+def _audit_rows(db: Session, action: str) -> int:
+    return db.execute(
+        select(func.count()).select_from(AuditLog).where(AuditLog.action == action)
+    ).scalar_one()
+
+
+def test_write_audit_commits_by_default(db_session: Session) -> None:
+    run = make_event_run(db_session)
+
+    write_audit(
+        db_session,
+        actor_user_id=None,
+        scope=AuditScope.participant,
+        event_run_id=run.id,
+        action="committed_by_default",
+        target_type="event_run",
+        target_id=run.id,
+        details={},
+    )
+    db_session.rollback()
+
+    assert _audit_rows(db_session, "committed_by_default") == 1
+
+
+def test_write_audit_leaves_the_commit_to_the_caller_when_asked_to(db_session: Session) -> None:
+    """A caller that owns the transaction — a job step committing with its outcome — writes the
+    row into it, and it lives or dies with that transaction."""
+    run = make_event_run(db_session)
+
+    write_audit(
+        db_session,
+        actor_user_id=None,
+        scope=AuditScope.participant,
+        event_run_id=run.id,
+        action="left_to_the_caller",
+        target_type="event_run",
+        target_id=run.id,
+        details={},
+        commit=False,
+    )
+    db_session.rollback()
+
+    assert _audit_rows(db_session, "left_to_the_caller") == 0

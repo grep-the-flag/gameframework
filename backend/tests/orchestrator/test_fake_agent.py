@@ -12,6 +12,7 @@ from gameframework.services.orchestrator_models import (
     Credentials,
     DeployInstanceRequest,
     InstanceRequest,
+    ObservedInstance,
     PreloadImageRequest,
     QueryObservedStateRequest,
     Resources,
@@ -375,3 +376,78 @@ def test_each_network_holds_exactly_the_members_of_section_3_3(agent: FakeAgent)
         "proxy-companion": sorted([companion, "gf-proxy"]),
         "game": sorted([main, companion]),
     }
+
+
+def _observed_instances(agent: FakeAgent) -> list[ObservedInstance]:
+    return agent.query_observed_state(
+        QueryObservedStateRequest(instance_ids=None, image_refs=[])
+    ).instances
+
+
+def test_a_failure_scripted_after_its_effect_leaves_the_effect_in_place(agent: FakeAgent) -> None:
+    # Contract §1: a 504 means the outcome is unknown — the runtime call is not cancelled and may
+    # complete. The caller reads the observed state to learn which it was.
+    deadline = AgentError(504, "deadline_exceeded", None, transient=True)
+
+    agent.fail_next("deploy_instance", deadline, after_effect=True)
+    with pytest.raises(AgentError) as raised:
+        agent.deploy_instance(deploy())
+    assert raised.value is deadline
+    assert [i.instance_id for i in _observed_instances(agent)] == [INSTANCE_ID]
+
+    agent.fail_next("remove_instance", deadline, after_effect=True)
+    with pytest.raises(AgentError):
+        agent.remove_instance(InstanceRequest(instance_id=INSTANCE_ID))
+    assert _observed_instances(agent) == []
+
+
+def test_a_state_scripted_before_the_deploy_takes_effect_after_its_answer(agent: FakeAgent) -> None:
+    # A container that came up and then went down: the deploy answers `running` (§5.1 step 8
+    # passed), and the observed state shows what became of it.
+    agent.script_container_state(INSTANCE_ID, "companion", "exited", exit_code=1)
+
+    response = agent.deploy_instance(deploy(two=True))
+
+    assert [(c.role, c.state) for c in response.containers] == [
+        ("main", "running"),
+        ("companion", "running"),
+    ]
+    [instance] = _observed_instances(agent)
+    assert [(c.role, c.state, c.exit_code) for c in instance.containers] == [
+        ("main", "running", None),
+        ("companion", "exited", 1),
+    ]
+
+
+def test_the_proxy_report_is_scriptable(agent: FakeAgent) -> None:
+    agent.script_proxy(healthy=False, configured=[9000])
+
+    response = agent.apply_proxy_entrypoints(
+        ApplyProxyEntrypointsRequest(run_id=RUN_ID, ports=[9001])
+    )
+
+    assert (response.proxy.healthy, response.configured) == (False, [9000])
+
+
+# ---------------------------------------------------------------- the command hook
+
+
+def test_a_command_hook_runs_for_every_command_after_it_is_recorded(agent: FakeAgent) -> None:
+    seen: list[tuple[str, int]] = []
+    agent.on_command(lambda command: seen.append((command, len(agent.calls))))
+
+    agent.deploy_instance(deploy())
+    agent.query_observed_state(QueryObservedStateRequest(instance_ids=None, image_refs=[]))
+
+    assert seen == [("deploy_instance", 1), ("query_observed_state", 2)]
+
+
+def test_a_command_hook_runs_before_a_scripted_failure_is_raised(agent: FakeAgent) -> None:
+    seen: list[str] = []
+    agent.on_command(seen.append)
+    agent.fail_next("remove_instance", AgentError(503, "runtime_unavailable", None, transient=True))
+
+    with pytest.raises(AgentError):
+        agent.remove_instance(InstanceRequest(instance_id=INSTANCE_ID))
+
+    assert seen == ["remove_instance"]

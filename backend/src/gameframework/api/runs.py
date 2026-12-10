@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session as DbSession
 
@@ -18,6 +19,7 @@ from gameframework.db.models.authoring import EventDefinition
 from gameframework.db.models.identity import Role
 from gameframework.db.models.runs import EventRun
 from gameframework.db.session import get_session
+from gameframework.services import jobs
 from gameframework.services.orchestrator import Orchestrator
 from gameframework.services.preflight import RunNotCreatedError, run_preflight
 from gameframework.services.runs import (
@@ -25,12 +27,12 @@ from gameframework.services.runs import (
     DefinitionNotPublishedError,
     InvalidTransitionError,
     PreflightNotCurrentError,
+    check_start_preconditions,
     create_run,
     finish_run,
     patch_run,
     pause_run,
     resume_run,
-    start_run,
 )
 from gameframework.services.sessions import AuthContext
 
@@ -67,6 +69,13 @@ class RunOut(BaseModel):
     grace_period_days: int
     otp_lifetime_minutes: int
     scheduled_end: str | None
+
+
+class StartedRunOut(RunOut):
+    """The run as it stands when `start` was accepted — still `created` — and the durable job that
+    will start it (api-surface.md §2.6)."""
+
+    job_id: str
 
 
 class PreflightResponse(BaseModel):
@@ -144,33 +153,50 @@ _PAUSE_RESUME_FINISH = {
 }
 
 
-@router.post("/runs/{run_id}/transition")
+@router.post(
+    "/runs/{run_id}/transition",
+    response_model=RunOut,
+    responses={202: {"model": StartedRunOut, "description": "`start`: accepted; the job runs it."}},
+)
 def transition_route(
     run_id: uuid.UUID,
     body: TransitionRequest,
     auth: AuthContext = Depends(current_session(Role.admin, Role.gameadmin)),
     db: DbSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
-) -> RunOut:
+) -> RunOut | JSONResponse:
     """api-surface.md §2.6: `start\\|pause\\|resume\\|finish`. `start` is
     admin-only (checked here, at the action level, beside the route's
-    broader admin+gameadmin reach that `pause`/`resume`/`finish` use),
-    `409`s against a second concurrent run, and `409`s without a current
-    successful preflight. `pause`/`resume`/`finish` share one code for
-    "wrong status for this transition", `invalid_status_transition` —
-    the same one `start` answers via `RunNotCreatedError`."""
+    broader admin+gameadmin reach that `pause`/`resume`/`finish` use).
+    It is *accepted* here and done by a durable job (ADR-0020): the
+    preconditions are checked and refused `409` at the route — and again
+    by the job — and then the job is enqueued in this transaction and
+    the route answers `202` with the run as it stands, still `created`,
+    and the job's id. A second `start` while that job is live answers the
+    same `job_id` and enqueues nothing. `pause`/`resume`/`finish` share one
+    code for "wrong status for this transition",
+    `invalid_status_transition` — the same one `start` answers via
+    `RunNotCreatedError` — and answer `200`."""
     run = _get_run(db, run_id)
     if body.action == "start":
         require_role(auth, Role.admin)
         try:
-            start_run(db, run, settings, auth.user.id)
+            check_start_preconditions(db, run, settings)
         except RunNotCreatedError as exc:
             raise ProblemError(409, "invalid_status_transition") from exc
         except ActiveRunExistsError as exc:
             raise ProblemError(409, "run_active") from exc
         except PreflightNotCurrentError as exc:
             raise ProblemError(409, "preflight_not_current") from exc
-        return _run_out(run)
+        job = jobs.enqueue(
+            db,
+            jobs.START_JOB_TYPE,
+            str(run.id),
+            {"run_id": str(run.id), "actor_user_id": str(auth.user.id)},
+        )
+        db.commit()
+        accepted = StartedRunOut(**_run_out(run).model_dump(), job_id=str(job.id))
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
 
     try:
         _PAUSE_RESUME_FINISH[body.action](db, run, auth.user.id)

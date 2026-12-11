@@ -70,7 +70,8 @@ executionEnvironments = [
 addopts = "--cov=gameframework --cov-report=term-missing --cov-fail-under=97 -m 'not integration'"
 testpaths = ["tests"]
 markers = [
-    "integration: H4 — brings the production stack up from compose.yaml on a real Docker daemon. Deselected by default; CI's integration job runs it with `-m integration`, and a missing daemon fails it.",
+    "integration: H4 — brings the production stack up from compose.yaml on a real Docker daemon. Deselected by default; CI's integration job runs it with `-m \"integration and not fault\"`, and a missing daemon fails it.",
+    "fault: kills the worker and waits out a deploy's bound plus a lease (minutes per case); runs in CI's integration-faults job",
 ]
 
 [tool.coverage.run]

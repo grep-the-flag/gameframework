@@ -213,6 +213,7 @@ def assert_converged(run: Run, snap: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fault
 def test_a_worker_killed_after_step_1_resumes_and_converges(stack: Stack) -> None:
     run = Run(stack)
     run.start()
@@ -231,6 +232,7 @@ def test_a_worker_killed_after_step_1_resumes_and_converges(stack: Stack) -> Non
     assert_converged(run, snap)
 
 
+@pytest.mark.fault
 def test_a_worker_killed_after_the_first_instances_deploy_resumes_and_converges(
     stack: Stack,
 ) -> None:

@@ -1164,10 +1164,21 @@ def managed(*kind: str) -> list[str]:
 def remove_every_instance(stack: Stack) -> None:
     """Every instance the agent holds, removed through the agent: a test's own clean-up, so the
     next one starts on a stack that carries no instance (the agent refuses a changed entrypoint
-    set while one exists)."""
+    set while one exists).
+
+    It clears what the framework clears once a removal succeeded — the stored credentials and the
+    handles (data-model.md §3.15) — because the next `start` is refused while an instance of
+    another run still holds a credential, and a test that flips a run to `finished` with SQL has
+    run no `finish` job to do it."""
     for instance_id in sorted({*managed("container"), *managed("network")}):
         status, answer = stack.command("remove_instance", {"instance_id": instance_id})
         assert status == 200, answer
+    sql(
+        stack,
+        "update minigame_instance set management_token_encrypted = null, "
+        "peer_token_encrypted = null, container_ref = null, companion_container_ref = null, "
+        "health = 'unknown', last_health_at = null",
+    )
 
 
 # Run inside the backend container as `python - <run id>`: the credentials the database holds for

@@ -23,6 +23,7 @@ import pytest
 from .harness import (
     STREAMING_WEB_PORT,
     Stack,
+    docker,
     managed,
     prepare_run,
     remove_every_instance,
@@ -40,6 +41,7 @@ START_TIMEOUT_SECONDS = 180.0
 # The worker polls every second, a removal is bounded by the agent's 60 s deadline, and a retry
 # backs off: a generous bound on the wait.
 FINISH_TIMEOUT_SECONDS = 150.0
+PROXY_TIMEOUT_SECONDS = 60.0
 # A host port no run of the suite allocates: the next run's set, as far as the agent can tell.
 NEXT_RUNS_PORT = 63111
 
@@ -54,6 +56,17 @@ def fixtures_in_the_agents_store(stack: Stack) -> Iterator[None]:
     yield
     remove_every_instance(stack)
     stack.command("apply_proxy_entrypoints", {"run_id": str(uuid.uuid4()), "ports": []})
+    # The proxy was recreated twice: the next module reads the ledger, which wants it healthy.
+    proxy = stack.container("traefik")
+    _wait(
+        lambda: stack.inspect(proxy)["State"].get("Health", {}).get("Status") == "healthy",
+        "the recreated proxy to be healthy",
+        PROXY_TIMEOUT_SECONDS,
+    )
+    # What the preload pulled, so that nothing stays on the daemon: `test_stack` asserts that each
+    # fixture arrives through a preload that pulls it.
+    for reference in stack.images.values():
+        docker("image", "rm", reference, check=False)
 
 
 def _wait(done: Callable[[], bool], what: str, timeout: float) -> float:

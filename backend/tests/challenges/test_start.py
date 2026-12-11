@@ -35,6 +35,7 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.infrastructure import Job
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
+from gameframework.db.models.runtime import SolveMode
 from gameframework.services.passwords import hash_password
 
 from ..conftest import (
@@ -42,6 +43,7 @@ from ..conftest import (
     make_challenge_dependency,
     make_event_definition,
     make_event_run,
+    make_minigame_instance,
     make_participation,
     make_team,
     make_team_challenge,
@@ -589,6 +591,108 @@ def test_the_provisioning_state_and_its_job_are_committed_together(
     assert carried == [(TeamChallengeState.provisioning, 1)]
 
 
+@pytest.mark.parametrize("solve_mode", list(SolveMode), ids=lambda mode: mode.value)
+def test_a_start_draws_the_attempts_jti_with_started_at_whatever_the_solve_mode(
+    client: TestClient, db_session: Session, solve_mode: SolveMode
+) -> None:
+    """data-model.md §3.12: drawn in the transaction that starts the challenge, for every
+    challenge — the start does not read the solve mode, so a flag game's row carries one too."""
+    definition, run, team, player = _setup_team_in_run(db_session)
+    challenge = make_challenge(db_session, definition=definition, minigame_id="mini-solo")
+    make_minigame_instance(db_session, run, minigame_id="mini-solo", solve_mode=solve_mode)
+    row = make_team_challenge(db_session, team, challenge, state=TeamChallengeState.startable)
+    _login(client, player)
+    assert row.callback_jti is None  # nothing before the start
+
+    response = _start(client, challenge.id)
+
+    assert response.status_code == 200, response.text
+    db_session.refresh(row)
+    assert row.started_at is not None
+    assert isinstance(row.callback_jti, uuid.UUID)
+    assert row.callback_jti.version == 4  # drawn, not derived from anything the row holds
+
+
+def test_two_teams_starting_one_challenge_draw_two_jtis(
+    client: TestClient, db_session: Session
+) -> None:
+    """One value per attempt: a constant, or one derived from the challenge alone, would give both
+    teams the same token identity."""
+    definition, run, team, player = _setup_team_in_run(db_session)
+    challenge = make_challenge(db_session, definition=definition, minigame_id="mini-solo")
+    other = make_team(db_session, run=run)
+    other_player = make_user(
+        db_session,
+        username=f"other-{uuid.uuid4().hex[:8]}",
+        role=Role.player,
+        must_change_password=False,
+        password_hash=hash_password("other-player-pass"),
+    )
+    make_participation(db_session, user=other_player, run=run, team_id=other.id)
+    rows = [
+        make_team_challenge(db_session, owner, challenge, state=TeamChallengeState.startable)
+        for owner in (team, other)
+    ]
+    _login(client, player)
+    assert _start(client, challenge.id).status_code == 200
+    client.post("/api/v1/auth/logout")
+    client.post(
+        "/api/v1/auth/login",
+        json={"username": other_player.username, "password": "other-player-pass"},
+    )
+    assert _start(client, challenge.id).status_code == 200
+
+    for row in rows:
+        db_session.refresh(row)
+    assert rows[0].callback_jti is not None and rows[1].callback_jti is not None
+    assert rows[0].callback_jti != rows[1].callback_jti
+
+
+def test_a_replayed_start_leaves_the_jti_and_started_at_alone(
+    client: TestClient, db_session: Session
+) -> None:
+    definition, _run, team, player = _setup_team_in_run(db_session)
+    challenge = make_challenge(db_session, definition=definition, minigame_id="mini-solo")
+    row = make_team_challenge(db_session, team, challenge, state=TeamChallengeState.startable)
+    _login(client, player)
+    assert _start(client, challenge.id).status_code == 200
+    db_session.refresh(row)
+    drawn, started_at = row.callback_jti, row.started_at
+    assert drawn is not None and started_at is not None
+
+    assert _start(client, challenge.id).status_code == 200  # the replay
+
+    db_session.refresh(row)
+    assert (row.callback_jti, row.started_at) == (drawn, started_at)
+
+
+def test_the_jti_is_committed_with_the_state_and_started_at(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each commit the start makes is read for what it carries: the one commit holds the attempt's
+    identity beside its start time, never one without the other."""
+    definition, _run, team, player = _setup_team_in_run(db_session)
+    challenge = make_challenge(db_session, definition=definition, minigame_id="mini-solo")
+    make_team_challenge(db_session, team, challenge, state=TeamChallengeState.startable)
+    _login(client, player)
+    real_commit = db_session.commit
+    carried: list[tuple[bool, bool]] = []
+
+    def commit() -> None:
+        db_session.flush()
+        row = db_session.execute(
+            select(TeamChallenge).where(TeamChallenge.team_id == team.id)
+        ).scalar_one()
+        carried.append((row.callback_jti is not None, row.started_at is not None))
+        real_commit()
+
+    monkeypatch.setattr(db_session, "commit", commit)
+
+    assert _start(client, challenge.id).status_code == 200
+
+    assert carried == [(True, True)]
+
+
 def test_a_start_refused_for_the_run_leaves_no_job_and_no_change(
     client: TestClient, db_session: Session
 ) -> None:
@@ -601,7 +705,11 @@ def test_a_start_refused_for_the_run_leaves_no_job_and_no_change(
 
     assert response.json()["code"] == "run_not_running"
     db_session.refresh(row)
-    assert (row.state, row.started_at) == (TeamChallengeState.startable, None)
+    assert (row.state, row.started_at, row.callback_jti) == (
+        TeamChallengeState.startable,
+        None,
+        None,
+    )
     assert _provision_jobs(db_session) == []
 
 
@@ -619,7 +727,11 @@ def test_a_start_refused_for_occupancy_leaves_no_job_and_no_change(
 
     assert response.json()["code"] == "team_occupied"
     db_session.refresh(row)
-    assert (row.state, row.started_at) == (TeamChallengeState.startable, None)
+    assert (row.state, row.started_at, row.callback_jti) == (
+        TeamChallengeState.startable,
+        None,
+        None,
+    )
     assert _provision_jobs(db_session) == []
 
 
@@ -638,5 +750,9 @@ def test_a_start_refused_as_not_offered_leaves_no_job_and_no_change(
 
     assert response.json()["code"] == "challenge_not_offered"
     db_session.refresh(row)
-    assert (row.state, row.started_at) == (TeamChallengeState.locked, None)
+    assert (row.state, row.started_at, row.callback_jti) == (
+        TeamChallengeState.locked,
+        None,
+        None,
+    )
     assert _provision_jobs(db_session) == []

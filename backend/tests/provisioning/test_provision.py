@@ -180,17 +180,6 @@ def test_a_flag_game_is_handed_no_callback_object(make_world: MakeWorld) -> None
     assert "callback" not in json.dumps(world.body())
 
 
-def test_a_callback_game_is_refused_by_name_because_no_token_can_be_minted_yet(
-    make_world: MakeWorld,
-) -> None:
-    world = make_world(solve_mode="callback")
-
-    job = world.run_job()
-
-    _parked(world, job, "callback")
-    assert world.game.calls == []
-
-
 # =============================================================== the rewards (SDK §6)
 
 

@@ -18,8 +18,12 @@ reward is generated here, when the producing challenge is started (SDK contract 
 produced slot the event wired, through `generate_reward`, which converges on the value the vault
 already holds — and projected as `produces`; every consumed slot is read from the vault and
 projected as `consumes`. The producing challenge was solved by the dependency rule, so a value that
-is missing there is a named failure and never a generation. A `solve_mode: callback` game would be
-handed a callback token, and nothing yet mints one (M3 Task 13): such a game is refused by name.
+is missing there is a named failure and never a generation. A `solve_mode: callback` game is also
+handed the callback ingress's URL and a token (`services/callback_token.py`), minted here, by the
+worker, from the attempt the row holds: the same string at every provision of one attempt. The key
+is the API's, read from the data volume and never created (api-surface.md §2.9): a key not yet
+there is a transient failure, and a row without its attempt is a named permanent one. A `flag`
+game is handed neither, and needs neither the key nor the attempt.
 
 **Failures** follow SDK contract §4.6. A `4xx` — any, on provision; any but `404`, on status —
 is permanent: the same call cannot succeed, so the challenge is parked at once. A `5xx`, a timeout
@@ -70,9 +74,11 @@ from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventParticipation, EventRun, RunStatus, Team
 from gameframework.db.models.runtime import MinigameInstance, SolveMode
 from gameframework.services import definitions, jobs
+from gameframework.services.callback_token import mint_callback_token
 from gameframework.services.jobs import Lease, LeaseLostError, PermanentJobError
 from gameframework.services.orchestrator import management_base_url
 from gameframework.services.rewards import Direction, generate_reward, project
+from gameframework.services.secrets import SigningKeyMissingError, callback_key, read_signing_key
 from gameframework.services.vault import VaultCrypto, VaultUnavailableError, read_vault_value
 
 _logger = logging.getLogger(__name__)
@@ -225,10 +231,7 @@ def _payload(
 ) -> dict[str, Any]:
     """SDK contract §4.3. The roster is frozen for the run (api-surface.md §2.5), so every call for
     a team carries the same list, in the same order."""
-    if instance.solve_mode is SolveMode.callback:
-        raise LifecycleError(
-            "the minigame is a callback game, and no callback token can be minted yet (Task 13)"
-        )
+    callback = _callback(settings, context) if instance.solve_mode is SolveMode.callback else None
     names = manifest.get("provision_identity", "handles") == "names"
     roster = db.execute(
         select(EventParticipation, User)
@@ -256,7 +259,39 @@ def _payload(
     }
     if names:
         body["team_name"] = context.team.name
+    if callback is not None:
+        body["callback"] = callback
     return body
+
+
+def _callback(settings: Settings, context: _Context) -> dict[str, str]:
+    """The `callback` object of SDK contract §4.3: the ingress's absolute URL and the attempt's
+    token. Nothing of the token is logged or put in an error."""
+    row = context.row
+    if row.callback_jti is None or row.started_at is None:
+        missing = "callback_jti" if row.callback_jti is None else "started_at"
+        raise LifecycleError(
+            f"the challenge row of a callback game holds no {missing}: no token can be minted"
+        )
+    try:
+        key = callback_key(read_signing_key(settings))
+    except SigningKeyMissingError:
+        raise LifecycleTransientError(
+            "the session signing key is not on the data volume yet"
+        ) from None
+    token = mint_callback_token(
+        key,
+        run_id=context.run.id,
+        team_id=context.team.id,
+        challenge_id=context.challenge.id,
+        minigame_id=context.challenge.minigame_id,
+        jti=row.callback_jti,
+        started_at=row.started_at,
+    )
+    return {
+        "url": f"http://callback.{settings.event_domain}/api/v1/callback/solved",
+        "token": token,
+    }
 
 
 def _rewards(db: Session, settings: Settings, context: _Context) -> dict[str, Any]:

@@ -610,6 +610,28 @@ def test_each_backend_process_carries_every_setting_the_api_does(
     assert other == backend
 
 
+def test_the_data_volume_is_the_apis_to_write_and_the_workers_to_read(
+    stack: dict[str, Any], dev_stack: dict[str, Any]
+) -> None:
+    # api-surface.md §2.9: the worker mints the callback token under a key derived from the
+    # signing key the API created on this volume. Mounted read-write it could create a key of
+    # its own; unmounted, `ensure`-style code in the image would create one in the image's
+    # anonymous volume. Either way every token it minted would be refused, and no unit test
+    # would show it. Bound in both compositions, for every service, so a mount added to a third
+    # service fails here.
+    for composition in (stack, dev_stack):
+        mounts = {
+            name: [v for v in svc.get("volumes") or [] if v.get("source") == "appdata"]
+            for name, svc in composition["services"].items()
+        }
+        assert {name for name, found in mounts.items() if found} == {"backend", "worker"}
+        [api] = mounts["backend"]
+        [worker] = mounts["worker"]
+        assert api["target"] == worker["target"] == "/var/lib/gameframework"
+        assert not api.get("read_only")
+        assert worker["read_only"] is True
+
+
 # --- the callback ingress -------------------------------------------------------------------
 
 

@@ -62,7 +62,8 @@ def test_a_retry_sets_the_row_back_to_provisioning_and_enqueues_a_fresh_job(
     client: TestClient, make_world: MakeWorld
 ) -> None:
     world = _parked_world(make_world)
-    started_at = world.row.started_at
+    started_at, attempt = world.row.started_at, world.row.callback_jti
+    assert attempt is not None
     login(client, world.db, Role.admin)
     assert world.row.state is State.provision_failed  # it was parked first
     assert [j.state for j in _provision_jobs(world.db)] == [JobState.dead]
@@ -74,6 +75,7 @@ def test_a_retry_sets_the_row_back_to_provisioning_and_enqueues_a_fresh_job(
     assert world.row.state is State.provisioning
     # what it keeps: when the team began, and how many attempts were made so far
     assert world.row.started_at == started_at
+    assert world.row.callback_jti == attempt  # one attempt, one token, across a retry
     assert world.row.provision_attempts == 5
     old, fresh = sorted(_provision_jobs(world.db), key=lambda j: j.state is JobState.pending)
     assert old.id == world.job.id and old.state is JobState.dead  # the record of the failure stays

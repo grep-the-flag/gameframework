@@ -197,6 +197,9 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
 
     row.state = TeamChallengeState.provisioning
     row.started_at = datetime.now(UTC)
+    # The attempt's identity, for every challenge whatever its solve mode (data-model.md §3.12):
+    # what a callback token's `jti` is, and what a cancelled attempt's token stops matching.
+    row.callback_jti = uuid.uuid4()
     db.add(
         Job(
             job_type="provision",

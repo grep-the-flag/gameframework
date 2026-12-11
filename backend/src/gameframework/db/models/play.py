@@ -54,6 +54,9 @@ class TeamChallenge(Base):
         ForeignKey("user.id", ondelete="SET NULL")
     )
     provision_attempts: Mapped[int]
+    # The team's current attempt at the challenge (§3.12): drawn with `started_at` when the
+    # challenge is started, carried as the callback token's `jti`.
+    callback_jti: Mapped[uuid.UUID | None]
 
 
 class VaultEntry(Base):

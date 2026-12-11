@@ -88,7 +88,7 @@ class ChallengeNotOfferedError(Exception):
     """
 
 
-def _eligible_challenge_ids(
+def eligible_challenge_ids(
     db: Session, row_by_challenge_id: dict[uuid.UUID, TeamChallenge]
 ) -> set[uuid.UUID]:
     """data-model.md §6: "guided-mode 'lowest eligible order' selection
@@ -186,7 +186,7 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
             return occupying
         raise TeamOccupiedError(occupying.challenge_id, occupying.state)
 
-    eligible_ids = _eligible_challenge_ids(db, row_by_challenge_id)
+    eligible_ids = eligible_challenge_ids(db, row_by_challenge_id)
     if challenge.id not in eligible_ids:
         raise ChallengeNotOfferedError()
 
@@ -197,6 +197,9 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
 
     row.state = TeamChallengeState.provisioning
     row.started_at = datetime.now(UTC)
+    # The attempt's identity, for every challenge whatever its solve mode (data-model.md §3.12):
+    # what a callback token's `jti` is, and what a cancelled attempt's token stops matching.
+    row.callback_jti = uuid.uuid4()
     db.add(
         Job(
             job_type="provision",

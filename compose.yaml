@@ -104,6 +104,11 @@ services:
     container_name: &peer-worker gameframework-worker
     environment: *backend-environment
     command: ["python", "-m", "gameframework.worker"]
+    # The API's data volume, read-only: the worker mints the callback token under a key derived
+    # from the signing key the API created there, and must never create a key of its own — a
+    # token it signed under one would be refused by the API (api-surface.md §2.9).
+    volumes:
+      - appdata:/var/lib/gameframework:ro
     networks:
       - control-plane
     # worker.py ends the process on an unexpected error and leaves the restart to the runtime.

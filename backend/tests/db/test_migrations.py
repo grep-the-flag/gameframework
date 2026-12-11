@@ -25,6 +25,9 @@ M2_HEAD = "747148e09c2b"
 # The revision before `event_run.run_ca_encrypted` — what that column's installation upgrades from.
 INSTANCE_CREDENTIALS_HEAD = "3c9d41e7b2a8"
 
+# The revision before `team_challenge.callback_jti` — what that column's installation upgrades from.
+RUN_CA_HEAD = "4101ec596b23"
+
 ADMIN_DATABASE_URL = os.environ.get(
     "GF_DATABASE_URL",
     "postgresql+psycopg://gameframework:gameframework@localhost:5432/gameframework",
@@ -345,3 +348,98 @@ def test_downgrade_to_the_instance_credentials_head_removes_run_ca_encrypted(
     assert "run_ca_encrypted" not in _column_names(fresh_database_url, "event_run")
     # The revision below it is untouched: its own columns are still there.
     assert "management_token_encrypted" in _column_names(fresh_database_url, "minigame_instance")
+
+
+def test_upgrade_adds_callback_jti_as_a_nullable_uuid_and_leaves_existing_rows_null(
+    fresh_database_url: URL,
+) -> None:
+    """data-model.md §3.12: `callback_jti` is a nullable `uuid`, drawn when a challenge is
+    started. A row written before the revision names no attempt after it, and nothing else about
+    it moves."""
+    cfg = _alembic_config(fresh_database_url)
+    command.upgrade(cfg, RUN_CA_HEAD)
+    assert "callback_jti" not in _column_names(fresh_database_url, "team_challenge")
+    ids = {name: uuid.uuid4() for name in ("definition", "run", "challenge", "team", "user")}
+
+    engine = create_engine(fresh_database_url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO event_definition (id, slug, source_version, name, story, status, "
+                    "revision, unlock_mode, scoring_mode, language_default, contract_version, "
+                    "gamemaster_enabled, privacy_notice_md) VALUES (:id, 'old', '1.0.0', "
+                    "'{}', '{}', 'published', 1, 'manual', 'casual', 'en', '>=0.1,<1.0', "
+                    "false, 'notice')"
+                ),
+                {"id": ids["definition"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO event_run (id, event_definition_id, definition_revision, status, "
+                    "unlock_mode, scoring_mode, participation_mode, gamemaster_enabled, "
+                    "language_default, grace_period_days, export_state) VALUES (:id, :definition, "
+                    "7, 'running', 'manual', 'casual', 'teams', false, 'en', 11, 'pending')"
+                ),
+                {"id": ids["run"], "definition": ids["definition"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO challenge (id, event_definition_id, slug, order_num, title, text, "
+                    "minigame_id, minigame_version_range, minigame_version, "
+                    "minigame_image_digest, minigame_host_label, points, hint_cost) "
+                    "VALUES (:id, :definition, 'chal', 1, '{}', '{}', 'old-game', "
+                    "'>=1.0,<2.0', '1.0.0', :digest, 'old-game', 10, 0)"
+                ),
+                {
+                    "id": ids["challenge"],
+                    "definition": ids["definition"],
+                    "digest": "sha256:" + "a" * 64,
+                },
+            )
+            conn.execute(
+                text(
+                    'INSERT INTO "user" (id, username, password_hash, role, preferred_language, '
+                    "is_active, must_change_password) VALUES (:id, 'old-captain', 'x', 'player', "
+                    "'en', true, false)"
+                ),
+                {"id": ids["user"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO team (id, event_run_id, name, handle, captain_user_id) "
+                    "VALUES (:id, :run, 'Old team', 'team-old', :captain)"
+                ),
+                {"id": ids["team"], "run": ids["run"], "captain": ids["user"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO team_challenge (team_id, challenge_id, state, started_at, "
+                    "provision_attempts) VALUES (:team, :challenge, 'active', now(), 3)"
+                ),
+                {"team": ids["team"], "challenge": ids["challenge"]},
+            )
+
+        command.upgrade(cfg, "head")
+
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT callback_jti, state, provision_attempts FROM team_challenge")
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert _column_type(fresh_database_url, "team_challenge", "callback_jti") == ("uuid", "YES")
+    assert tuple(row) == (None, "active", 3)
+
+
+def test_downgrade_to_the_run_ca_head_removes_callback_jti(fresh_database_url: URL) -> None:
+    cfg = _alembic_config(fresh_database_url)
+    command.upgrade(cfg, "head")
+    assert "callback_jti" in _column_names(fresh_database_url, "team_challenge")
+
+    command.downgrade(cfg, RUN_CA_HEAD)
+
+    assert "callback_jti" not in _column_names(fresh_database_url, "team_challenge")
+    # The revision below it is untouched: its own column is still there.
+    assert "run_ca_encrypted" in _column_names(fresh_database_url, "event_run")

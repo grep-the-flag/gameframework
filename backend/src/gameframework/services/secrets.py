@@ -1,10 +1,11 @@
 """The framework-owned session-signing key (ADR-0007, "Session model" —
-Signing key). `ensure_signing_key` is the one place the key is ever read: a
-first start draws 32 bytes from a CSPRNG and writes them to
-`<data_dir>/session-signing.key` at mode 0600. Every later call reuses
-whatever is on disk, which is also what makes replacing the file's contents
-(the M6 factory reset's rotation) enough to invalidate every session at
-once, with no separate rotation code path here.
+Signing key). `ensure_signing_key` is the one place the key is ever created
+and the API's way of reading it: a first start draws 32 bytes from a CSPRNG
+and writes them to `<data_dir>/session-signing.key` at mode 0600. Every
+later call reuses whatever is on disk, which is also what makes replacing
+the file's contents (the M6 factory reset's rotation) enough to invalidate
+every session at once, with no separate rotation code path here.
+`read_signing_key` is the worker's way of reading it: it creates nothing.
 
 The write is staged through a uniquely-named temp file in the same
 directory and published with `os.link`, never written at `key_path`
@@ -50,6 +51,13 @@ _KEY_FILENAME = "session-signing.key"
 _KEY_LENGTH = 32
 _CSRF_KEY_INFO = b"gameframework-csrf-v1"
 _CSRF_KEY_LENGTH = 32
+_CALLBACK_KEY_INFO = b"gameframework-callback-v1"
+_CALLBACK_KEY_LENGTH = 32
+
+
+class SigningKeyMissingError(Exception):
+    """The signing key is not on the data volume: the API has not created it yet. Raised by
+    `read_signing_key`, which never creates one."""
 
 
 def _validated(data: bytes, key_path: Path) -> bytes:
@@ -101,6 +109,21 @@ def ensure_signing_key(settings: Settings) -> bytes:
     return key
 
 
+def read_signing_key(settings: Settings) -> bytes:
+    """The signing key as the API created it, read and never created. The worker mints callback
+    tokens under a key derived from this one and mounts the data volume read-only (api-surface.md
+    §2.9): a worker that ran `ensure_signing_key` on a volume without the file would write a key
+    of its own, and every token it minted would be refused by the API. A missing file is a named
+    error and nothing is written, the directory included."""
+    key_path = settings.data_dir / _KEY_FILENAME
+    try:
+        return _validated(key_path.read_bytes(), key_path)
+    except FileNotFoundError:
+        raise SigningKeyMissingError(
+            f"no session signing key at {key_path}: the API has not created it yet"
+        ) from None
+
+
 def csrf_key(signing_key: bytes) -> bytes:
     """HKDF-SHA256 (RFC 5869) under a fixed `info` label, derived from the
     signing key rather than configured separately, so a signing-key
@@ -116,5 +139,19 @@ def csrf_key(signing_key: bytes) -> bytes:
         length=_CSRF_KEY_LENGTH,
         salt=None,
         info=_CSRF_KEY_INFO,
+    )
+    return hkdf.derive(signing_key)
+
+
+def callback_key(signing_key: bytes) -> bytes:
+    """`csrf_key`'s construction under a second fixed label (api-surface.md §2.9): HKDF-SHA256
+    from the signing key, so no second key file exists and a rotation of the signing key ends
+    every callback token with everything else it backs. The label is part of the token format:
+    changing it refuses every token already handed to a running game."""
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=_CALLBACK_KEY_LENGTH,
+        salt=None,
+        info=_CALLBACK_KEY_INFO,
     )
     return hkdf.derive(signing_key)

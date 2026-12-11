@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -48,6 +49,7 @@ from gameframework.services.orchestrator_models import (
 from gameframework.services.passwords import hash_password
 from gameframework.services.preflight import pinned_reference
 from gameframework.services.rewards import generate_reward
+from gameframework.services.secrets import ensure_signing_key
 from gameframework.services.vault import VaultCrypto
 
 from ..conftest import (
@@ -225,7 +227,10 @@ class World:
 
 @pytest.fixture
 def make_world(
-    db_session: Session, executor: JobExecutor, monkeypatch: pytest.MonkeyPatch
+    db_session: Session,
+    executor: JobExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> Callable[..., World]:
     def build(
         *,
@@ -243,11 +248,20 @@ def make_world(
         token: str | None = None,
         vault_key: bool = True,
         instance_deployed: bool = True,
+        signing_key: bool = True,
+        event_domain: str | None = None,
     ) -> World:
         db = db_session
         unique = uuid.uuid4().hex[:8]
         key = (1, os.urandom(32)) if vault_key else None
-        settings = get_settings().model_copy(update={"vault_key": key})
+        # The worker's own data directory: the API's signing key is in it when `signing_key`, as
+        # the worker finds it on the volume the API created it on, and absent otherwise.
+        update: dict[str, Any] = {"vault_key": key, "data_dir": tmp_path / f"data-{unique}"}
+        if event_domain is not None:
+            update["event_domain"] = event_domain
+        settings = get_settings().model_copy(update=update)
+        if signing_key:
+            ensure_signing_key(settings)
         stored_token = token or uuid.uuid4().hex + uuid.uuid4().hex[:11]
 
         game_id = f"game-{unique}"
@@ -324,7 +338,13 @@ def make_world(
         )
 
         row = make_team_challenge(
-            db, team, challenge, state=row_state, started_at=T0 - timedelta(seconds=5)
+            db,
+            team,
+            challenge,
+            state=row_state,
+            started_at=T0 - timedelta(seconds=5),
+            # What `start` draws with `started_at`, for every challenge (data-model.md §3.12).
+            callback_jti=uuid.uuid4(),
         )
         produced = {
             name: make_reward_definition(db, challenge, name=name, type=reward_type)

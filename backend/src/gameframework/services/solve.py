@@ -23,7 +23,8 @@ may no longer be true: a run paused, a challenge parked.
 - the row: `solved`, `solved_at`, and `solved_by_user_id` for a submitted flag — null for a
   callback and for a force-solve, where the actor is in the audit log;
 - the `challenge_award` entry through `append_entry`, keyed `award:<team>:<challenge>`, the one key
-  all three routes share, so a challenge is awarded to a team once however it was solved;
+  all three routes share, so a challenge is awarded to a team once however it was solved — and
+  only where it would move something: the run scores and the challenge's points are above zero;
 - the unlocks: this team's `locked` rows whose every dependency, explicit or reward-derived, is now
   solved become `startable`. Eligibility itself stays derived from the dependency graph and the
   states (`eligible_challenge_ids`); the label is written so that what the reads show is true;
@@ -54,7 +55,7 @@ from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
 from gameframework.config import get_settings
-from gameframework.db.models.authoring import Challenge, RewardDefinition
+from gameframework.db.models.authoring import Challenge, RewardDefinition, ScoringMode
 from gameframework.db.models.feedback import AuditScope
 from gameframework.db.models.identity import User
 from gameframework.db.models.play import (
@@ -153,16 +154,20 @@ def _solve(
     row.state = TeamChallengeState.solved
     row.solved_at = datetime.now(UTC)
     row.solved_by_user_id = solver.id if solver is not None else None
-    append_entry(
-        db,
-        run=run,
-        team=team,
-        entry_type=ScoreEntryType.challenge_award,
-        points_delta=challenge.points,
-        challenge=challenge,
-        source=ScoreEntrySource.system,
-        idempotency_key=f"award:{team.id}:{challenge.id}",
-    )
+    # Only where it would move something: a casual run, or a challenge authored with `points: 0`,
+    # is solved with no ledger entry at all (data-model.md §3.14). The row's `solved` state, not
+    # the award, is what makes the solve replay-safe.
+    if run.scoring_mode is ScoringMode.challenge and challenge.points > 0:
+        append_entry(
+            db,
+            run=run,
+            team=team,
+            entry_type=ScoreEntryType.challenge_award,
+            points_delta=challenge.points,
+            challenge=challenge,
+            source=ScoreEntrySource.system,
+            idempotency_key=f"award:{team.id}:{challenge.id}",
+        )
     _unlock_dependents(db, team)
     write_audit(
         db,

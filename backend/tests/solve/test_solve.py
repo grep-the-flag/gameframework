@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import event, func, select, update
 from sqlalchemy.engine import Engine
 
-from gameframework.db.models.authoring import EventDefinition, RewardType
+from gameframework.db.models.authoring import EventDefinition, RewardType, ScoringMode
 from gameframework.db.models.feedback import AuditLog, AuditScope
 from gameframework.db.models.infrastructure import Job, OutboxEvent
 from gameframework.db.models.play import (
@@ -165,6 +165,45 @@ def test_the_awards_idempotency_key_is_the_one_all_three_routes_share(
     world = make_solve_world()
     _solve(world)
     assert _the_award(world).idempotency_key == f"award:{world.team.id}:{world.challenge.id}"
+
+
+@pytest.mark.parametrize(
+    ("scoring_mode", "points"),
+    [(ScoringMode.casual, 10), (ScoringMode.challenge, 0), (ScoringMode.casual, 0)],
+    ids=["casual-run", "zero-points", "casual-and-zero"],
+)
+def test_a_solve_that_would_move_nothing_writes_no_award_and_all_the_rest(
+    make_solve_world: MakeSolveWorld, scoring_mode: ScoringMode, points: int
+) -> None:
+    """The award is written only where it would move something (data-model.md §3.14). Everything
+    else a solve writes is written whatever the scoring: the row, the unlock, the audit row, the
+    outbox row, the teardown, and the finish."""
+    world = make_solve_world(scoring_mode=scoring_mode)
+    world.challenge.points = points
+    _dependent, dependent_row = add_dependent(world)
+    world.db.commit()
+
+    _solve(world)
+
+    assert _entries(world) == []
+    world.db.refresh(world.row)
+    world.db.refresh(dependent_row)
+    assert world.row.state is State.solved
+    assert dependent_row.state is State.startable
+    assert len(_audits(world, "challenge_solved")) == 1
+    assert len(_outbox(world)) == 1
+    assert len(_teardowns(world)) == 1
+
+
+def test_a_scoring_run_awards_a_challenge_of_one_point(make_solve_world: MakeSolveWorld) -> None:
+    """The guard's boundary: above zero is awarded, in a scoring run."""
+    world = make_solve_world(scoring_mode=ScoringMode.challenge)
+    world.challenge.points = 1
+    world.db.commit()
+
+    _solve(world)
+
+    assert _the_award(world).points_delta == 1
 
 
 def test_the_audit_row_names_the_solve(make_solve_world: MakeSolveWorld) -> None:

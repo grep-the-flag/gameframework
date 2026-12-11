@@ -26,7 +26,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from gameframework.config import get_settings
-from gameframework.db.models.authoring import Challenge
+from gameframework.db.models.authoring import Challenge, ScoringMode
 from gameframework.db.models.feedback import AuditLog
 from gameframework.db.models.play import ScoreEntry, TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
@@ -48,7 +48,9 @@ def _build(db: Session) -> tuple[uuid.UUID, uuid.UUID, list[uuid.UUID]]:
     """A running run, one challenge, two teams with the challenge `active`: committed, so every
     other connection sees it."""
     definition = make_event_definition(db)
-    run = make_event_run(db, definition, status=RunStatus.running)
+    run = make_event_run(
+        db, definition, status=RunStatus.running, scoring_mode=ScoringMode.challenge
+    )
     challenge = make_challenge(db, definition, minigame_id="race-game", points=10)
     teams = [make_team(db, run) for _ in range(2)]
     for team in teams:

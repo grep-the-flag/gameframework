@@ -1,7 +1,8 @@
 """The world a callback is verified and solved in: the provisioning world's rows, its pinned
 minigame and its signing key, without the minigame container (M3-Task-Plan.md Task 13).
 
-`make_solve_world` is that world with its challenge `active` and `solve_mode: callback`, and with
+`make_solve_world` is that world with its challenge `active`, `solve_mode: callback` and a run that
+scores (`scoring_mode: challenge`; a test of a casual run says so), and with
 the solve's settings (the vault key a missing produced value is generated under) the world's own.
 `add_team` and `add_dependent` grow it by exactly one other team or one dependent challenge.
 """
@@ -15,7 +16,7 @@ import jwt
 import pytest
 from sqlalchemy import func, select
 
-from gameframework.db.models.authoring import Challenge, EventDefinition
+from gameframework.db.models.authoring import Challenge, EventDefinition, ScoringMode
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import Team
 from gameframework.services import solve
@@ -37,11 +38,14 @@ MakeSolveWorld = Callable[..., World]
 def make_solve_world(
     make_world: Callable[..., World], monkeypatch: pytest.MonkeyPatch
 ) -> MakeSolveWorld:
-    def build(**kwargs: Any) -> World:
+    def build(*, scoring_mode: ScoringMode = ScoringMode.challenge, **kwargs: Any) -> World:
         kwargs.setdefault("solve_mode", "callback")
         kwargs.setdefault("row_state", TeamChallengeState.active)
         kwargs.setdefault("produces", ())
         world = make_world(**kwargs)
+        # The run scores unless a test says it is casual (data-model.md §3.14).
+        world.run.scoring_mode = scoring_mode
+        world.db.commit()
         monkeypatch.setattr(solve, "get_settings", lambda: world.settings)
         return world
 

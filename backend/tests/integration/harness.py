@@ -71,6 +71,10 @@ PAIR_WEB = {"main": "pair-web/main", "companion": "pair-web/companion"}
 # lifecycle of SDK contract §4, with a per-team record in memory, on the management port.
 LIFECYCLE_WEB = "lifecycle-web"
 MANAGEMENT_PORT = 8080
+# The single-container callback game of Task 13 (fixtures/minigames/callback-web/): the same
+# lifecycle, a player page on the same port, and a trust store it does not have; it reports a solve
+# by calling the callback it was handed, from a hook a test fires.
+CALLBACK_WEB = "callback-web"
 # The single-container web fixture of Task 7 (fixtures/minigames/streaming-web/), on 8000, whose
 # /headers path answers every request header it received.
 STREAMING_WEB = "streaming-web"
@@ -201,6 +205,7 @@ def production_stack() -> Generator[Stack]:
         )
         images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
         images[LIFECYCLE_WEB] = pushed(LIFECYCLE_WEB, FIXTURES / LIFECYCLE_WEB)
+        images[CALLBACK_WEB] = pushed(CALLBACK_WEB, FIXTURES / CALLBACK_WEB)
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -1024,6 +1029,28 @@ def lifecycle_web_manifest(images: dict[str, str]) -> dict[str, Any]:
         },
         "id": "d-life",
         "flag": True,
+    }
+
+
+def callback_web_manifest(images: dict[str, str]) -> dict[str, Any]:
+    """The callback fixture as a game: a player page and the four lifecycle endpoints on one port,
+    `solve_mode: callback`, no reward and no TCP port (SDK contract §3.4, check 11)."""
+    reference = images[CALLBACK_WEB]
+    return {
+        "digest": reference.split("@", 1)[1],
+        "manifest": {
+            "schema_version": 1,
+            "contract": ">=0.1,<1.0",
+            "id": "e-callback",
+            "version": "1.0.0",
+            "name": {"en": "callback"},
+            "description": {"en": "callback"},
+            "image": reference.split("@", 1)[0],
+            "http": {"port": MANAGEMENT_PORT, "player_facing": True},
+            "solve_mode": "callback",
+            "resources": {"cpu": "0.5", "memory": "128M", "pids": 64},
+        },
+        "id": "e-callback",
     }
 
 

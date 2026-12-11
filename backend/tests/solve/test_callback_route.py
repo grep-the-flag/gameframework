@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
 from gameframework.config import Settings, get_settings
+from gameframework.db.models.authoring import ScoringMode
 from gameframework.db.models.identity import Role
 from gameframework.db.models.play import ScoreEntry, TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus
@@ -101,6 +102,48 @@ def test_a_valid_callback_solves_and_answers_the_acknowledgement(
     assert world.row.solved_by_user_id is None
     [award] = _awards(world)
     assert award.points_delta == 37
+
+
+def test_a_challenge_worth_zero_points_is_solved_with_no_ledger_entry(
+    world_and_client: Build,
+) -> None:
+    """data-model.md §3.14: the award is written only when it would move something, and the
+    ledger refuses a zero delta. The solve is a solve all the same."""
+    world, client = world_and_client()
+    world.challenge.points = 0
+    add_team(world)
+    world.db.commit()
+
+    response = _post(client, token_for(world))
+
+    assert response.status_code == 200, response.text
+    assert response.json() == ACKNOWLEDGEMENT
+    assert _awards(world) == []
+    _refresh(world)
+    assert world.row.state is State.solved
+
+
+def test_a_casual_run_solves_with_no_ledger_entry(world_and_client: Build) -> None:
+    world, client = world_and_client(scoring_mode=ScoringMode.casual)
+    assert world.challenge.points > 0  # the points are there; the run does not score them
+    add_team(world)
+
+    response = _post(client, token_for(world))
+
+    assert response.status_code == 200, response.text
+    assert _awards(world) == []
+    _refresh(world)
+    assert world.row.state is State.solved
+
+
+def test_the_final_solve_of_a_casual_run_finishes_it(world_and_client: Build) -> None:
+    world, client = world_and_client(scoring_mode=ScoringMode.casual)
+
+    assert _post(client, token_for(world)).status_code == 200
+
+    _refresh(world)
+    assert world.run.status is RunStatus.finished
+    assert _awards(world) == []
 
 
 def test_the_final_solve_through_the_route_finishes_the_run(world_and_client: Build) -> None:

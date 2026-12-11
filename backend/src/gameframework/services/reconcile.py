@@ -9,13 +9,19 @@ is back.
 There is one live sweep at a time, whatever the number of workers: the job's business key is
 the runner's idempotency handle.
 
-It makes three findings, and **enqueues**, for each, the job that corrects it. It writes no row of
+It makes its findings, and **enqueues**, for each, the job that corrects it. It writes no row of
 the domain and calls no command on the agent:
 
 (c) **A `created` run's leftover instances.** The desired state of a `created` run that no live
     `start` job owns is *no instance*. An instance whose management credential is stored may be
     deployed (data-model.md §3.15) — which is what a start job that ran out of attempts, or could
-    not reach the agent to clean up, leaves behind — so each is given a `remove_instance` job.
+    not reach the agent to clean up, leaves behind — so each is given a `remove_instance` job,
+    unless its latest one is dead: that is an operator's decision, and a new job every interval
+    would take it away.
+(e) **A `finished` run's leftover instances.** The desired state of a finished run is *no instance*
+    (api-surface.md §2.6, "The end of a run removes its instances"). One that still holds a stored
+    credential gets the run's `finish` job — which `finish_run` enqueued, and which may have ended
+    without removing it — unless the run's latest `finish` job is dead.
 (b) **A challenge left `provisioning` behind no live provision job.** The runner parks a job whose
     lease expired with its budget spent without running the handler, and a job can end `dead` for
     other reasons; the challenge stays `provisioning`. It is given a fresh `provision` job.
@@ -118,6 +124,7 @@ def ensure_scheduled(db: Session, *, now: datetime | None = None) -> Job | None:
 def handle(db: Session, job: Job, lease: Lease) -> None:
     settings = get_settings()
     _remove_what_a_created_run_left(db)
+    _finish_what_a_finished_run_left(db)
     _revive_provisions_without_a_job(db)
     _repair_teams_an_instance_lost(db, lease, settings)
     _observe_the_runtime(db, lease, settings)
@@ -143,8 +150,32 @@ def _keys_whose_latest_job_is_dead(db: Session, job_type: str) -> set[str]:
     return {key for key, state in db.execute(latest) if state is JobState.dead}
 
 
+def _finish_what_a_finished_run_left(db: Session) -> None:
+    """(e) A `finished` run's instance that still holds a stored credential may still be deployed
+    (data-model.md §3.15), and removing it is the run's `finish` job, which `finish_run` enqueued
+    and which may since have ended without doing it. A live job holds the key, so the enqueue
+    changes nothing; one that ended `dead` is an operator's decision (`POST /jobs/{id}/retry`) and
+    is not enqueued over."""
+    given_up = _keys_whose_latest_job_is_dead(db, jobs.FINISH_JOB_TYPE)
+    leftovers = db.execute(
+        select(EventRun.id)
+        .join(MinigameInstance, MinigameInstance.event_run_id == EventRun.id)
+        .where(
+            EventRun.status == RunStatus.finished,
+            MinigameInstance.management_token_encrypted.is_not(None),
+        )
+        .distinct()
+        .order_by(EventRun.id)
+    ).scalars()
+    for run_id in list(leftovers):
+        if str(run_id) in given_up:
+            continue
+        jobs.enqueue(db, jobs.FINISH_JOB_TYPE, str(run_id), {"run_id": str(run_id)})
+
+
 def _remove_what_a_created_run_left(db: Session) -> None:
     owned = _live_keys(db, jobs.START_JOB_TYPE)
+    given_up = _keys_whose_latest_job_is_dead(db, jobs.REMOVE_INSTANCE_JOB_TYPE)
     leftovers = db.execute(
         select(MinigameInstance)
         .join(EventRun, EventRun.id == MinigameInstance.event_run_id)
@@ -155,7 +186,7 @@ def _remove_what_a_created_run_left(db: Session) -> None:
         .order_by(MinigameInstance.id)
     ).scalars()
     for instance in leftovers:
-        if str(instance.event_run_id) in owned:
+        if str(instance.event_run_id) in owned or str(instance.id) in given_up:
             continue
         jobs.enqueue(
             db,

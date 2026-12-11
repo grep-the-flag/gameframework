@@ -53,6 +53,7 @@ from ..conftest import (
     make_companion_block,
     make_event_run,
     make_installed_artifact,
+    make_minigame_instance,
     make_minigame_manifest,
     make_participation,
     make_team,
@@ -483,6 +484,21 @@ def test_another_running_run_is_refused_by_the_job_before_step_1(
     job = env.run(scenario)
 
     _assert_refused_before_anything_happens(db_session, env, scenario, job)
+
+
+def test_a_previous_runs_instance_still_holding_a_credential_is_refused_by_the_job_before_step_1(
+    client: TestClient, db_session: Session, env: Env
+) -> None:
+    """The route refuses it `409 previous_run_not_removed`; a start that was enqueued before the
+    previous run finished, or a scheduled one, meets it here, as a named precondition."""
+    scenario = _scenario(client, db_session, env, Game("mini-web"))
+    old = make_event_run(db_session, status=RunStatus.finished)
+    make_minigame_instance(db_session, old, management_token_encrypted=b"stored")
+
+    job = env.run(scenario)
+
+    _assert_refused_before_anything_happens(db_session, env, scenario, job)
+    assert "previous run" in (job.last_error or "")
 
 
 def test_a_run_that_does_not_exist_is_a_named_error(db_session: Session, env: Env) -> None:

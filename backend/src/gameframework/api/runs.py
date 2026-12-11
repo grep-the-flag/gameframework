@@ -27,6 +27,7 @@ from gameframework.services.runs import (
     DefinitionNotPublishedError,
     InvalidTransitionError,
     PreflightNotCurrentError,
+    PreviousRunNotRemovedError,
     check_start_preconditions,
     create_run,
     finish_run,
@@ -186,6 +187,8 @@ def transition_route(
             raise ProblemError(409, "invalid_status_transition") from exc
         except ActiveRunExistsError as exc:
             raise ProblemError(409, "run_active") from exc
+        except PreviousRunNotRemovedError as exc:
+            raise ProblemError(409, "previous_run_not_removed") from exc
         except PreflightNotCurrentError as exc:
             raise ProblemError(409, "preflight_not_current") from exc
         job = jobs.enqueue(

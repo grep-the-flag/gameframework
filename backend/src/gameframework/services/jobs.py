@@ -71,12 +71,15 @@ TEARDOWN_JOB_TYPE: Final = "teardown"
 RECONCILE_JOB_TYPE: Final = "reconcile"
 REMOVE_INSTANCE_JOB_TYPE: Final = "remove_instance"
 START_INSTANCE_JOB_TYPE: Final = "start_instance"
+FINISH_JOB_TYPE: Final = "finish"
 
 MAX_ATTEMPTS: dict[str, int] = {
     # Eight attempts back off for 1+2+4+8+16+32+60 = 123 s: long enough to ride out an agent or
     # proxy container being recreated, and a 504'd operation still finishing. A retry is cheap
-    # because every step of the job is a no-op where it is already done.
+    # because every step of the job is a no-op where it is already done. `finish` is the same kind
+    # of work — it removes what `start` deployed — and has the same budget.
     START_JOB_TYPE: 8,
+    FINISH_JOB_TYPE: 8,
     # Five attempts back off for 1+2+4+8 = 15 s: the M3 findings' figure, sized so that a team
     # that cannot be provisioned is parked, and the operator alerted, soon after it started a
     # challenge. Every attempt is idempotent against the minigame (SDK contract §4.3).

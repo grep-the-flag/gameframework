@@ -7,10 +7,12 @@ jobs**; it never mutates from the sweep. Three findings, each with its own cases
 (a) a team the framework holds `active` that its instance no longer holds -> a corrective provision;
 (b) a challenge left `provisioning` behind no live provision job -> a corrective provision;
 (c) a `created` run with instances whose credentials are stored and no live start job -> the
-    removal of each, as a job of its own.
+    removal of each, as a job of its own, unless that removal already ended dead;
+(e) a `finished` run with an instance whose credential is still stored -> the run's `finish` job
+    (Task 13a), unless the latest one ended dead.
 
-None of the three reads the orchestrator agent: (a) asks the minigame's own instance-level status,
-and (b) and (c) are the database alone. The sweep is itself a recurring job on the runner.
+None of them reads the orchestrator agent: (a) asks the minigame's own instance-level status,
+and (b), (c) and (e) are the database alone. The sweep is itself a recurring job on the runner.
 """
 
 import logging
@@ -28,7 +30,7 @@ from gameframework.db.models.infrastructure import Job, JobState
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import RunStatus
 from gameframework.db.models.runtime import InstanceHealth, MinigameInstance
-from gameframework.services import jobs, reconcile
+from gameframework.services import finish_job, jobs, reconcile
 from gameframework.services.orchestrator import AgentError
 
 from .conftest import T0, World
@@ -56,6 +58,15 @@ def _enqueued(world: World, job_type: str) -> list[Job]:
     return list(
         world.db.execute(
             select(Job).where(Job.job_type == job_type, Job.state == JobState.pending)
+        ).scalars()
+    )
+
+
+def _all_jobs(world: World, job_type: str) -> list[JobState]:
+    """The state of every job of the type, in the order they were written."""
+    return list(
+        world.db.execute(
+            select(Job.state).where(Job.job_type == job_type).order_by(Job.created_at)
         ).scalars()
     )
 
@@ -372,6 +383,37 @@ def test_a_dead_start_job_owns_nothing(make_world: MakeWorld) -> None:
     assert len(_enqueued(world, jobs.REMOVE_INSTANCE_JOB_TYPE)) == 1
 
 
+def test_a_removal_that_ended_dead_is_not_enqueued_again(make_world: MakeWorld) -> None:
+    """`dead` is an operator's decision (data-model.md §3.24): a terminal row blocks nothing in the
+    business-key index, so without the guard the next sweep would write a new job every interval."""
+    world = make_world(run_status=RunStatus.created)
+    dead = jobs.enqueue(
+        world.db, jobs.REMOVE_INSTANCE_JOB_TYPE, str(world.instance.id), {"instance_id": "x"}
+    )
+    dead.state = JobState.dead
+    world.db.commit()
+
+    _sweep(world)
+
+    assert _enqueued(world, jobs.REMOVE_INSTANCE_JOB_TYPE) == []
+    assert _all_jobs(world, jobs.REMOVE_INSTANCE_JOB_TYPE) == [JobState.dead]
+
+
+def test_a_removal_that_succeeded_once_does_not_keep_the_instance_from_another(
+    make_world: MakeWorld,
+) -> None:
+    world = make_world(run_status=RunStatus.created)
+    done = jobs.enqueue(
+        world.db, jobs.REMOVE_INSTANCE_JOB_TYPE, str(world.instance.id), {"instance_id": "x"}
+    )
+    done.state = JobState.succeeded
+    world.db.commit()
+
+    _sweep(world)
+
+    assert len(_enqueued(world, jobs.REMOVE_INSTANCE_JOB_TYPE)) == 1
+
+
 def test_a_run_that_is_playing_keeps_its_instances(make_world: MakeWorld) -> None:
     world = make_world(run_status=RunStatus.running)
     assert world.instance.management_token_encrypted is not None
@@ -472,6 +514,85 @@ def test_a_removal_the_agent_cannot_make_is_retried_and_keeps_the_credential(
     assert world.held() == []
 
 
+# ======================================================== (e) a finished run's leftover instances
+
+
+def test_a_finished_run_with_an_instance_still_holding_a_credential_gets_its_finish_enqueued(
+    make_world: MakeWorld,
+) -> None:
+    world = make_world(run_status=RunStatus.finished)
+    world.deploy()
+    world.agent.calls.clear()
+    before = _snapshot(world)
+
+    _sweep(world)
+
+    [finish] = _enqueued(world, jobs.FINISH_JOB_TYPE)
+    assert finish.business_key == str(world.run.id)
+    assert finish.payload == {"run_id": str(world.run.id)}
+    assert _snapshot(world) == before  # the sweep removes nothing itself
+    assert world.agent.calls == []  # and asks the agent nothing for this finding
+
+
+def test_a_finished_run_whose_instances_hold_no_credential_has_nothing_left(
+    make_world: MakeWorld,
+) -> None:
+    world = make_world(run_status=RunStatus.finished, instance_deployed=False)
+
+    _sweep(world)
+
+    assert _enqueued(world, jobs.FINISH_JOB_TYPE) == []
+
+
+@pytest.mark.parametrize("live", [JobState.pending, JobState.leased])
+def test_a_live_finish_job_owns_the_runs_instances(make_world: MakeWorld, live: JobState) -> None:
+    world = make_world(run_status=RunStatus.finished)
+    finish = jobs.enqueue(world.db, jobs.FINISH_JOB_TYPE, str(world.run.id), {})
+    finish.state = live
+    world.db.commit()
+
+    _sweep(world)
+
+    assert _all_jobs(world, jobs.FINISH_JOB_TYPE) == [live]  # nothing written beside it
+
+
+def test_a_finish_job_that_ended_dead_is_not_enqueued_again(make_world: MakeWorld) -> None:
+    """`dead` is an operator's decision (data-model.md §3.24; `POST /jobs/{id}/retry`): a sweep
+    that wrote a new job every interval would take it away."""
+    world = make_world(run_status=RunStatus.finished)
+    finish = jobs.enqueue(world.db, jobs.FINISH_JOB_TYPE, str(world.run.id), {})
+    finish.state = JobState.dead
+    world.db.commit()
+
+    _sweep(world)
+
+    assert _all_jobs(world, jobs.FINISH_JOB_TYPE) == [JobState.dead]
+
+
+def test_a_finish_job_that_succeeded_does_not_keep_the_run_from_another(
+    make_world: MakeWorld,
+) -> None:
+    """An instance that holds a credential again — redeployed, say — is work the first job did
+    not do."""
+    world = make_world(run_status=RunStatus.finished)
+    finish = jobs.enqueue(world.db, jobs.FINISH_JOB_TYPE, str(world.run.id), {})
+    finish.state = JobState.succeeded
+    world.db.commit()
+
+    _sweep(world)
+
+    assert len(_enqueued(world, jobs.FINISH_JOB_TYPE)) == 1
+
+
+@pytest.mark.parametrize("status", [RunStatus.created, RunStatus.running, RunStatus.paused])
+def test_only_a_finished_run_gets_a_finish_job(make_world: MakeWorld, status: RunStatus) -> None:
+    world = make_world(run_status=status)
+
+    _sweep(world)
+
+    assert _all_jobs(world, jobs.FINISH_JOB_TYPE) == []
+
+
 # ======================================================== the sweep is a recurring job
 
 
@@ -554,6 +675,7 @@ def test_the_worker_loop_keeps_a_sweep_scheduled(make_world: MakeWorld) -> None:
 def test_the_production_worker_runs_the_sweep_and_the_jobs_it_enqueues() -> None:
     handlers = worker.production_handlers()
 
+    assert handlers[jobs.FINISH_JOB_TYPE] is finish_job.handle
     assert handlers[jobs.RECONCILE_JOB_TYPE] is reconcile.handle
     assert handlers[jobs.REMOVE_INSTANCE_JOB_TYPE] is reconcile.remove_instance_handle
     assert handlers[jobs.TEARDOWN_JOB_TYPE] is not None

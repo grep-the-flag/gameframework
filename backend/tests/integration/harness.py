@@ -956,8 +956,8 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
 """
 
 # Run inside the backend container as `python - <config as JSON>`: the administrator logs in and
-# sends `start`, through the real route, and the answer is printed. The job it enqueues is the
-# worker container's to run.
+# sends `action` (`start` unless the config names another), through the real route, and the answer
+# is printed. The job it enqueues is the worker container's to run.
 START_RUN = """\
 import json, sys
 
@@ -974,7 +974,9 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
     credentials = {"username": config["username"], "password": config["password"]}
     login = post("/auth/login", json=credentials)
     assert login.status_code == 200, login.text
-    answer = post(f"/runs/{config['run_id']}/transition", json={"action": "start"})
+    answer = post(
+        f"/runs/{config['run_id']}/transition", json={"action": config.get("action", "start")}
+    )
     print(json.dumps({"status": answer.status_code, "body": answer.json()}))
 """
 
@@ -1107,10 +1109,15 @@ def prepare_run(
     return json.loads(in_backend(stack, SETUP_RUN, config))
 
 
+def transition_through_route(stack: Stack, prepared: dict[str, Any], action: str) -> dict[str, Any]:
+    """`POST /runs/{id}/transition` `action` through the real route: the status and the body."""
+    config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "action": action, **prepared})
+    return json.loads(in_backend(stack, START_RUN, config))
+
+
 def start_through_route(stack: Stack, prepared: dict[str, Any]) -> dict[str, Any]:
     """`POST /runs/{id}/transition` `start` through the real route: the status and the body."""
-    config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], **prepared})
-    return json.loads(in_backend(stack, START_RUN, config))
+    return transition_through_route(stack, prepared, "start")
 
 
 # --- Task 10 Step 4: watching a start from outside --------------------------------------------

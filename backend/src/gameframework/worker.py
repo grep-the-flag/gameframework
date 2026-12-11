@@ -30,7 +30,7 @@ from types import FrameType
 from sqlalchemy.orm import Session
 
 from gameframework.db.session import get_engine
-from gameframework.services import jobs, provisioning, reconcile, start_job
+from gameframework.services import finish_job, jobs, provisioning, reconcile, start_job
 
 _logger = logging.getLogger(__name__)
 
@@ -59,6 +59,7 @@ def production_handlers() -> dict[str, jobs.Handler]:
         jobs.RECONCILE_JOB_TYPE: reconcile.handle,
         jobs.REMOVE_INSTANCE_JOB_TYPE: reconcile.remove_instance_handle,
         jobs.START_INSTANCE_JOB_TYPE: reconcile.start_instance_handle,
+        jobs.FINISH_JOB_TYPE: finish_job.handle,
     }
 
 

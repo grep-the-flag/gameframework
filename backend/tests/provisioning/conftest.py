@@ -38,7 +38,7 @@ from gameframework.db.models.infrastructure import Job
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState, VaultEntry
 from gameframework.db.models.runs import EventParticipation, EventRun, RunStatus, Team
 from gameframework.db.models.runtime import MinigameInstance, SolveMode
-from gameframework.services import jobs, provisioning, reconcile
+from gameframework.services import finish_job, jobs, provisioning, reconcile
 from gameframework.services.orchestrator_models import (
     Container,
     Credentials,
@@ -392,6 +392,9 @@ def make_world(
         executor.register(jobs.RECONCILE_JOB_TYPE, reconcile.handle)
         executor.register(jobs.REMOVE_INSTANCE_JOB_TYPE, reconcile.remove_instance_handle)
         executor.register(jobs.START_INSTANCE_JOB_TYPE, reconcile.start_instance_handle)
+        monkeypatch.setattr(finish_job, "get_settings", lambda: settings)
+        monkeypatch.setattr(finish_job, "orchestrator_from_settings", agent_for)
+        executor.register(jobs.FINISH_JOB_TYPE, finish_job.handle)
         monkeypatch.setattr(provisioning, "get_settings", lambda: settings)
         monkeypatch.setattr(provisioning, "open_client", game.client)
         monkeypatch.setattr(provisioning, "POLL_SECONDS", 0.001)

@@ -234,7 +234,7 @@ def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUI
 
 
 def _audit_run(
-    db: Session, run: EventRun, actor_user_id: UUID, action: str, *, commit: bool = True
+    db: Session, run: EventRun, actor_user_id: UUID | None, action: str, *, commit: bool = True
 ) -> None:
     """The `write_audit`/status-change ordering that lands both in one
     transaction: it is called last, after every column mutation, so its
@@ -290,7 +290,9 @@ def resume_run(db: Session, run: EventRun, actor_user_id: UUID) -> None:
     _audit_run(db, run, actor_user_id, "event_run_resumed")
 
 
-def finish_run(db: Session, run: EventRun, actor_user_id: UUID) -> None:
+def finish_run(
+    db: Session, run: EventRun, actor_user_id: UUID | None, *, commit: bool = True
+) -> None:
     """`POST /runs/{id}/transition` `finish` (api-surface.md §2.6): legal
     from `running` or `paused` — always available in either, never
     conditioned on how the run got there. Clears `paused_at` (data-model.md
@@ -300,6 +302,10 @@ def finish_run(db: Session, run: EventRun, actor_user_id: UUID) -> None:
     maximum-retention extension. `datetime.now(UTC)` is read once into
     `now` and every derived column is built from that one value, so the
     three columns cannot observe three different instants.
+
+    `actor_user_id` is `None` for the automatic finish of the final solve (data-model.md §6): no
+    human finished the run, and the audit row says so by naming no one. That caller owns the
+    transaction and passes `commit=False`, so the transition lives or dies with the solve.
     """
     if run.status not in (RunStatus.running, RunStatus.paused):
         raise InvalidTransitionError()
@@ -310,7 +316,7 @@ def finish_run(db: Session, run: EventRun, actor_user_id: UUID) -> None:
     run.finished_at = now
     run.grace_deadline_at = grace_deadline_at
     run.hard_deadline_at = grace_deadline_at + timedelta(days=_HARD_DEADLINE_EXTRA_DAYS)
-    _audit_run(db, run, actor_user_id, "event_run_finished")
+    _audit_run(db, run, actor_user_id, "event_run_finished", commit=commit)
 
 
 def patch_run(db: Session, run: EventRun, actor_user_id: UUID, fields: dict[str, object]) -> None:

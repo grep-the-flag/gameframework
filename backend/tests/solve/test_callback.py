@@ -1,6 +1,6 @@
 """M3-Task-Plan.md Task 13 Step 2, verifying: checks 1 to 3 of api-surface.md §2.9's ordered list
-(the token and its binding, the solve mode, the attempt). Checks 4 to 7 and the `401` rendering
-are Step 3's; here the verifier raises and the route will map.
+(the token and its binding, the solve mode, the attempt). Here the verifier raises; checks 4 to 7
+and the `401` and `409` renderings are `test_callback_route.py`'s.
 
 Every token in this module is signed by the test itself, from the rows and the key file, never by
 the code under test — except the one test that takes what provision hands over and verifies it.

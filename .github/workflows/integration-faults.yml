@@ -1,0 +1,33 @@
+name: integration-faults
+
+# The worker-kill fault tests of H4 (`-m "integration and fault"`, backend/tests/integration/
+# test_start_job_faults.py): a killed `start` job resumes only when its renewed lease lapses, after
+# the deploy's bound — minutes per case, by design. They left the required `integration` check in
+# ci.yml, which runs every other integration test on every pull request. This workflow never runs on
+# pull_request, and it is not a required check: a failure here is a broken develop, fixed first.
+#
+# Scheduled runs use the default branch's workflow file and check out its head; the default branch
+# is develop, so the nightly run needs no explicit ref.
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+  schedule:
+    # 01:37 UTC — an odd minute, outside 06:00-09:00 UTC when scheduled runs queue up.
+    - cron: "37 1 * * *"
+
+jobs:
+  integration-faults:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: docker version
+      - run: docker compose version
+      - run: uv sync
+      - run: uv run pytest -m "integration and fault" --no-cov

@@ -67,8 +67,9 @@ jobs:
   # daemon, the fixture images built and pushed to a local registry and preloaded through the
   # agent by digest, and asserted running (backend/tests/integration/); and the live tests of the
   # callback ingress and the edge proxy (backend/tests/stack/). Everything under the `integration`
-  # marker, which backend-test deselects. Coverage is backend-test's gate: these tests drive
-  # containers, not the package in-process.
+  # marker, which backend-test deselects, but the worker-kill tests under `fault`, which run in
+  # integration-faults.yml. Coverage is backend-test's gate: these tests drive containers, not the
+  # package in-process.
   integration:
     runs-on: ubuntu-latest
     defaults:
@@ -82,7 +83,7 @@ jobs:
       - run: docker version
       - run: docker compose version
       - run: uv sync
-      - run: uv run pytest -m integration --no-cov
+      - run: uv run pytest -m "integration and not fault" --no-cov
 
   # The owned Traefik plugin (ADR-0008; M3-Task-Plan.md Task 7): standard library only, formatted,
   # vetted and tested in the toolchain stage of deploy/traefik-plugin/Dockerfile — the Go release

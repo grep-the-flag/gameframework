@@ -240,11 +240,14 @@ class World:
         )
 
     def jobs(self, where: str) -> list[dict[str, Any]]:
+        """The jobs of this world's run that match `where`. The stack and its database outlive the
+        module, so a job another module's run left behind must not be counted."""
         listed = sql(
             self.stack,
             "select coalesce(json_agg(json_build_object('type', job_type, 'state', state, "
             "'attempts', attempts, 'error', last_error, 'payload', payload) "
-            f"order by created_at), '[]') from job where {where}",
+            f"order by created_at), '[]') from job "
+            f"where payload->>'event_run_id' = '{self.run}' and ({where})",
         )
         found: list[dict[str, Any]] = json.loads(listed)
         return found

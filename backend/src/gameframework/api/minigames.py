@@ -54,9 +54,13 @@ class ContainerOut(BaseModel):
 
 
 class PortOut(BaseModel):
+    """One mapping. A released row stays listed, with the instant it was released: the record of
+    what the players used once the port went back to the pool (data-model.md §3.16)."""
+
     container_port: int
     host_port: int
     source: PortSource
+    released_at: datetime | None
 
 
 class ResourcesOut(BaseModel):
@@ -168,7 +172,7 @@ def _row(
         )
     ports = db.execute(
         select(MinigamePort)
-        .where(MinigamePort.minigame_instance_id == instance.id, MinigamePort.released_at.is_(None))
+        .where(MinigamePort.minigame_instance_id == instance.id)
         .order_by(MinigamePort.container_port)
     ).scalars()
     teams = db.execute(
@@ -188,7 +192,12 @@ def _row(
         last_health_at=instance.last_health_at,
         containers=containers,
         ports=[
-            PortOut(container_port=p.container_port, host_port=p.host_port, source=p.source)
+            PortOut(
+                container_port=p.container_port,
+                host_port=p.host_port,
+                source=p.source,
+                released_at=p.released_at,
+            )
             for p in ports
         ],
         resources=resources,

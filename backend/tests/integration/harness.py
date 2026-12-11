@@ -956,8 +956,8 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
 """
 
 # Run inside the backend container as `python - <config as JSON>`: the administrator logs in and
-# sends `start`, through the real route, and the answer is printed. The job it enqueues is the
-# worker container's to run.
+# sends `action` (`start` unless the config names another), through the real route, and the answer
+# is printed. The job it enqueues is the worker container's to run.
 START_RUN = """\
 import json, sys
 
@@ -974,7 +974,9 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
     credentials = {"username": config["username"], "password": config["password"]}
     login = post("/auth/login", json=credentials)
     assert login.status_code == 200, login.text
-    answer = post(f"/runs/{config['run_id']}/transition", json={"action": "start"})
+    answer = post(
+        f"/runs/{config['run_id']}/transition", json={"action": config.get("action", "start")}
+    )
     print(json.dumps({"status": answer.status_code, "body": answer.json()}))
 """
 
@@ -1107,10 +1109,15 @@ def prepare_run(
     return json.loads(in_backend(stack, SETUP_RUN, config))
 
 
+def transition_through_route(stack: Stack, prepared: dict[str, Any], action: str) -> dict[str, Any]:
+    """`POST /runs/{id}/transition` `action` through the real route: the status and the body."""
+    config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "action": action, **prepared})
+    return json.loads(in_backend(stack, START_RUN, config))
+
+
 def start_through_route(stack: Stack, prepared: dict[str, Any]) -> dict[str, Any]:
     """`POST /runs/{id}/transition` `start` through the real route: the status and the body."""
-    config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], **prepared})
-    return json.loads(in_backend(stack, START_RUN, config))
+    return transition_through_route(stack, prepared, "start")
 
 
 # --- Task 10 Step 4: watching a start from outside --------------------------------------------
@@ -1157,10 +1164,21 @@ def managed(*kind: str) -> list[str]:
 def remove_every_instance(stack: Stack) -> None:
     """Every instance the agent holds, removed through the agent: a test's own clean-up, so the
     next one starts on a stack that carries no instance (the agent refuses a changed entrypoint
-    set while one exists)."""
+    set while one exists).
+
+    It clears what the framework clears once a removal succeeded — the stored credentials and the
+    handles (data-model.md §3.15) — because the next `start` is refused while an instance of
+    another run still holds a credential, and a test that flips a run to `finished` with SQL has
+    run no `finish` job to do it."""
     for instance_id in sorted({*managed("container"), *managed("network")}):
         status, answer = stack.command("remove_instance", {"instance_id": instance_id})
         assert status == 200, answer
+    sql(
+        stack,
+        "update minigame_instance set management_token_encrypted = null, "
+        "peer_token_encrypted = null, container_ref = null, companion_container_ref = null, "
+        "health = 'unknown', last_health_at = null",
+    )
 
 
 # Run inside the backend container as `python - <run id>`: the credentials the database holds for

@@ -455,8 +455,9 @@ def _park(db: Session, lease: Lease, context: _Context, reason: str) -> None:
 
 def teardown(db: Session, job: Job, lease: Lease) -> None:
     """The `teardown` job: `POST /internal/teardown` for the job's team. A run that is neither
-    `running` nor `paused` has no instance left to ask (SDK contract §4.1: the framework removes the
-    containers itself at the end of the run)."""
+    `running` nor `paused` has no instance left to ask: at the end of the run the framework removes
+    the containers itself and calls no `/internal/teardown` first (SDK contract §4.1, "Event end is
+    not a contract call"; the `finish` job, `services/finish_job.py`)."""
     context = _load(db, job)
     if context.run.status not in _PLAYING:
         return

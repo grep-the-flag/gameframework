@@ -28,9 +28,10 @@ from sqlalchemy.orm import Session
 from gameframework.config import get_settings
 from gameframework.db.models.authoring import Challenge, ScoringMode
 from gameframework.db.models.feedback import AuditLog
+from gameframework.db.models.infrastructure import Job
 from gameframework.db.models.play import ScoreEntry, TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
-from gameframework.services import solve
+from gameframework.services import jobs, solve
 from gameframework.services.solve import SolveOutcome, solve_challenge
 
 from ..conftest import (
@@ -117,7 +118,11 @@ def test_two_racing_final_solves_finish_the_run_exactly_once_and_the_run_is_fini
             .where(TeamChallenge.state != TeamChallengeState.solved)
         )
         awards = check.scalar(select(func.count()).select_from(ScoreEntry))
+        finish_jobs = check.scalar(
+            select(func.count()).select_from(Job).where(Job.job_type == jobs.FINISH_JOB_TYPE)
+        )
     assert finishes == 1
+    assert finish_jobs == 1  # one finish, one job: the second final solve finds the run finished
     assert status is RunStatus.finished
     assert unsolved == 0
     assert awards == 2

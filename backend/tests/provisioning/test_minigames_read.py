@@ -88,13 +88,35 @@ def test_one_row_per_instance_with_what_the_operator_needs(
         {"role": "main", "handle": f"gf-{world.instance.id.hex}-main", "state": "running"}
     ]
     assert row["ports"] == [
-        {"container_port": 22, "host_port": 24022, "source": "allocated"},
-        {"container_port": 2222, "host_port": 24023, "source": "override"},
+        {"container_port": 22, "host_port": 24022, "source": "allocated", "released_at": None},
+        {"container_port": 2222, "host_port": 24023, "source": "override", "released_at": None},
     ]
     assert row["resources"] == {
         "main": {"cpu": "0.5", "memory": "512M", "pids": 256},
         "companion": None,
     }
+
+
+def test_a_released_port_is_still_listed_with_the_instant_it_was_released(
+    client: TestClient, make_world: MakeWorld, agent_of: Callable[[World], None]
+) -> None:
+    """data-model.md §3.16: the row survives the release as the record of the mapping the players
+    used, and `GET /minigames` keeps listing it, with its `released_at`."""
+    world = make_world(run_status=RunStatus.finished)
+    released = datetime(2030, 1, 1, 12, tzinfo=UTC)
+    make_minigame_port(
+        world.db, world.instance, container_port=22, host_port=24022, released_at=released
+    )
+    make_minigame_port(world.db, world.instance, container_port=2222, host_port=24023)
+    agent_of(world)
+    login(client, world.db, Role.admin)
+
+    [row] = _read(client)["items"]
+
+    [released_row, live_row] = row["ports"]
+    assert released_row["host_port"] == 24022
+    assert datetime.fromisoformat(released_row["released_at"]) == released
+    assert (live_row["host_port"], live_row["released_at"]) == (24023, None)
 
 
 def test_a_two_container_instance_names_both_and_the_state_of_each(

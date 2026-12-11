@@ -33,11 +33,15 @@ from gameframework.services import jobs, solve
 from gameframework.services.ledger import leaderboard
 from gameframework.services.solve import SolveOutcome, solve_challenge
 
-from ..conftest import make_challenge, make_team_challenge
+from ..conftest import make_challenge, make_minigame_port, make_team_challenge
 from ..provisioning.conftest import World
 from .conftest import MakeSolveWorld, add_dependent, add_team
 
 State = TeamChallengeState
+
+
+def _finish_jobs(world: World) -> list[Job]:
+    return list(world.db.execute(select(Job).where(Job.job_type == jobs.FINISH_JOB_TYPE)).scalars())
 
 
 def _entries(world: World) -> list[ScoreEntry]:
@@ -409,6 +413,7 @@ def test_everything_a_solve_writes_is_in_the_one_commit_it_makes(
     award, the audit row, the outbox row, the teardown job and the finished run together, and is
     the only one. `append_entry` that committed would be a second, carrying less."""
     world = make_solve_world()
+    port = make_minigame_port(world.db, world.instance, container_port=22, host_port=24022)
     real_commit = world.db.commit
     carried: list[dict[str, int]] = []
 
@@ -427,6 +432,8 @@ def test_everything_a_solve_writes_is_in_the_one_commit_it_makes(
                 "outbox": len(_outbox(world)),
                 "teardowns": len(_teardowns(world)),
                 "finished": len(_audits(world, "event_run_finished")),
+                "released": int(port.released_at is not None),
+                "finish_jobs": len(_finish_jobs(world)),
             }
         )
         real_commit()
@@ -436,7 +443,16 @@ def test_everything_a_solve_writes_is_in_the_one_commit_it_makes(
     _solve(world)
 
     assert carried == [
-        {"solved": 1, "awards": 1, "audits": 1, "outbox": 1, "teardowns": 1, "finished": 1}
+        {
+            "solved": 1,
+            "awards": 1,
+            "audits": 1,
+            "outbox": 1,
+            "teardowns": 1,
+            "finished": 1,
+            "released": 1,
+            "finish_jobs": 1,
+        }
     ]
 
 
@@ -660,6 +676,39 @@ def test_a_final_solve_after_the_other_teams_solved_finishes_the_run(
 
     world.db.refresh(world.run)
     assert world.run.status is RunStatus.finished
+
+
+def test_the_final_solve_frees_the_runs_ports_and_enqueues_the_job_that_removes_its_instances(
+    make_solve_world: MakeSolveWorld,
+) -> None:
+    """The third way to `finished` goes through the same transition as the admin's `finish`
+    (api-surface.md §2.6, "The end of a run removes its instances")."""
+    world = make_solve_world()
+    port = make_minigame_port(world.db, world.instance, container_port=22, host_port=24022)
+
+    _solve(world)
+
+    world.db.refresh(world.run)
+    world.db.refresh(port)
+    assert world.run.status is RunStatus.finished
+    assert port.released_at == world.run.finished_at
+    [finish] = _finish_jobs(world)
+    assert finish.business_key == str(world.run.id)
+    assert finish.payload == {"run_id": str(world.run.id)}
+
+
+def test_a_solve_that_leaves_the_run_open_frees_no_port_and_enqueues_no_finish(
+    make_solve_world: MakeSolveWorld,
+) -> None:
+    world = make_solve_world()
+    port = make_minigame_port(world.db, world.instance, container_port=22, host_port=24022)
+    add_team(world)  # keeps the run open
+
+    _solve(world)
+
+    world.db.refresh(port)
+    assert port.released_at is None
+    assert _finish_jobs(world) == []
 
 
 def test_a_solve_does_not_finish_a_run_that_is_not_playing(

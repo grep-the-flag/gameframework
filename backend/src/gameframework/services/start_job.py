@@ -101,6 +101,7 @@ from gameframework.services.preflight import (
 from gameframework.services.runs import (
     ActiveRunExistsError,
     PreflightNotCurrentError,
+    PreviousRunNotRemovedError,
     check_start_preconditions,
     start_run,
 )
@@ -216,6 +217,11 @@ def _precondition_errors(run: EventRun) -> Generator[None]:
         raise StartPreconditionError(f"run {run.id} is {run.status.value}, not created") from None
     except ActiveRunExistsError:
         raise StartPreconditionError("another run is running or paused") from None
+    except PreviousRunNotRemovedError:
+        raise StartPreconditionError(
+            "the instances of a previous run are not removed yet: its finish job has not "
+            "cleared their credentials"
+        ) from None
     except PreflightNotCurrentError:
         raise StartPreconditionError(f"the preflight of run {run.id} is not current") from None
 

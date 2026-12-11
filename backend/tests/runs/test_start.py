@@ -12,23 +12,28 @@ rather than an import error.
 
 import uuid
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from gameframework.config import get_settings
 from gameframework.db.models.authoring import Challenge
 from gameframework.db.models.feedback import AuditLog
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.infrastructure import Job, JobState
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
+from gameframework.db.models.runtime import MinigameInstance
 from gameframework.services import jobs
 from gameframework.services.passwords import hash_password
+from gameframework.services.runs import check_start_preconditions
 
 from ..conftest import (
     StartJobs,
     make_event_run,
     make_installed_artifact,
+    make_minigame_instance,
     make_minigame_manifest,
     make_participation,
     make_team,
@@ -255,6 +260,66 @@ def test_start_refused_against_second_concurrent_run(
 
     assert response.status_code == 409
     assert response.json()["code"] == "run_active"
+
+
+@pytest.mark.parametrize("previous", [RunStatus.finished, RunStatus.created])
+def test_start_refused_while_another_runs_instance_still_holds_a_credential(
+    client: TestClient, db_session: Session, start_jobs: StartJobs, previous: RunStatus
+) -> None:
+    """The ports are free the moment a run finishes; the instances are not until its `finish` job
+    has removed them, and the agent would refuse the new entrypoints while they are held. A stored
+    credential is the framework's record that an instance may be deployed (data-model.md §3.15)."""
+    _login_as_admin(client, db_session)
+    run_body, _run_row, _teams = _setup_preflighted_run(client, db_session)
+    old = make_event_run(db_session, status=previous)
+    make_minigame_instance(db_session, old, management_token_encrypted=b"stored")
+
+    response = start_jobs.start(client, str(run_body["id"]))
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "previous_run_not_removed"
+    enqueued = db_session.execute(select(Job).where(Job.job_type == jobs.START_JOB_TYPE)).first()
+    assert enqueued is None
+
+
+def test_start_allowed_once_the_other_runs_credential_is_cleared(
+    client: TestClient, db_session: Session, start_jobs: StartJobs
+) -> None:
+    _login_as_admin(client, db_session)
+    run_body, run_row, _teams = _setup_preflighted_run(client, db_session)
+    old = make_event_run(db_session, status=RunStatus.finished)
+    leftover = make_minigame_instance(db_session, old, management_token_encrypted=b"stored")
+    assert start_jobs.start(client, str(run_body["id"])).status_code == 409  # it was refused
+
+    leftover.management_token_encrypted = None
+    db_session.commit()
+    response = start_jobs.start(client, str(run_body["id"]))
+
+    assert response.status_code == 202, response.text
+    db_session.refresh(run_row)
+    assert run_row.status == RunStatus.running
+
+
+def test_a_runs_own_instances_never_count_against_its_start(
+    client: TestClient, db_session: Session
+) -> None:
+    """A start job that ran out of attempts leaves its own instances holding credentials; the
+    resumed or retried start must not be refused by what it left itself."""
+    _login_as_admin(client, db_session)
+    _run_body, run_row, _teams = _setup_preflighted_run(client, db_session)
+    own = (
+        db_session.execute(
+            select(MinigameInstance).where(MinigameInstance.event_run_id == run_row.id)
+        )
+        .scalars()
+        .all()
+    )
+    assert own  # the preflight materialized them
+    for instance in own:
+        instance.management_token_encrypted = b"stored"
+    db_session.commit()
+
+    check_start_preconditions(db_session, run_row, get_settings())  # does not raise
 
 
 def test_start_on_unknown_run_is_404(

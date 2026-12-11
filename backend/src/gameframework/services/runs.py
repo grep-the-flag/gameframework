@@ -8,7 +8,7 @@ Task 14; data-model.md §3.9, §2.17).
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from gameframework.config import Settings
@@ -22,6 +22,8 @@ from gameframework.db.models.feedback import AuditScope
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventParticipation, EventRun, ExportState, RunStatus, Team
+from gameframework.db.models.runtime import MinigameInstance, MinigamePort
+from gameframework.services import jobs
 from gameframework.services.audit import write_audit
 from gameframework.services.preflight import RunNotCreatedError, compute_config_hash
 
@@ -79,6 +81,13 @@ class ActiveRunExistsError(Exception):
     the caller's action, and the remedy for either is identical — end the
     active run first.
     """
+
+
+class PreviousRunNotRemovedError(Exception):
+    """`start` (api-surface.md §2.6, "The end of a run removes its instances"): an instance of
+    another run still holds a stored credential, so the agent may still hold it, and the new run's
+    entrypoint set could not be applied. Answered as `previous_run_not_removed`: the ports are free
+    at once, the instances are not, and the remedy is to wait for — or retry — the `finish` job."""
 
 
 class PreflightNotCurrentError(Exception):
@@ -168,6 +177,26 @@ def check_start_preconditions(db: Session, run: EventRun, settings: Settings) ->
     )
     if active_exists:
         raise ActiveRunExistsError()
+
+    # A stored credential is the framework's record that an instance may be deployed (data-model.md
+    # §3.15), and the agent refuses a changed entrypoint set while it holds any instance (contract
+    # §5.6). The run's own instances never count: a start that ran out of attempts leaves them
+    # holding credentials, and its retry must not be refused by what it left itself.
+    previous_not_removed = (
+        db.execute(
+            select(MinigameInstance.id)
+            .where(
+                MinigameInstance.event_run_id != run.id,
+                MinigameInstance.management_token_encrypted.is_not(None),
+            )
+            .limit(1)
+        )
+        .scalars()
+        .first()
+        is not None
+    )
+    if previous_not_removed:
+        raise PreviousRunNotRemovedError()
 
     current_hash = compute_config_hash(db, run, settings)
     if run.preflight_passed_at is None or run.preflight_config_hash != current_hash:
@@ -303,6 +332,12 @@ def finish_run(
     `now` and every derived column is built from that one value, so the
     three columns cannot observe three different instants.
 
+    **The end of a run frees its ports and enqueues the removal of its instances** (api-surface.md
+    §2.6; data-model.md §3.16), in this same transaction and for every way a run gets here — the
+    admin's `finish`, the final solve and, in M5, the scheduled end, which all call this function:
+    the run's unreleased `minigame_port` rows get `released_at = finished_at`, and one `finish` job,
+    keyed by the run, is enqueued for `services/finish_job.py`.
+
     `actor_user_id` is `None` for the automatic finish of the final solve (data-model.md §6): no
     human finished the run, and the audit row says so by naming no one. That caller owns the
     transaction and passes `commit=False`, so the transition lives or dies with the solve.
@@ -316,7 +351,26 @@ def finish_run(
     run.finished_at = now
     run.grace_deadline_at = grace_deadline_at
     run.hard_deadline_at = grace_deadline_at + timedelta(days=_HARD_DEADLINE_EXTRA_DAYS)
+    _release_ports(db, run, now)
+    jobs.enqueue(db, jobs.FINISH_JOB_TYPE, str(run.id), {"run_id": str(run.id)})
     _audit_run(db, run, actor_user_id, "event_run_finished", commit=commit)
+
+
+def _release_ports(db: Session, run: EventRun, released_at: datetime) -> None:
+    """data-model.md §3.16: the run's host ports return to the pool in the finishing transaction,
+    at the instant the run finished. Only this run's unreleased rows: another run's mapping is not
+    this one's to free, and a row released earlier keeps the instant it was released at."""
+    db.execute(
+        update(MinigamePort)
+        .where(
+            MinigamePort.released_at.is_(None),
+            MinigamePort.minigame_instance_id.in_(
+                select(MinigameInstance.id).where(MinigameInstance.event_run_id == run.id)
+            ),
+        )
+        .values(released_at=released_at),
+        execution_options={"synchronize_session": "fetch"},
+    )
 
 
 def patch_run(db: Session, run: EventRun, actor_user_id: UUID, fields: dict[str, object]) -> None:

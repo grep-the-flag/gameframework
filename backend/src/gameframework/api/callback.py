@@ -60,7 +60,7 @@ class SolvedOut(BaseModel):
     state: Literal["solved"]
 
 
-def _admit(run: EventRun, row: TeamChallenge) -> None:
+def admit(run: EventRun, row: TeamChallenge) -> None:
     """Checks 5 and 6 as answers. Called before the locks by the route and after them by the
     solve, with the run and the row as each found them."""
     try:
@@ -90,6 +90,6 @@ def callback_solved(
 
     if verified.row.state is TeamChallengeState.solved:
         return SolvedOut(state="solved")
-    _admit(verified.run, verified.row)
-    solve_challenge(db, verified.run, verified.team, verified.challenge, admit=_admit)
+    admit(verified.run, verified.row)
+    solve_challenge(db, verified.run, verified.team, verified.challenge, admit=admit)
     return SolvedOut(state="solved")

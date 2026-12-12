@@ -57,6 +57,10 @@ class TeamChallenge(Base):
     # The team's current attempt at the challenge (§3.12): drawn with `started_at` when the
     # challenge is started, carried as the callback token's `jti`.
     callback_jti: Mapped[uuid.UUID | None]
+    # The current 60 s window of flag submissions for this team and challenge, and what it has
+    # counted (§3.12; api-surface.md §2.7, the flag route's step 5). Not a history.
+    flag_window_started_at: Mapped[datetime | None]
+    flag_window_attempts: Mapped[int] = mapped_column(default=0, server_default=text("0"))
 
 
 class VaultEntry(Base):

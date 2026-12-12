@@ -1,6 +1,6 @@
 """The solve transaction (M3-Task-Plan.md Task 13; data-model.md §3.12–§3.14, §6; api-surface.md
 §2.6, §2.7, §2.9): the one unit of work every route to a solve shares — a minigame's callback
-today, a submitted flag and a gameadmin's force-solve in the tasks that follow.
+and a submitted flag (`api/challenges.py`), with a gameadmin's force-solve to follow in M5.
 
 **Locks.** Every solve locks the run's row first and the team's row second, always in that order,
 and reads the run's status and every other team's rows only afterwards (data-model.md §6). The

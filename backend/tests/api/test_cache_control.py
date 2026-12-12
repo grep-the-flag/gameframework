@@ -81,9 +81,12 @@ def test_the_loot_response_carries_no_store(client: TestClient, db_session: Sess
     assert response.headers["cache-control"] == NO_STORE
 
 
+@pytest.mark.usefixtures("client")
 def test_an_unhandled_exception_carries_no_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Answered by Starlette's outermost `ServerErrorMiddleware`, outside every middleware this
-    application adds, so the header has to be on that response by its own means."""
+    application adds, so the header has to be on that response by its own means. The shared
+    `client` fixture is requested for what it installs, the database override the lifespan of the
+    client built here runs under; that client is its own only because it must not re-raise."""
 
     def raising(_name: str) -> str:
         raise RuntimeError("boom")

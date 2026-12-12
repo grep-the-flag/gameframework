@@ -19,9 +19,7 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        "team_challenge", sa.Column("flag_window_started_at", sa.DateTime(timezone=True))
-    )
+    op.add_column("team_challenge", sa.Column("flag_window_started_at", sa.DateTime(timezone=True)))
     op.add_column(
         "team_challenge",
         sa.Column("flag_window_attempts", sa.Integer(), nullable=False, server_default="0"),

@@ -806,7 +806,6 @@ MATRIX: list[MatrixRow] = [
         scoped_id_field=None,
         lifecycle=frozenset({RunStatus.running, RunStatus.paused}),
         audited=False,
-        skip_milestone="M3",  # Implementation-Plan.md §M3, "team loot read path"
     ),
     MatrixRow(
         name="challenges_flag",
@@ -821,7 +820,6 @@ MATRIX: list[MatrixRow] = [
         scoped_id_field=None,
         lifecycle=frozenset({RunStatus.running}),
         audited=True,
-        skip_milestone="M3",  # Implementation-Plan.md §M3
     ),
     MatrixRow(
         name="tickets_list",

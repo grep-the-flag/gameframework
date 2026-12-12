@@ -23,6 +23,7 @@ binds that case directly, alongside — not instead of —
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -40,9 +41,12 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.infrastructure import JobState
 from gameframework.db.models.play import TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus
+from gameframework.db.models.runtime import SolveMode
 from gameframework.services.challenges import NoParticipationError, start_challenge
 from gameframework.services.passwords import hash_password
 from gameframework.services.preflight import compute_config_hash
+from gameframework.services.rewards import generate_reward
+from gameframework.services.vault import store_vault_value
 
 from ..conftest import (
     StartJobs,
@@ -52,8 +56,10 @@ from ..conftest import (
     make_event_run,
     make_installed_artifact,
     make_job,
+    make_minigame_instance,
     make_minigame_manifest,
     make_participation,
+    make_reward_definition,
     make_team,
     make_team_challenge,
     make_user,
@@ -327,6 +333,50 @@ def _scenario_challenges_start(db: Session) -> RowScenario:
     make_participation(db, user=player, run=run, team_id=team.id)
     challenge = make_challenge(db, definition=definition)
     make_team_challenge(db, team, challenge, state=TeamChallengeState.startable)
+    return RowScenario(
+        context=RouteContext(challenge_id=challenge.id),
+        allowed={Role.player: (player, player_pw)},
+        run=run,
+    )
+
+
+def _scenario_rewards_read(db: Session) -> RowScenario:
+    """A team that has solved a challenge producing a reward, so the response is populated and the
+    sensitive-field scan reads a real body."""
+    definition = make_event_definition(db)
+    run = make_event_run(db, definition=definition, status=RunStatus.running)
+    player, player_pw = _make_actor(db, Role.player)
+    team = make_team(db, run=run)
+    make_participation(db, user=player, run=run, team_id=team.id)
+    challenge = make_challenge(db, definition=definition)
+    make_team_challenge(db, team, challenge, state=TeamChallengeState.solved)
+    reward = make_reward_definition(db, challenge, name="flag")
+    generate_reward(db, run, team, reward, get_settings())
+    db.commit()
+    return RowScenario(context=RouteContext(), allowed={Role.player: (player, player_pw)}, run=run)
+
+
+def _scenario_challenges_flag(db: Session) -> RowScenario:
+    """A team playing a `flag` challenge whose flag is the one the matrix row submits: its token is
+    stored as `placeholder`, so the allowed role's call is a correct submission and solves."""
+    definition = make_event_definition(db)
+    run = make_event_run(db, definition=definition, status=RunStatus.running)
+    player, player_pw = _make_actor(db, Role.player)
+    team = make_team(db, run=run)
+    make_participation(db, user=player, run=run, team_id=team.id)
+    challenge = make_challenge(db, definition=definition)
+    make_minigame_instance(db, run, minigame_id=challenge.minigame_id, solve_mode=SolveMode.flag)
+    make_team_challenge(db, team, challenge, state=TeamChallengeState.active)
+    reward = make_reward_definition(db, challenge, name="flag")
+    store_vault_value(
+        db,
+        run=run,
+        team=team,
+        reward_definition=reward,
+        value=json.dumps({"token": "placeholder"}).encode(),
+        settings=get_settings(),
+    )
+    db.commit()
     return RowScenario(
         context=RouteContext(challenge_id=challenge.id),
         allowed={Role.player: (player, player_pw)},
@@ -647,6 +697,8 @@ SCENARIOS = {
     "auth_otp_issue": _scenario_auth_otp_issue,
     "me_language": _scenario_me_language,
     "challenges_start": _scenario_challenges_start,
+    "rewards_read": _scenario_rewards_read,
+    "challenges_flag": _scenario_challenges_flag,
     "users_export": _scenario_users_export,
     "users_erase": _scenario_users_erase,
     "security_blocked_addresses_list": _scenario_security_blocked_addresses_list,

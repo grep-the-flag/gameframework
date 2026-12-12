@@ -19,7 +19,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from gameframework.api.middleware import REQUEST_ID_HEADER, get_request_id, request_id_from_scope
+from gameframework.api.middleware import (
+    CACHE_CONTROL_HEADER,
+    NO_STORE,
+    REQUEST_ID_HEADER,
+    get_request_id,
+    is_api_path,
+    request_id_from_scope,
+)
 
 PROBLEM_CONTENT_TYPE = "application/problem+json"
 
@@ -231,11 +238,17 @@ async def internal_error_handler(request: Request, exc: Exception) -> JSONRespon
     This runs in Starlette's outermost `ServerErrorMiddleware`, outside
     `RequestIdMiddleware` and after that middleware has reset its context
     variable — so the id comes from the scope, and `X-Request-Id` is set
-    here because the middleware's own send wrapper is not in this path.
+    here because the middleware's own send wrapper is not in this path — and so is
+    `Cache-Control: no-store` on the API surface, for the same reason (§1, "Caching").
     """
     request_id = request_id_from_scope(request.scope)
     _logger.error("unhandled exception (request_id=%s)", request_id, exc_info=exc)
-    return _problem_response(status=500, code="internal_error", request_id=request_id)
+    return _problem_response(
+        status=500,
+        code="internal_error",
+        request_id=request_id,
+        headers={CACHE_CONTROL_HEADER: NO_STORE} if is_api_path(request.url.path) else None,
+    )
 
 
 async def idempotency_key(

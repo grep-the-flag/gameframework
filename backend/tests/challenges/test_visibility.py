@@ -28,6 +28,7 @@ from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
 from gameframework.main import create_app
 from gameframework.services import challenges as challenge_service
+from gameframework.services.definitions import pinned_manifest
 from gameframework.services.passwords import hash_password
 
 from ..conftest import (
@@ -209,6 +210,7 @@ def test_title_and_text_follow_the_rows_state(
 
     entry = _read(client, route, challenge)
 
+    assert entry["order"] == 4
     assert entry["state"] == state.value
     assert entry["title"] == (challenge.title if authored_title else _placeholder(challenge))
     if text_served:
@@ -272,10 +274,14 @@ def leak_world(db_session: Session) -> dict[str, Any]:
             db_session,
             artifact_id=challenge.minigame_id,
             version=challenge.minigame_version,
+            image_digest=challenge.minigame_image_digest,
+            companion_image_digest=challenge.minigame_companion_image_digest,
             manifest=make_minigame_manifest(
                 challenge.minigame_id, challenge.minigame_version, name={"en": minigame_name}
             ),
         )
+        pinned = pinned_manifest(db_session, challenge)
+        assert pinned is not None and pinned["name"] == {"en": minigame_name}
         forbidden[f"minigame_name_{name}"] = minigame_name
         forbidden[f"minigame_version_{name}"] = challenge.minigame_version
         forbidden[f"hostname_{name}"] = instance.hostname
@@ -372,14 +378,12 @@ def test_hint_cap_is_served_as_stored_null_included(
 # --- Step 2: the detail route is bound by the row like the list ---------------------------------
 
 
-def _assert_not_found(response: httpx.Response, hidden: Challenge | None = None) -> None:
+def _assert_not_found(response: httpx.Response, hidden: Challenge) -> None:
     """The bare Problem Details shape, and nothing of the challenge asked for anywhere in it."""
     assert response.status_code == 404, response.text
     body = response.json()
     assert set(body) == {"type", "title", "status", "code", "request_id"}
     assert body["code"] == "object_not_found"
-    if hidden is None:
-        return
     for value in (
         hidden.slug,
         hidden.minigame_id,
@@ -493,8 +497,8 @@ def test_a_participants_list_is_the_teams_rows_once_each_in_order(
     """The raw sequence, not a lookup: an extra, repeated or foreign entry shows here. A rival team
     holds a solved row for every one of these challenges and for one the caller has none for."""
     definition, run = _world(db_session)
-    third, first, second = (_challenge(db_session, definition, order) for order in (3, 1, 2))
-    rivals_only = _challenge(db_session, definition, 4)
+    third, first, second = (_challenge(db_session, definition, order) for order in (30, 10, 20))
+    rivals_only = _challenge(db_session, definition, 40)
     team, player = _team(db_session, run)
     rival, _rival_player = _team(db_session, run)
     for challenge in (third, first, second):
@@ -505,8 +509,8 @@ def test_a_participants_list_is_the_teams_rows_once_each_in_order(
 
     response = client.get(LIST)
 
-    listed = [item["id"] for item in response.json()["items"]]
-    assert listed == [str(challenge.id) for challenge in (first, second, third)]
+    listed = [(item["id"], item["order"]) for item in response.json()["items"]]
+    assert listed == [(str(first.id), 10), (str(second.id), 20), (str(third.id), 30)]
     for challenge in (first, second, third, rivals_only):
         assert challenge.title["en"] not in response.text
         assert challenge.text["en"] not in response.text
@@ -583,13 +587,18 @@ def test_a_foreign_team_id_in_the_query_changes_nothing(
     _row(db_session, team_b, challenge, _S.solved)
     _login(client, player_a)
     url = LIST if route == "list" else f"{LIST}/{challenge.id}"
+    plain = client.get(url)
 
     response = client.get(url, params={"team_id": str(team_b.id)})
 
     assert response.status_code == 200, response.text
-    entry = response.json()["items"][0] if route == "list" else response.json()
-    assert entry["state"] == "startable"
-    assert entry["title"] == _placeholder(challenge)
+    assert response.json() == plain.json()
+    entries = response.json()["items"] if route == "list" else [response.json()]
+    assert [(entry["id"], entry["state"], entry["title"]) for entry in entries] == [
+        (str(challenge.id), "startable", _placeholder(challenge))
+    ]
+    assert challenge.title["en"] not in response.text
+    assert challenge.text["en"] not in response.text
 
 
 @ROUTES

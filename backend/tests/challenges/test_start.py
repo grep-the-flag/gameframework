@@ -185,10 +185,10 @@ def test_start_refused_when_dependency_unsolved(client: TestClient, db_session: 
     assert response.status_code == 409, response.text
     body = response.json()
     assert body["code"] == "challenge_not_offered"
-    # api-surface.md §2.7: deliberately no discriminator — "dependency
-    # unmet" is a fact about the challenge graph, and the graph is what
-    # ADR-0004's hidden titles withhold. The base Problem Details shape
-    # only, nothing naming what specifically disqualified it.
+    # api-surface.md §2.7: deliberately one code and no discriminator —
+    # `GET /challenges` is the authoritative list of what this team may
+    # start. The base Problem Details shape only, nothing naming what
+    # specifically disqualified it.
     assert set(body.keys()) == {"type", "title", "status", "code", "request_id"}
 
 

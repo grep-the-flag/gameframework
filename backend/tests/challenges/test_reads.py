@@ -1,10 +1,8 @@
 """M2-Task-Plan.md Task 15 Step 2: `GET /challenges`, `GET /challenges/{id}`
 (api-surface.md §2.7, §2.17, §3.2). Placeholders stay in the authored text —
-substitution arrives with the port map in M3 (§2.7) — and the state-based
-visibility rules (text hidden until start, titles until solve) are M5's
-(§3.2's "endpoints exist from M2, the substitution lands with the port map
-in M3"). Neither is built here: these routes serve the definition's
-authored `title`/`text` maps unchanged, for every allowed role alike.
+substitution is M3 Task 17's (§2.7). Staff read the definition's authored
+`title`/`text` maps unchanged; what a participant is served is decided by
+their team's rows and is `test_visibility.py`'s (M3-Task-Plan.md Task 16a).
 
 This suite drives everything through the HTTP client rather than importing
 `services.challenges` directly, so the first red is FastAPI's own routing
@@ -104,7 +102,7 @@ def test_get_challenge_as_admin_serves_authored_text_with_placeholders_intact(
     assert response.json()["text"] == _PLACEHOLDER_TEXT
 
 
-def test_list_challenges_as_player_serves_the_same_authored_text(
+def test_list_challenges_as_teamless_player_is_empty(
     client: TestClient, db_session: Session
 ) -> None:
     definition = make_event_definition(db_session)
@@ -115,9 +113,7 @@ def test_list_challenges_as_player_serves_the_same_authored_text(
     response = client.get("/api/v1/challenges")
 
     assert response.status_code == 200, response.text
-    items = response.json()["items"]
-    assert len(items) == 1
-    assert items[0]["text"] == _PLACEHOLDER_TEXT
+    assert response.json() == {"items": []}
 
 
 def test_get_challenge_unknown_id_is_404(client: TestClient, db_session: Session) -> None:

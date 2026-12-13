@@ -63,14 +63,15 @@ report and Daniel's ruling on it; M2-Task-Plan.md Task 18; AGENTS.md
 - `GET /leaderboard`, `GET /event`, `GET /challenges*` (§2.17 line 398)
   — split three ways. `GET /event` and `GET /challenges` carry no path id
   (`ObjectScope.OWN_RUN`, no violation case); `GET /challenges/{id}` does
-  — `api/challenges.py::_get_challenge_for_run` already answers
-  `404 object_not_found` for a challenge from another run's definition,
+  — `api/challenges.py::get_challenge` answers `404 object_not_found` for
+  a challenge from another run's definition, which the caller's views
+  (`services/visibility.py`) never hold,
   a real case this file was wrong to claim didn't exist. `GET
   /leaderboard` is M5 (not built — Implementation-Plan.md §M5), in the
   skip block. "Visibility-filtered serialization" is a *content* rule
   (which fields are served), not an access rule Task 18's refusal-focused
-  generator has any business encoding — Step 3 and M5's own suite own
-  that half.
+  generator has any business encoding — for the challenge reads
+  `tests/challenges/test_visibility.py` (M3 Task 16a) owns that half.
 """
 
 from __future__ import annotations
@@ -749,7 +750,7 @@ MATRIX: list[MatrixRow] = [
     # §2.17 line 398 split per Daniel's ruling: the two visibility-
     # filtered reads with no path id are `roles=all`/no scope case;
     # `GET /challenges/{id}` carries a real one, already implemented
-    # (`api/challenges.py::_get_challenge_for_run`). `GET /leaderboard`
+    # (`api/challenges.py::get_challenge`). `GET /leaderboard`
     # is M5 (Implementation-Plan.md §M5), in the skip block below.
     # -----------------------------------------------------------------
     MatrixRow(

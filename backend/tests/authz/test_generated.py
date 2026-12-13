@@ -651,6 +651,7 @@ def _scenario_challenges_list(db: Session) -> RowScenario:
     player, player_pw = _make_actor(db, Role.player)
     team = make_team(db, run=run)
     make_participation(db, user=player, run=run, team_id=team.id)
+    make_team_challenge(db, team, make_challenge(db, definition=definition))
     admin, admin_pw = _make_actor(db, Role.admin)
     gameadmin, gameadmin_pw = _make_actor(db, Role.gameadmin)
     return RowScenario(
@@ -670,6 +671,7 @@ def _scenario_challenges_read(db: Session) -> RowScenario:
     team_a = make_team(db, run=run_a)
     make_participation(db, user=player, run=run_a, team_id=team_a.id)
     challenge_a = make_challenge(db, definition=definition_a)
+    make_team_challenge(db, team_a, challenge_a)
 
     definition_b = make_event_definition(db)
     challenge_b = make_challenge(db, definition=definition_b)

@@ -35,7 +35,9 @@ from ..conftest import (
     make_challenge_dependency,
     make_event_definition,
     make_event_run,
+    make_installed_artifact,
     make_minigame_instance,
+    make_minigame_manifest,
     make_participation,
     make_team,
     make_team_challenge,
@@ -142,7 +144,10 @@ def _placeholder(challenge: Challenge) -> dict[str, str]:
 def _items(client: TestClient) -> dict[str, dict[str, Any]]:
     response = client.get(LIST)
     assert response.status_code == 200, response.text
-    return {item["id"]: item for item in response.json()["items"]}
+    items = response.json()["items"]
+    entries = {item["id"]: item for item in items}
+    assert len(entries) == len(items), "an id is listed twice"
+    return entries
 
 
 def _detail(client: TestClient, challenge: Challenge) -> httpx.Response:
@@ -242,10 +247,13 @@ def leak_world(db_session: Session) -> dict[str, Any]:
     exists, distinct, in the database."""
     definition, run = _world(db_session)
     team, player = _team(db_session, run)
-    solver = _account(db_session)
-    solved = _challenge(db_session, definition, 1)
-    active = _challenge(db_session, definition, 2)
-    unstarted = _challenge(db_session, definition, 3)
+    solver = _member(db_session, run, team)
+    solved, active, unstarted = (
+        _challenge(
+            db_session, definition, order, minigame_version=f"7.{order}.0-{uuid.uuid4().hex[:6]}"
+        )
+        for order in (1, 2, 3)
+    )
     make_challenge_dependency(db_session, unstarted, solved)
     _row(db_session, team, solved, _S.solved, solved_by_user_id=solver.id)
     _row(db_session, team, active, _S.active)
@@ -259,6 +267,17 @@ def leak_world(db_session: Session) -> dict[str, Any]:
             hostname=f"hostname-{uuid.uuid4().hex[:8]}.event.example.com",
         )
         assert instance.hostname is not None
+        minigame_name = f"MINIGAME-{uuid.uuid4().hex[:8]}"
+        make_installed_artifact(
+            db_session,
+            artifact_id=challenge.minigame_id,
+            version=challenge.minigame_version,
+            manifest=make_minigame_manifest(
+                challenge.minigame_id, challenge.minigame_version, name={"en": minigame_name}
+            ),
+        )
+        forbidden[f"minigame_name_{name}"] = minigame_name
+        forbidden[f"minigame_version_{name}"] = challenge.minigame_version
         forbidden[f"hostname_{name}"] = instance.hostname
         forbidden[f"slug_{name}"] = challenge.slug
         forbidden[f"minigame_id_{name}"] = challenge.minigame_id
@@ -283,6 +302,12 @@ _FORBIDDEN_KINDS = [
     "minigame_id_solved",
     "minigame_id_active",
     "minigame_id_unstarted",
+    "minigame_name_solved",
+    "minigame_name_active",
+    "minigame_name_unstarted",
+    "minigame_version_solved",
+    "minigame_version_active",
+    "minigame_version_unstarted",
     "host_label_solved",
     "host_label_active",
     "host_label_unstarted",
@@ -301,7 +326,8 @@ def test_a_participant_never_reads(
     client: TestClient, leak_world: dict[str, Any], route: str, kind: str
 ) -> None:
     """One value, one test, the whole body: the slug (as descriptive as the title), the minigame's
-    id and host label and the instance's hostname, the solver, the authored title of an unsolved
+    id, name, version and host label and the instance's hostname, the solver, the authored title of
+    an unsolved
     challenge — also inside a placeholder entry — and the text of one not started."""
     _login(client, leak_world["player"])
     value = leak_world["forbidden"][kind]
@@ -346,9 +372,22 @@ def test_hint_cap_is_served_as_stored_null_included(
 # --- Step 2: the detail route is bound by the row like the list ---------------------------------
 
 
-def _assert_not_found(response: httpx.Response) -> None:
+def _assert_not_found(response: httpx.Response, hidden: Challenge | None = None) -> None:
+    """The bare Problem Details shape, and nothing of the challenge asked for anywhere in it."""
     assert response.status_code == 404, response.text
-    assert response.json()["code"] == "object_not_found"
+    body = response.json()
+    assert set(body) == {"type", "title", "status", "code", "request_id"}
+    assert body["code"] == "object_not_found"
+    if hidden is None:
+        return
+    for value in (
+        hidden.slug,
+        hidden.minigame_id,
+        hidden.minigame_host_label,
+        *hidden.title.values(),
+        *hidden.text.values(),
+    ):
+        assert value not in response.text
 
 
 @pytest.mark.parametrize("teamed", [True, False], ids=["teamed", "teamless"])
@@ -369,7 +408,7 @@ def test_a_created_run_has_no_rows_so_no_entries_and_no_detail(
 
     assert listing.status_code == 200, listing.text
     assert listing.json() == {"items": []}
-    _assert_not_found(detail)
+    _assert_not_found(detail, challenge)
 
 
 def test_a_participant_with_no_resolved_run_is_refused_on_both_routes(
@@ -379,8 +418,8 @@ def test_a_participant_with_no_resolved_run_is_refused_on_both_routes(
     challenge = _challenge(db_session, other_definition, 1)
     _login(client, _account(db_session))
 
-    _assert_not_found(client.get(LIST))
-    _assert_not_found(_detail(client, challenge))
+    _assert_not_found(client.get(LIST), challenge)
+    _assert_not_found(_detail(client, challenge), challenge)
 
 
 def test_a_challenge_only_the_other_runs_team_holds_a_row_for_is_not_found(
@@ -399,7 +438,18 @@ def test_a_challenge_only_the_other_runs_team_holds_a_row_for_is_not_found(
     listing = client.get(LIST)
 
     assert listing.json() == {"items": []}
-    _assert_not_found(_detail(client, challenge))
+    _assert_not_found(_detail(client, challenge), challenge)
+
+
+def test_a_challenge_of_another_definition_is_not_found_for_a_participant(
+    client: TestClient, db_session: Session
+) -> None:
+    _definition, run = _world(db_session)
+    _own_team, player = _team(db_session, run)
+    foreign = _challenge(db_session, make_event_definition(db_session), 1)
+    _login(client, player)
+
+    _assert_not_found(_detail(client, foreign), foreign)
 
 
 @ROUTES
@@ -435,6 +485,31 @@ def test_the_team_is_the_callers_team_in_the_resolved_run(
 
 
 # --- Step 3: the caller's team, and no other ----------------------------------------------------
+
+
+def test_a_participants_list_is_the_teams_rows_once_each_in_order(
+    client: TestClient, db_session: Session
+) -> None:
+    """The raw sequence, not a lookup: an extra, repeated or foreign entry shows here. A rival team
+    holds a solved row for every one of these challenges and for one the caller has none for."""
+    definition, run = _world(db_session)
+    third, first, second = (_challenge(db_session, definition, order) for order in (3, 1, 2))
+    rivals_only = _challenge(db_session, definition, 4)
+    team, player = _team(db_session, run)
+    rival, _rival_player = _team(db_session, run)
+    for challenge in (third, first, second):
+        _row(db_session, team, challenge, _S.locked)
+    for challenge in (third, first, second, rivals_only):
+        _row(db_session, rival, challenge, _S.solved)
+    _login(client, player)
+
+    response = client.get(LIST)
+
+    listed = [item["id"] for item in response.json()["items"]]
+    assert listed == [str(challenge.id) for challenge in (first, second, third)]
+    for challenge in (first, second, third, rivals_only):
+        assert challenge.title["en"] not in response.text
+        assert challenge.text["en"] not in response.text
 
 
 @ROUTES

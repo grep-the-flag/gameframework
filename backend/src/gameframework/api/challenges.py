@@ -6,7 +6,7 @@
 import uuid
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, RootModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
@@ -42,25 +42,19 @@ from gameframework.services.flag import (
 from gameframework.services.runs import resolve_current_run
 from gameframework.services.sessions import AuthContext
 from gameframework.services.solve import solve_challenge
+from gameframework.services.visibility import ChallengeItem, challenge_views
 
 router = APIRouter(tags=["challenges"])
 
 _ALL_ROLES = (Role.admin, Role.gameadmin, Role.player)
 
 
-class ChallengeOut(BaseModel):
-    id: str
-    slug: str
-    order: int
-    title: dict[str, str]
-    text: dict[str, str]
-    points: int
-    hint_cost: int
-    hint_cap: int | None
-
-
 class ChallengeListResponse(BaseModel):
-    items: list[ChallengeOut]
+    items: list[ChallengeItem]
+
+
+class ChallengeDetailResponse(RootModel[ChallengeItem]):
+    """The one entry itself, under a name: the published contract takes no bare union."""
 
 
 class StartChallengeResponse(BaseModel):
@@ -73,23 +67,6 @@ class FlagRequest(BaseModel):
     """The flag as typed: at most 256 characters, the longest anything legitimate is."""
 
     flag: str = Field(max_length=256)
-
-
-def _challenge_out(challenge: Challenge) -> ChallengeOut:
-    """Authored `title`/`text` maps served unchanged — placeholders stay
-    unresolved (substitution lands with the port map in M3) and no
-    visibility rule hides anything yet (the full suite is M5,
-    api-surface.md §3.2)."""
-    return ChallengeOut(
-        id=str(challenge.id),
-        slug=challenge.slug,
-        order=challenge.order_num,
-        title=challenge.title,
-        text=challenge.text,
-        points=challenge.points,
-        hint_cost=challenge.hint_cost,
-        hint_cap=challenge.hint_cap,
-    )
 
 
 def _get_challenge_for_run(
@@ -109,16 +86,7 @@ def list_challenges(
     run = resolve_current_run(db, auth.user)
     if run is None:
         not_found("object_not_found")
-    challenges = (
-        db.execute(
-            select(Challenge)
-            .where(Challenge.event_definition_id == run.event_definition_id)
-            .order_by(Challenge.order_num)
-        )
-        .scalars()
-        .all()
-    )
-    return ChallengeListResponse(items=[_challenge_out(c) for c in challenges])
+    return ChallengeListResponse(items=[view.item for view in challenge_views(db, auth.user, run)])
 
 
 @router.get("/challenges/{challenge_id}")
@@ -126,12 +94,16 @@ def get_challenge(
     challenge_id: uuid.UUID,
     auth: AuthContext = Depends(current_session(*_ALL_ROLES)),
     db: DbSession = Depends(get_session),
-) -> ChallengeOut:
+) -> ChallengeDetailResponse:
+    """The list's entry for one challenge, from the same snapshot; a challenge the caller has no
+    entry for is `404`, whatever the reason (api-surface.md §2.7)."""
     run = resolve_current_run(db, auth.user)
     if run is None:
         not_found("object_not_found")
-    challenge = _get_challenge_for_run(db, challenge_id, run.event_definition_id)
-    return _challenge_out(challenge)
+    for view in challenge_views(db, auth.user, run):
+        if view.challenge.id == challenge_id:
+            return ChallengeDetailResponse(view.item)
+    not_found("object_not_found")
 
 
 @router.post("/challenges/{challenge_id}/start")

@@ -53,10 +53,9 @@ def get_event(
     db: DbSession = Depends(get_session),
 ) -> EventResponse:
     """api-surface.md §2.6: definition content plus run state; "404 when
-    no run exists". Authored text is served with placeholders
-    **unresolved** — substitution lands with the port map in M3 (§2.7) —
-    and the full visibility-rule suite (per-role hiding) is M5's; this
-    route serves the same content to every authorized role for now.
+    no run exists". The story is always fully visible, so this route
+    serves the same content to every authorized role. Placeholders are
+    served **unresolved** — substitution is M3 Task 17's (§2.7).
     """
     run = resolve_current_run(db, auth.user)
     if run is None:

@@ -82,9 +82,9 @@ class ChallengeNotOfferedError(Exception):
     currently offered to this team — already solved, a dependency
     (explicit or reward-derived) is not yet solved, or — guided mode only
     — eligible but not the eligible challenge with the lowest `order`.
-    Carries no discriminator: which of the three holds is a fact about
-    the challenge graph, and the graph is precisely what the hidden
-    titles of ADR-0004 withhold (api-surface.md §2.7).
+    One code, no discriminator: `GET /challenges` is the authoritative,
+    visibility-filtered list of what this team may start, and its
+    `offered` comes from the same `offered_challenge_ids`.
     """
 
 
@@ -96,10 +96,9 @@ def eligible_challenge_ids(
     state was already read once by the caller, into `row_by_challenge_id`,
     and this function reads it no further; only the (static, never
     team-scoped) dependency edges are read here. A challenge's own
-    `state` label (`locked` vs `startable`) is not trusted for
-    eligibility — nothing in M2 moves it forward as dependencies solve —
-    so eligibility is recomputed from the dependency graph and the
-    current states every call.
+    `state` label (`locked` vs `startable`) does not decide eligibility:
+    it is recomputed from the dependency graph and the current states
+    every call, and the solve moves the label on from that answer.
     """
     dependencies = (
         db.execute(
@@ -121,6 +120,23 @@ def eligible_challenge_ids(
         deps = deps_by_challenge.get(challenge_id, ())
         if all(row_by_challenge_id[dep_id].state == TeamChallengeState.solved for dep_id in deps):
             eligible.add(challenge_id)
+    return eligible
+
+
+def offered_challenge_ids(
+    db: Session,
+    unlock_mode: UnlockMode,
+    row_by_challenge_id: dict[uuid.UUID, TeamChallenge],
+    order_by_challenge_id: dict[uuid.UUID, int],
+) -> set[uuid.UUID]:
+    """api-surface.md §2.7 `offered`: `start`'s third check, and the one place it is decided —
+    `start_challenge` and the player read surface both ask here, so the list and the refusal cannot
+    disagree. `manual` offers every eligible challenge, `guided` the eligible one with the lowest
+    `order`. It says nothing about the run's status or the team's occupancy. Both maps are the
+    team's whole snapshot."""
+    eligible = eligible_challenge_ids(db, row_by_challenge_id)
+    if unlock_mode is UnlockMode.guided and eligible:
+        return {min(eligible, key=order_by_challenge_id.__getitem__)}
     return eligible
 
 
@@ -167,7 +183,7 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
         .where(TeamChallenge.team_id == team.id)
     ).all()
     row_by_challenge_id = {tc.challenge_id: tc for tc, _ in joined}
-    challenge_by_id = {c.id: c for _, c in joined}
+    order_by_challenge_id = {c.id: c.order_num for _, c in joined}
 
     row = row_by_challenge_id.get(challenge.id)
     # data-model.md §6: every team existing when `start` ran holds one
@@ -186,14 +202,9 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
             return occupying
         raise TeamOccupiedError(occupying.challenge_id, occupying.state)
 
-    eligible_ids = eligible_challenge_ids(db, row_by_challenge_id)
-    if challenge.id not in eligible_ids:
+    offered = offered_challenge_ids(db, run.unlock_mode, row_by_challenge_id, order_by_challenge_id)
+    if challenge.id not in offered:
         raise ChallengeNotOfferedError()
-
-    if run.unlock_mode is UnlockMode.guided:
-        lowest = min((challenge_by_id[cid] for cid in eligible_ids), key=lambda c: c.order_num)
-        if lowest.id != challenge.id:
-            raise ChallengeNotOfferedError()
 
     row.state = TeamChallengeState.provisioning
     row.started_at = datetime.now(UTC)

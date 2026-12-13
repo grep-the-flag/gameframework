@@ -475,11 +475,15 @@ def resolve_current_team(db: Session, user: User) -> Team | None:
     can match.
     """
     run = resolve_current_run(db, user)
-    if run is None:
-        return None
+    return None if run is None else team_in_run(db, run, user.id)
+
+
+def team_in_run(db: Session, run: EventRun, user_id: UUID) -> Team | None:
+    """The team `user_id` belongs to in `run`, or `None` without a participation there, or with
+    one that has no team."""
     participation = db.execute(
         select(EventParticipation).where(
-            EventParticipation.user_id == user.id,
+            EventParticipation.user_id == user_id,
             EventParticipation.event_run_id == run.id,
         )
     ).scalar_one_or_none()

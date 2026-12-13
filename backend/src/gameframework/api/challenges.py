@@ -23,7 +23,7 @@ from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import Challenge
 from gameframework.db.models.identity import Role
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
-from gameframework.db.models.runs import EventParticipation, EventRun, Team
+from gameframework.db.models.runs import EventRun, Team
 from gameframework.db.models.runtime import MinigameInstance, SolveMode
 from gameframework.db.session import get_session
 from gameframework.services.challenges import (
@@ -39,10 +39,20 @@ from gameframework.services.flag import (
     expected_flag,
     flag_matches,
 )
-from gameframework.services.runs import resolve_current_run
+from gameframework.services.runs import resolve_current_run, team_in_run
 from gameframework.services.sessions import AuthContext
 from gameframework.services.solve import solve_challenge
-from gameframework.services.visibility import ChallengeItem, challenge_views
+from gameframework.services.substitution import (
+    PlayerSession,
+    UnresolvedPlaceholderError,
+    substitute_map,
+)
+from gameframework.services.visibility import (
+    ChallengeItem,
+    ChallengeView,
+    ParticipantChallengeTextOut,
+    challenge_views,
+)
 
 router = APIRouter(tags=["challenges"])
 
@@ -78,6 +88,18 @@ def _get_challenge_for_run(
     return challenge
 
 
+def _rendered(view: ChallengeView, team: Team | None, session: PlayerSession) -> ChallengeItem:
+    """The view's entry, the text a participant was found entitled to rendered for their team
+    (api-surface.md §2.7). Staff read the source, and a withheld text is never looked at."""
+    if not isinstance(view.item, ParticipantChallengeTextOut):
+        return view.item
+    try:
+        text = substitute_map(view.item.text, team=team, session=session, challenge=view.challenge)
+    except UnresolvedPlaceholderError as exc:
+        raise ProblemError(500, "placeholder_unresolved") from exc
+    return view.item.model_copy(update={"text": text})
+
+
 @router.get("/challenges")
 def list_challenges(
     auth: AuthContext = Depends(current_session(*_ALL_ROLES)),
@@ -86,7 +108,11 @@ def list_challenges(
     run = resolve_current_run(db, auth.user)
     if run is None:
         not_found("object_not_found")
-    return ChallengeListResponse(items=[view.item for view in challenge_views(db, auth.user, run)])
+    team = team_in_run(db, run, auth.user.id)
+    session = PlayerSession(auth.user, run)
+    return ChallengeListResponse(
+        items=[_rendered(view, team, session) for view in challenge_views(db, auth.user, run)]
+    )
 
 
 @router.get("/challenges/{challenge_id}")
@@ -102,7 +128,8 @@ def get_challenge(
         not_found("object_not_found")
     for view in challenge_views(db, auth.user, run):
         if view.challenge.id == challenge_id:
-            return ChallengeDetailResponse(view.item)
+            team = team_in_run(db, run, auth.user.id)
+            return ChallengeDetailResponse(_rendered(view, team, PlayerSession(auth.user, run)))
     not_found("object_not_found")
 
 
@@ -165,16 +192,7 @@ def start_challenge_route(
 def _own_team(db: DbSession, run: EventRun, user_id: uuid.UUID) -> Team:
     """The session user's team in the run, or `404` — the caller may call the route, and this is
     not theirs to know about (api-surface.md §1)."""
-    participation = db.execute(
-        select(EventParticipation).where(
-            EventParticipation.user_id == user_id, EventParticipation.event_run_id == run.id
-        )
-    ).scalar_one_or_none()
-    team = (
-        None
-        if participation is None or participation.team_id is None
-        else db.get(Team, participation.team_id)
-    )
+    team = team_in_run(db, run, user_id)
     if team is None:
         not_found("object_not_found")
     return team

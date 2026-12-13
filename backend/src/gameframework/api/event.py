@@ -1,5 +1,5 @@
-"""`GET /event` and `GET /privacy-notice` (api-surface.md §2.1, §2.6;
-M2-Task-Plan.md Task 12).
+"""`GET /event` and `GET /privacy-notice` (api-surface.md §2.1, §2.6, §2.7;
+M2-Task-Plan.md Task 12, M3-Task-Plan.md Task 17).
 """
 
 from fastapi import APIRouter, Depends
@@ -7,12 +7,17 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session as DbSession
 
 from gameframework.api.deps import current_session
-from gameframework.api.errors import not_found
+from gameframework.api.errors import ProblemError, not_found
 from gameframework.db.models.authoring import EventDefinition
 from gameframework.db.models.identity import Role
 from gameframework.db.session import get_session
-from gameframework.services.runs import resolve_current_run
+from gameframework.services.runs import resolve_current_run, team_in_run
 from gameframework.services.sessions import AuthContext
+from gameframework.services.substitution import (
+    PlayerSession,
+    UnresolvedPlaceholderError,
+    substitute_map,
+)
 
 router = APIRouter(tags=["event"])
 
@@ -53,14 +58,24 @@ def get_event(
     db: DbSession = Depends(get_session),
 ) -> EventResponse:
     """api-surface.md §2.6: definition content plus run state; "404 when
-    no run exists". The story is always fully visible, so this route
-    serves the same content to every authorized role. Placeholders are
-    served **unresolved** — substitution is M3 Task 17's (§2.7).
+    no run exists". The story is always fully visible to every authorized
+    role. A participant reads it with its placeholders resolved for their
+    team, staff read the source (§2.7).
     """
     run = resolve_current_run(db, auth.user)
     if run is None:
         not_found("object_not_found")
     definition = _get_definition(db, run.event_definition_id)
+    story = definition.story
+    if auth.user.role is Role.player:
+        try:
+            story = substitute_map(
+                story,
+                team=team_in_run(db, run, auth.user.id),
+                session=PlayerSession(auth.user, run),
+            )
+        except UnresolvedPlaceholderError as exc:
+            raise ProblemError(500, "placeholder_unresolved") from exc
     return EventResponse(
         run=EventRunOut(
             id=str(run.id),
@@ -72,7 +87,7 @@ def get_event(
             language_default=run.language_default,
             gamemaster_enabled=run.gamemaster_enabled,
         ),
-        definition=EventDefinitionOut(name=definition.name, story=definition.story),
+        definition=EventDefinitionOut(name=definition.name, story=story),
     )
 
 

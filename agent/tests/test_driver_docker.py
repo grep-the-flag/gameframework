@@ -409,16 +409,18 @@ def test_a_container_drops_every_capability(
 
 
 @pytest.mark.parametrize(("name", "role"), CONTAINERS)
-def test_a_container_adds_back_exactly_chown_setuid_setgid(
+def test_a_container_adds_back_exactly_chown_setuid_setgid_sys_chroot(
     docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
 ) -> None:
     added = _host_config(docker_client, deployed[name], role)["CapAdd"] or []
     # The daemon reports `CAP_CHOWN`; older ones `CHOWN`. Exactly this set (ADR-0018 rule 1), so
     # that SYS_ADMIN, SYS_PTRACE, NET_ADMIN or DAC_READ_SEARCH fails it and so does any other.
+    # SYS_CHROOT is sshd's privilege separation: without it no session gets past chroot.
     assert sorted(capability.removeprefix("CAP_") for capability in added) == [
         "CHOWN",
         "SETGID",
         "SETUID",
+        "SYS_CHROOT",
     ]
 
 

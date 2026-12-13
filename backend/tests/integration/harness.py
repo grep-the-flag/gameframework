@@ -903,7 +903,9 @@ for order, game in enumerate(config["games"], start=1):
     if game.get("tcp_port"):
         port = game["tcp_port"]
         challenge["text"] = {"en": "ssh p@{{minigame.host}} -p {{minigame.port.%d}}" % port}
-    if game.get("tcp_port") or game.get("flag"):
+    if "produces" in game:
+        challenge["rewards"] = {"produces": game["produces"]}
+    elif game.get("tcp_port") or game.get("flag"):
         # A reward name is unique in an event: a game that is not the first names its own.
         name = game["flag"] if isinstance(game.get("flag"), str) else "flag"
         challenge["rewards"] = {"produces": [{"name": name, "type": "token"}]}

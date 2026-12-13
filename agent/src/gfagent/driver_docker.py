@@ -53,10 +53,11 @@ from gfagent.responses import (
 
 _logger = logging.getLogger(__name__)
 
-# Contract §3.4, ADR-0009 and ADR-0018 rule 1: every capability dropped, these three added back
-# because `sshd` and `useradd` need them. Never SYS_ADMIN, SYS_PTRACE, NET_ADMIN or
+# Contract §3.4, ADR-0009 and ADR-0018 rule 1: every capability dropped, these four added back
+# because `sshd` and `useradd` need them — SYS_CHROOT for `sshd`'s privilege separation, without
+# which no session gets past `chroot("/var/empty")`. Never SYS_ADMIN, SYS_PTRACE, NET_ADMIN or
 # DAC_READ_SEARCH, and this list is the whole of what is added.
-CAPABILITIES_ADDED = ["CHOWN", "SETUID", "SETGID"]
+CAPABILITIES_ADDED = ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT"]
 
 # The resolver bolt (ADR-0021). The embedded resolver answers the names of the networks a
 # container is on and forwards every other name to its upstream; the upstream is pointed at

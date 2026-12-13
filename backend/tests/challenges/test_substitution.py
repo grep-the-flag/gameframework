@@ -477,14 +477,17 @@ def test_text_the_team_may_not_read_is_never_resolved(
     assert _errors(caplog) == []
 
 
+@pytest.mark.parametrize(
+    ("good_order", "broken_order"), [(1, 2), (2, 1)], ids=["good-first", "broken-first"]
+)
 def test_another_challenges_broken_text_does_not_fail_the_detail_of_a_good_one(
-    client: TestClient, db_session: Session
+    client: TestClient, db_session: Session, good_order: int, broken_order: int
 ) -> None:
     definition, run = _world(db_session)
     team = make_team(db_session, run=run)
     player = _member(db_session, run, team, "Heron")
-    good = _challenge(db_session, definition, 1, "game-a", "{{player.handle}}")
-    broken = _challenge(db_session, definition, 2, "game-a", "{{no.such.thing}}")
+    good = _challenge(db_session, definition, good_order, "game-a", "{{player.handle}}")
+    broken = _challenge(db_session, definition, broken_order, "game-a", "{{no.such.thing}}")
     _serve(db_session, team, good)
     _serve(db_session, team, broken)
     _login(client, player)

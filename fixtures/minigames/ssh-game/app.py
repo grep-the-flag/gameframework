@@ -1,9 +1,10 @@
-"""H4 fixture: a game reached over SSH, as SDK contract §4 has one behave under the runtime profile
-(orchestrator agent contract §3.4).
+"""H4 fixture: a game reached over SSH, under the runtime profile (orchestrator agent contract
+§3.4). A test fixture with one team, not a hardened example: `README.md` beside it lists its known
+limits, and a real game follows SDK contract §4.1, "Account handling under the runtime profile".
 
 `sshd` and `crond` run beside the four lifecycle endpoints. A team's account is `svc-<team_handle>`
 (ADR-0018 rule 1), created at provision with its home, its `authorized_keys`, its flag and a cron
-job, and removed at teardown with every session and process it holds.
+job, and removed at teardown, with the sessions and processes seen running as it.
 
 The profile gives in-container root no `DAC_OVERRIDE`, `FOWNER` or `KILL`: root cannot write into,
 empty or change the mode of what another account owns, nor signal its processes. So everything that
@@ -13,11 +14,15 @@ touches the account's own files or processes runs *as* the account (`as_account`
 What a team's removal rests on:
 
 - a record of the team in a `root:root` directory, written before the first thing provisioning
-  does and removed after the last thing teardown does, so that a restart, a provision that stopped
-  halfway and a teardown that failed are all finished by the next teardown;
+  does and removed after the last thing teardown does, so that a teardown after a restart, or
+  after one that failed, still finds the team. It does not see every half-finished provision
+  through: after a stop between the account's creation and its home's, the next teardown cannot
+  remove the team, nor the next provision complete it. Neither the record nor the uid counter is
+  written atomically;
 - a uid that is never given again: `userdel` does not mind what still carries the number — a
   process, a file in another team's open directory — and the next account would own it;
-- authentication revoked first, so that nothing new starts while the rest is taken apart.
+- authentication revoked first: the account is locked before anything is taken apart. A login
+  authenticated before the lock and not yet running as the account is missed, and can outlive it.
 
 The flag game produces the team's SSH keypair: its public half is what `sshd` accepts, and the
 private half is left in a `root:root` `0400` file that stands for the player holding the key.
@@ -46,7 +51,8 @@ FIRST_UID = 10000
 CRONTABS = Path("/etc/crontabs")
 # The job writes who ran it, once a minute.
 CRON_JOB = '* * * * * id -un >> "$HOME/cron.log"\n'
-# Each step of a teardown, well inside the ten seconds the caller waits for the whole.
+# Each command's timeout. It does not bound a helper running as the account that blocks: root
+# cannot kill it, and the call waits with it.
 STEP_SECONDS = 5
 # Provision and teardown one at a time: the uid counter and the records are shared.
 LIFECYCLE = threading.Lock()
@@ -94,10 +100,11 @@ def processes_of(uid: int) -> list[int]:
     for status in Path("/proc").glob("[0-9]*/status"):
         try:
             lines = status.read_bytes().splitlines()
-        except OSError:  # gone between the listing and the read
+        except OSError:  # gone between the listing and the read; any other error is skipped too
             continue
         fields = dict(line.split(b":", 1) for line in lines if b":" in line)
-        # A zombie holds nothing and waits for its parent.
+        # A zombie is left out. So is a process whose main thread has exited while others still
+        # run, which reads as one.
         if int(fields[b"Uid"].split()[0]) == uid and fields[b"State"].split()[0] != b"Z":
             found.append(int(status.parent.name))
     return found
@@ -181,9 +188,10 @@ def provision(team: str, handle: str, public_key: str, private_key: str, flag: s
 
 
 def teardown(team: str) -> None:
-    """Driven by the record, and repeatable from any point it stopped at. Authentication goes
-    first, then the processes; then what the account owns, as the account; then the account, and
-    the empty home, which `/home` being root's lets root remove."""
+    """Driven by the record, and repeatable after most stops — not after one between the account's
+    creation and its home's, where emptying a home that is not there fails every time.
+    Authentication goes first, then the processes; then what the account owns, as the account; then
+    the account, and the empty home, which `/home` being root's lets root remove."""
     known = record_of(team)
     if known is None:
         return
@@ -207,7 +215,8 @@ def teardown(team: str) -> None:
             "-exec rm -rf {} +",
         )
         run("userdel", name)
-        # A login that was already past authentication when the lock landed.
+        # For a login past authentication when the lock landed that runs as the account by now.
+        # One that does not yet is missed, and can outlive the teardown.
         end_processes(uid, home)
     if home.is_dir():
         home.rmdir()

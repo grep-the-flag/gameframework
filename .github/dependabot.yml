@@ -58,14 +58,15 @@ updates:
     directories:
       - /fixtures/minigames/*
       - /fixtures/minigames/pair-web/*
+      - /backend/tests/integration/h7
     target-branch: develop
     schedule:
       interval: weekly
     commit-message:
       prefix: chore
       include: scope
-    # The fixtures are test images, not shipped ones: their base-image bumps arrive as one PR,
-    # majors included.
+    # The fixtures and the players' machine are test images, not shipped ones: their base-image
+    # bumps arrive as one PR, majors included.
     groups:
       fixtures:
         patterns:

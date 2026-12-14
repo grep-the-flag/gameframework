@@ -27,6 +27,7 @@ Compose 2.24 or later is required (Daniel's ruling, Task 5 Step 4); an older one
 rather than skipping it.
 """
 
+import ipaddress
 import json
 import re
 import secrets
@@ -41,9 +42,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gameframework.services.orchestrator import CONNECT_TIMEOUT_SECONDS, command_bound_seconds
+
 from ..stack.compose_cli import COMPOSE_FILE, REPO, REQUIRED, compose, socket_gid
 
 COMPOSE_MINIMUM = (2, 24)
+
+# The proxy's address on the players' network. Fixed, because `start` replaces the proxy: the agent
+# gives the new container the address the old one was given, not one the daemon chose (§5.6), and a
+# client that was told where the edge is finds it there afterwards.
+EDGE_ADDRESS = str(ipaddress.ip_network(REQUIRED["GF_PLAYER_NETWORK_CIDR"])[10])
 
 # The stack's vault key: the run preflight and the start job refuse to go on without one. A test
 # value of the key's form (`<version>:<base64 of 32 bytes>`), never an installation's.
@@ -152,37 +160,60 @@ class Stack:
     client: str
     images: dict[str, str]
 
-    def compose(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return compose(*args, env=self.env, project=self.project, timeout=1800)
+    def compose(self, *args: str, timeout: float = 1800) -> subprocess.CompletedProcess[str]:
+        return compose(*args, env=self.env, project=self.project, timeout=timeout)
 
-    def services(self) -> dict[str, dict[str, Any]]:
+    def services(self, timeout: float = 1800) -> dict[str, dict[str, Any]]:
         """Every container of the project, running or not, by service."""
-        listed = self.compose("ps", "--all", "--format", "json").stdout
+        listed = self.compose("ps", "--all", "--format", "json", timeout=timeout).stdout
         rows = [json.loads(line) for line in listed.splitlines() if line.strip()]
         return {row["Service"]: row for row in rows}
 
-    def container(self, service: str) -> str:
-        return self.services()[service]["Name"]
+    def container(self, service: str, timeout: float = 1800) -> str:
+        return self.services(timeout)[service]["Name"]
 
     def inspect(self, container: str) -> dict[str, Any]:
         return json.loads(docker("inspect", container).stdout)[0]
 
-    def command(self, name: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def command(
+        self, name: str, body: dict[str, Any], timeout: float = 300, margin: float = 30
+    ) -> tuple[int, dict[str, Any]]:
         """A command to the agent, as the backend and the worker send it: over the control plane,
-        with the shared secret."""
+        with the shared secret. `timeout` is how long it may take; one that takes longer raises.
+        The agent gives some commands more than the default (orchestrator-agent-contract.md §1).
+        The process that runs the call may last `margin` longer, and no longer."""
         output = docker(
-            "exec", self.client, "curl", "--silent", "--max-time", "300",
+            "exec", self.client, "curl", "--silent", "--max-time", str(timeout),
             "--header", f"Authorization: Bearer {REQUIRED['GF_AGENT_SECRET']}",
             "--header", "Content-Type: application/json", "--data-binary", json.dumps(body),
             "--write-out", "\n%{http_code}",
             f"http://{self.agent_address}:8000/v1/commands/{name}",
+            timeout=timeout + margin,
         ).stdout  # fmt: skip
         text, _, status = output.rpartition("\n")
         return int(status), json.loads(text)
 
 
+def _fixture_images(registry: str) -> dict[str, str]:
+    """The suites' minigame images, built and pushed to a registry of that name."""
+    ensure_present(REGISTRY_IMAGE)
+    docker(
+        "run", "--detach", "--name", registry, "--publish", f"{REGISTRY_PORT}:5000",
+        REGISTRY_IMAGE,
+    )  # fmt: skip
+    wait_for_registry()
+    images = {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
+    images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
+    images[LIFECYCLE_WEB] = pushed(LIFECYCLE_WEB, FIXTURES / LIFECYCLE_WEB)
+    images[CALLBACK_WEB] = pushed(CALLBACK_WEB, FIXTURES / CALLBACK_WEB)
+    return images
+
+
 @contextmanager
-def production_stack() -> Generator[Stack]:
+def production_stack(*, fixtures: bool = True) -> Generator[Stack]:
+    """The stack, up. With `fixtures` the suites' own minigame images are built and pushed to a
+    registry beside it; without, neither exists and `images` is empty: what a run of released games
+    needs comes from where they were released."""
     version = compose_version()
     assert version >= COMPOSE_MINIMUM, f"Compose {version} is older than {COMPOSE_MINIMUM}"
     project = f"gfh4-{secrets.token_hex(4)}"
@@ -193,19 +224,9 @@ def production_stack() -> Generator[Stack]:
     agent_address = resolved["services"]["agent"]["networks"]["control-plane"]["ipv4_address"]
     images: dict[str, str] = {}
     try:
-        ensure_present(REGISTRY_IMAGE)
         ensure_present(PYTHON_IMAGE)
-        docker(
-            "run", "--detach", "--name", registry, "--publish", f"{REGISTRY_PORT}:5000",
-            REGISTRY_IMAGE,
-        )  # fmt: skip
-        wait_for_registry()
-        images.update(
-            {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
-        )
-        images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
-        images[LIFECYCLE_WEB] = pushed(LIFECYCLE_WEB, FIXTURES / LIFECYCLE_WEB)
-        images[CALLBACK_WEB] = pushed(CALLBACK_WEB, FIXTURES / CALLBACK_WEB)
+        if fixtures:
+            images.update(_fixture_images(registry))
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -220,7 +241,7 @@ def production_stack() -> Generator[Stack]:
     finally:
         docker("rm", "--force", client, check=False)
         compose(
-            "down", "--volumes", "--remove-orphans",
+            "down", "--volumes", "--remove-orphans", "--rmi", "local",
             env=env, files=(COMPOSE_FILE,), project=project, check=False, timeout=600,
         )  # fmt: skip
         docker("rm", "--force", "--volumes", registry, check=False)
@@ -529,7 +550,7 @@ def player_network(stack: Stack) -> Generator[Player]:
     proxy = stack.container("traefik")
     try:
         docker("network", "create", "--subnet", REQUIRED["GF_PLAYER_NETWORK_CIDR"], network)
-        docker("network", "connect", network, proxy)
+        docker("network", "connect", "--ip", EDGE_ADDRESS, network, proxy)
         docker(
             "run", "--detach", "--name", client, "--network", network,
             "--entrypoint", "sleep", PYTHON_IMAGE, "7200",
@@ -540,6 +561,24 @@ def player_network(stack: Stack) -> Generator[Player]:
         docker("rm", "--force", client, check=False)
         docker("network", "disconnect", "--force", network, proxy, check=False)
         docker("network", "rm", network, check=False)
+
+
+@contextmanager
+def ssh_client(
+    name: str, network: str, image: str, hosts: dict[str, str] | None = None
+) -> Generator[None]:
+    """A throwaway container holding the `ssh` client, on the player network. Removed before the
+    network is: a network with a container on it is not removed. `hosts` are the names it knows
+    beside the network's own, each with its address."""
+    known = [f"--add-host={host}:{address}" for host, address in (hosts or {}).items()]
+    docker(
+        "run", "--detach", "--name", name, "--network", network, *known,
+        "--entrypoint", "sleep", image, "1800",
+    )  # fmt: skip
+    try:
+        yield
+    finally:
+        docker("rm", "--force", name, check=False)
 
 
 # --- Task 8 Step 3: what Traefik made of the backend's configuration ---------------------------
@@ -1125,12 +1164,16 @@ def start_through_route(stack: Stack, prepared: dict[str, Any]) -> dict[str, Any
 # --- Task 10 Step 4: watching a start from outside --------------------------------------------
 
 
-def sql(stack: Stack, statement: str) -> str:
+def sql(stack: Stack, statement: str, *, read_only: bool = False, timeout: float = 600) -> str:
     """One statement against the stack's database, through psql in its own container: the rows as
-    a test outside the stack sees them, with no application in between."""
+    a test outside the stack sees them, with no application in between. With `read_only` the
+    database itself refuses a statement that would write."""
+    session = ["--env", "PGOPTIONS=-c default_transaction_read_only=on"] if read_only else []
     return docker(
-        "exec", f"{stack.project}-db-1", "psql", "--username", "gameframework", "--dbname",
-        "gameframework", "--no-align", "--tuples-only", "--command", statement,
+        "exec", *session, f"{stack.project}-db-1",
+        "psql", "--username", "gameframework", "--dbname", "gameframework",
+        "--no-align", "--tuples-only", "--command", statement,
+        timeout=timeout,
     ).stdout.strip()  # fmt: skip
 
 
@@ -1163,6 +1206,51 @@ def managed(*kind: str) -> list[str]:
     return sorted({line for line in listed.splitlines() if line})
 
 
+def remove_instances(
+    stack: Stack, instances: list[str], seconds: float | None = None
+) -> dict[str, str]:
+    """Each instance removed through the agent, and no row written. Answers what could not be
+    confirmed: the instances the agent did not answer `200` for, each with its last answer.
+
+    Without `seconds` each is asked for once. With them, an answer that asking again can change —
+    `5xx`, the agent's transient class (contract §7), or none at all — is asked for again; a deploy
+    still under way holds its instance and answers `instance_busy`. No removal begins after
+    `seconds`. One that has begun gets the whole of what the worker would give it, so all of it is
+    over within `seconds` and one call's time; one cut short is not confirmed, as the agent may
+    still be at it."""
+    deadline = None if seconds is None else time.monotonic() + seconds
+    asked, unconfirmed = list(instances), dict[str, str]()
+    while True:
+        again: list[str] = []
+        for instance_id in asked:
+            limit: dict[str, float] = {}
+            if deadline is not None:
+                if time.monotonic() >= deadline:
+                    unconfirmed.setdefault(instance_id, "not asked for, the time was up")
+                    continue
+                # The contract's caller waits for the connection and then for the answer, and the
+                # process that does both lasts as long as that together.
+                limit = {
+                    "timeout": command_bound_seconds("remove_instance") - CONNECT_TIMEOUT_SECONDS,
+                    "margin": CONNECT_TIMEOUT_SECONDS,
+                }
+            body = {"instance_id": instance_id}
+            try:
+                status, answer = stack.command("remove_instance", body, **limit)
+            except (subprocess.SubprocessError, ValueError):
+                status, unconfirmed[instance_id] = 0, "no answer"
+            else:
+                unconfirmed[instance_id] = f"{status} {answer.get('code')}"
+            if status == 200:
+                del unconfirmed[instance_id]
+            elif status == 0 or status >= 500:
+                again.append(instance_id)
+        asked = again
+        if not asked or deadline is None or time.monotonic() >= deadline:
+            return unconfirmed
+        time.sleep(1)
+
+
 def remove_every_instance(stack: Stack) -> None:
     """Every instance the agent holds, removed through the agent: a test's own clean-up, so the
     next one starts on a stack that carries no instance (the agent refuses a changed entrypoint
@@ -1172,9 +1260,8 @@ def remove_every_instance(stack: Stack) -> None:
     handles (data-model.md §3.15) — because the next `start` is refused while an instance of
     another run still holds a credential, and a test that flips a run to `finished` with SQL has
     run no `finish` job to do it."""
-    for instance_id in sorted({*managed("container"), *managed("network")}):
-        status, answer = stack.command("remove_instance", {"instance_id": instance_id})
-        assert status == 200, answer
+    unconfirmed = remove_instances(stack, sorted({*managed("container"), *managed("network")}))
+    assert unconfirmed == {}
     sql(
         stack,
         "update minigame_instance set management_token_encrypted = null, "

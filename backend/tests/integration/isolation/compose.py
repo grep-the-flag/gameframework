@@ -190,7 +190,7 @@ def published(stack: Stack, container: str) -> set[int]:
     assert not found["HostConfig"]["PublishAllPorts"], container
     maps = (found["HostConfig"]["PortBindings"], found["NetworkSettings"]["Ports"])
     return {
-        int(binding["HostPort"])
+        int(binding["HostPort"] or 0)  # 0: whichever the daemon picks
         for bound in maps
         for bindings in (bound or {}).values()
         for binding in bindings or []

@@ -44,6 +44,7 @@ from ..conftest import (
     make_team_challenge,
     make_user,
 )
+from ..leaks import holds
 
 PATH = "/api/v1/me/team/rewards"
 SOLVED = TeamChallengeState.solved
@@ -308,7 +309,7 @@ def test_the_certificate_is_served_without_its_private_key(game: Game, client: T
             )
         ]
     }
-    assert value["private_key"] not in response.text  # the one member only the consumer holds
+    assert not holds(response.json(), value["private_key"])  # the one only the consumer holds
 
 
 # ======================================================== absent by construction: another team

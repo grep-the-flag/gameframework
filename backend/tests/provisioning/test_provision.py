@@ -30,6 +30,7 @@ from gameframework.db.models.play import TeamChallengeState, VaultEntry
 from gameframework.db.models.runs import RunStatus
 from gameframework.services import jobs, provisioning
 
+from ..leaks import holds
 from .conftest import T0, World
 
 State = TeamChallengeState
@@ -285,9 +286,8 @@ def test_a_consumer_never_receives_private_player_material(make_world: MakeWorld
 
     world.run_job()
 
-    sent = json.dumps(world.body())
-    assert keypair["private_key"] not in sent
-    assert password["password"] not in sent
+    assert not holds(world.body(), keypair["private_key"])
+    assert not holds(world.body(), password["password"])
 
 
 def test_a_consumed_value_missing_from_the_vault_is_a_named_permanent_error_not_a_generation(

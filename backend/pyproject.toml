@@ -67,11 +67,12 @@ executionEnvironments = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "--cov=gameframework --cov-report=term-missing --cov-fail-under=97 -m 'not integration and not playthrough'"
+addopts = "--cov=gameframework --cov-report=term-missing --cov-fail-under=97 -m 'not integration and not playthrough and not isolation'"
 testpaths = ["tests"]
 markers = [
     "integration: H4 — brings the production stack up from compose.yaml on a real Docker daemon. Deselected by default; CI's integration job runs it with `-m \"integration and not fault\"`, and a missing daemon fails it.",
     "playthrough: H7 — plays the demo event with the released games over a stack of its own, so never in one process with `integration`. Deselected by default; run it with `-m playthrough -x`, because the tests walk one event in order.",
+    "isolation: H4/H6 — stands inside the games' containers and tries to get out, and watches sessions across a pause, over the production stack. Deselected by default; run it with `-m isolation`.",
     "fault: kills the worker and waits out a deploy's bound plus a lease (minutes per case); runs in CI's integration-faults job",
 ]
 

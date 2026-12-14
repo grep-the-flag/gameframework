@@ -135,8 +135,11 @@ def test_what_stopping_the_worker_took_comes_off_the_time_for_the_removals(
 
 def test_what_the_agent_did_not_confirm_is_said_to_be_just_that(daemon: Daemon) -> None:
     daemon.unconfirmed = {"i2": "503 instance_busy"}
+    unconfirmed: dict[str, str] = {}
 
-    said = clear(STACK, set())
+    said = clear(STACK, set(), unconfirmed)
+
+    assert unconfirmed == {"i2": "503 instance_busy"}
 
     assert [line for line in said if "i1" in line and "not confirmed" in line] == []
     [unsure] = [line for line in said if "i2" in line]

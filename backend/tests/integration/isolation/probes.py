@@ -263,7 +263,27 @@ def routes(proc: str = "/proc/net") -> dict[str, list[str]]:
         for line in _rows(proc, "if_inet6")
         if line[-1] != "lo"
     }
-    return {"v4": sorted(v4), "v6": sorted(v6), "v6_addresses": sorted(addresses)}
+    devices = {line[0] for line in _rows(proc, "route", skip=1)}
+    return {
+        "v4": sorted(v4),
+        "v6": sorted(v6),
+        "v6_addresses": sorted(addresses),
+        "devices": sorted(devices),
+    }
+
+
+def addresses(proc: str = "/proc/net") -> list[str]:
+    """Every address this machine answers to, loopback's left out: the kernel's own list, which has
+    the second address of an interface as well."""
+    found: set[str] = set()
+    last = ""
+    for line in _rows(proc, "fib_trie"):
+        if line[0] == "|--":
+            last = line[1]
+        elif line[-1] == "LOCAL" and line[0] == "/32":
+            found.add(last)
+    v4 = {address for address in found if not ipaddress.ip_address(address).is_loopback}
+    return sorted(v4) + routes(proc)["v6_addresses"]
 
 
 def udp(proc: str = "/proc/net") -> list[str]:
@@ -289,7 +309,7 @@ def _rows(proc: str, table: str, skip: int = 0) -> Iterator[list[str]]:
         lines = (Path(proc) / table).read_text().splitlines()
     except FileNotFoundError:  # a kernel without IPv6 has no table for it
         return
-    yield from (line.split() for line in lines[skip:])
+    yield from (line.split() for line in lines[skip:] if line.strip())
 
 
 # ------------------------------------------------------------------------------ the container
@@ -442,6 +462,7 @@ PROBES = {
     "resolve": resolve,
     "outside": outside,
     "routes": routes,
+    "addresses": addresses,
     "udp": udp,
     "profile": profile,
     "credentials": credentials,

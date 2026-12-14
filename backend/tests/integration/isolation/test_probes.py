@@ -284,12 +284,30 @@ def test_routes_are_read_as_networks(tmp_path: Path) -> None:
         "v4": ["0.0.0.0/0", "172.30.0.0/16"],
         "v6": ["fe80::/64"],
         "v6_addresses": ["fe80::a"],
+        "devices": ["eth0", "eth1"],
     }
 
 
 def test_a_system_without_ipv6_has_none(tmp_path: Path) -> None:
     (tmp_path / "route").write_text("Iface\tDestination\tGateway \tFlags\n")
-    assert probes.routes(str(tmp_path)) == {"v4": [], "v6": [], "v6_addresses": []}
+    found = probes.routes(str(tmp_path))
+    assert found == {"v4": [], "v6": [], "v6_addresses": [], "devices": []}
+
+
+def test_a_machines_addresses_are_all_it_answers_to_but_loopback(tmp_path: Path) -> None:
+    (tmp_path / "route").write_text("Iface\tDestination\tGateway \tFlags\n")
+    (tmp_path / "if_inet6").write_text(
+        "fd00000000000000000000000000000b 02 40 00 80     eth0\n"
+        "00000000000000000000000000000001 01 80 10 80       lo\n"
+    )
+    (tmp_path / "fib_trie").write_text(
+        "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 10.0.0.0\n        /24 link UNICAST\n"
+        "     |-- 10.0.0.7\n        /32 host LOCAL\n     |-- 10.0.0.8\n        /32 host LOCAL\n"
+        "     |-- 10.0.0.255\n        /32 link BROADCAST\n"
+        "     |-- 127.0.0.1\n        /32 host LOCAL\n"
+        "Local:\n     |-- 10.0.0.7\n        /32 host LOCAL\n"
+    )
+    assert probes.addresses(str(tmp_path)) == ["10.0.0.7", "10.0.0.8", "fd00::b"]
 
 
 def test_udp_sockets_count_when_they_wait_for_anybody_on_more_than_loopback(

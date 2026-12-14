@@ -72,9 +72,10 @@ def last_words(stack: Stack, runs: set[str]) -> list[str]:
     return said
 
 
-def clear(stack: Stack, runs: set[str]) -> list[str]:
+def clear(stack: Stack, runs: set[str], unconfirmed: dict[str, str] | None = None) -> list[str]:
     """Every instance of this stack, removed through the agent. Answers what was done. `runs` gets
-    the runs the stack's database names, while it is there to ask."""
+    the runs the stack's database names, while it is there to ask, and `unconfirmed` the instances
+    the agent did not confirm, each with its answer."""
     began = time.monotonic()
     said = [_stop_the_worker(stack)]
     try:
@@ -89,10 +90,12 @@ def clear(stack: Stack, runs: set[str]) -> list[str]:
     except FAILED:
         return [*said, "the database did not say which instances there were"]
     left = REMOVING_SECONDS - (time.monotonic() - began)
-    unconfirmed = remove_instances(stack, instances, seconds=left)
+    open_still = remove_instances(stack, instances, seconds=left)
+    if unconfirmed is not None:
+        unconfirmed.update(open_still)
     for instance in instances:
-        if instance in unconfirmed:
-            said.append(f"instance {instance}: not confirmed, {unconfirmed[instance]}")
+        if instance in open_still:
+            said.append(f"instance {instance}: not confirmed, {open_still[instance]}")
         else:
             said.append(f"instance {instance}: removed by the agent")
     return said

@@ -2,14 +2,15 @@
 of the framework or a page of a game, each taken by the person it belongs to."""
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from ..harness import Stack
 from .board import requests, solve
-from .person import Answer, Connection, Person, captain, connection, until
+from .person import Answer, Connection, NoAnswer, NoRoute, Person, captain, connection, until
+from .secret import Secret
 
 RUNNING_SECONDS = 180
 PROVISIONED_SECONDS = 90
@@ -27,11 +28,11 @@ DROP_IN = "/var/lib/gameframework/dropin"
 
 @dataclass(frozen=True)
 class Loot:
-    """What a solved challenge yields. The value is compared like the rest and never printed."""
+    """What a solved challenge yields."""
 
     name: str
     type: str
-    value: dict[str, str] = field(repr=False)
+    value: Secret[dict[str, str]]
     challenge: str | None = None  # the framework says it, a game does not know it
 
 
@@ -39,10 +40,12 @@ class Staff:
     """The administrator, who prepares and starts, and the gameadmin, who has the roster and looks
     after the event while it runs."""
 
-    def __init__(self, stack: Stack, admin: Person, supervisor: Person) -> None:
+    def __init__(self, stack: Stack, admin: Person, supervisor: Person, runs: set[str]) -> None:
+        """`runs` is where the ids of the runs go that are made here, for who clears up."""
         self._stack = stack
         self.admin = admin
         self.supervisor = supervisor
+        self._runs = runs
 
     def install(self, manifests: Path) -> dict[str, Any]:
         self._stack.compose("cp", f"{manifests}/.", f"backend:{DROP_IN}")
@@ -53,7 +56,9 @@ class Staff:
         file = ("event.yaml", event)
         definition = self.admin.api("POST", "/event-definitions/import", upload=file)["id"]
         self.admin.api("POST", f"/event-definitions/{definition}/publish")
-        return self.admin.api("POST", f"/event-definitions/{definition}/runs")["id"]
+        run = self.admin.api("POST", f"/event-definitions/{definition}/runs")["id"]
+        self._runs.add(run)
+        return run
 
     def enrol(self, run: str, *names: str) -> dict[str, dict[str, str]]:
         """Whom the import made of the names: the ids and handles, by name."""
@@ -77,7 +82,13 @@ class Staff:
             now = self.admin.api("GET", "/event")["run"]
             return (now["id"], now["status"]) == (run, "running")
 
-        until("the run to be running", running, RUNNING_SECONDS)
+        # Meanwhile the proxy is replaced: it is gone, and then back and without routes. Nowhere
+        # else is either of them an answer to wait past.
+        until("the run to be running", running, RUNNING_SECONDS, not_yet=(NoAnswer, NoRoute))
+
+    def games(self) -> dict[str, Any]:
+        """Where the games of the run live and how they are."""
+        return self.supervisor.api("GET", "/minigames?limit=200")
 
     def code_for(self, user_id: str) -> str:
         return self.supervisor.api("POST", "/auth/otp", json={"user_id": user_id})["otp"]
@@ -113,6 +124,7 @@ class Player:
         # The domain the player is on already: everything of the event is under it.
         self._domain = (urlsplit(app).hostname or "").partition(".")[2]
         self._at: Connection | None = None
+        self._given: list[Loot] = []
 
     # ------------------------------------------------------------ the framework
 
@@ -153,7 +165,10 @@ class Player:
     def loot(self) -> list[Loot]:
         """What the framework holds for the team."""
         items = self.person.api("GET", "/me/team/rewards")["items"]
-        return [Loot(i["name"], i["type"], i["value"], i["challenge_id"]) for i in items]
+        self._given = [
+            Loot(i["name"], i["type"], Secret(i["value"]), i["challenge_id"]) for i in items
+        ]
+        return self._given
 
     # ------------------------------------------------------------ the puzzle
 
@@ -190,7 +205,16 @@ class Player:
         board = self.board()
         answer = self.move(board["moves"], solve(board["tiles"]))
         assert answer["solved"] is True
-        return [Loot(i["name"], i["type"], i["value"]) for i in answer["loot"]]
+        self._given = [Loot(i["name"], i["type"], Secret(i["value"])) for i in answer["loot"]]
+        return self._given
+
+    def take_the_key(self) -> None:
+        """The private half of the pair this player was given last, by the game that was won or by
+        the framework, put where their `ssh` finds it. No other key can be put there: what a test
+        has read in a container is for comparing."""
+        assert self._given, f"{self.person.name} has no key"
+        [pair] = self._given
+        self.person.keep_key(pair.value.part("private_key"))
 
     # ------------------------------------------------------------ the box
 
@@ -199,10 +223,19 @@ class Player:
         self._at = connection(challenge["text"][self.language])
         return self._at
 
+    def knock(self) -> str:
+        return self.person.knock(self.at)
+
     @property
     def at(self) -> Connection:
         assert self._at is not None, "nobody logs in before they have read where"
         return self._at
+
+    @property
+    def refusal(self) -> tuple[int, str]:
+        """How a login ends when the game does not know the player's key: these words and no
+        others, of a missing key file or a name not found least of all."""
+        return 255, f"{self.at.user}@{self.at.host}: Permission denied (publickey)."
 
     def log_in(self) -> str:
         """Who one is at the other end."""
@@ -218,8 +251,8 @@ class Player:
         except AssertionError as error:
             raise AssertionError(f"{error}: {last[-1].strip()}") from None
 
-    def is_let_in(self) -> tuple[int, str]:
-        """One try: what `ssh` ended with, and what it said."""
+    def try_to_log_in(self) -> tuple[int, str]:
+        """Once: what `ssh` ended with, and what it said."""
         tried = self.person.ssh(self.at, "true")
         return tried.returncode, tried.stderr.strip()
 
@@ -229,14 +262,14 @@ class Player:
         done = self.person.ssh(self.at, f"cat > {path}", given="#!/bin/sh\ncat ~/flag\n")
         assert done.returncode == 0, done.stderr
 
-    def wait_for_the_flag(self) -> str:
-        def flag() -> str | None:
+    def wait_for_the_flag(self) -> Secret[str]:
+        def flag() -> Secret[str] | None:
             log = self.person.ssh(self.at, "cat /opt/maintenance/$(id -gn)/maintenance.log").stdout
             found = re.search(r"^[A-Z2-7]{32}$", log, re.M)
-            return found[0] if found else None
+            return Secret(found[0]) if found else None
 
         return until(f"{self.person.name} to find the flag in the log", flag, FLAG_SECONDS)
 
-    def submit(self, order: int, flag: str) -> None:
+    def submit(self, order: int, flag: Secret[str]) -> None:
         path = f"/challenges/{self.challenge(order)['id']}/flag"
         assert self.person.api("POST", path, json={"flag": flag}) == {"state": "solved"}

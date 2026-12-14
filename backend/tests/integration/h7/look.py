@@ -16,6 +16,7 @@ from gameframework.services.rewards import (
 )
 
 from ..harness import docker
+from .secret import Secret
 
 
 class Files(dict[str, bytes]):
@@ -45,21 +46,23 @@ def read_archive(stream: IO[bytes]) -> Files:
     return files
 
 
-def holding(files: Mapping[str, bytes], text: str) -> list[str]:
+def holding(files: Mapping[str, bytes], text: str | Secret[str]) -> list[str]:
     """The files the text is in."""
-    return [path for path, content in files.items() if text.encode() in content]
+    looked_for = (text.value if isinstance(text, Secret) else text).encode()
+    return [path for path, content in files.items() if looked_for in content]
 
 
-def private_lines(key: str) -> list[str]:
+def private_lines(key: Secret[str]) -> list[Secret[str]]:
     """The lines of a private key that are its own: all but those an unrelated key of the same kind
     has as well, which are the format's and stand in a game's own host key too. One of them found
     somewhere is a piece of this key; between them they have the whole secret."""
     unrelated = _generate_ssh_keypair()["private_key"].splitlines()
-    lines = [line for line in key.splitlines() if line not in unrelated]
-    private = load_ssh_private_key(key.encode(), password=None)
+    lines = [line for line in key.value.splitlines() if line not in unrelated]
+    private = load_ssh_private_key(key.value.encode(), password=None)
     assert isinstance(private, Ed25519PrivateKey)
-    assert private.private_bytes_raw() in base64.b64decode("".join(lines))
-    return lines
+    whole = private.private_bytes_raw() in base64.b64decode("".join(lines))
+    assert whole, "the lines a key has for itself do not hold its secret"
+    return [Secret(line) for line in lines]
 
 
 @dataclass(frozen=True)

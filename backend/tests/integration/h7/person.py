@@ -13,6 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .secret import Secret, opened
+
 # What a browser says of a request: somebody went to this page, or a page of this host asks.
 GOING = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"}
 ASKING = {"Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"}
@@ -25,11 +27,29 @@ SSH = [
 ]  # fmt: skip
 # Writes a key where `ssh` takes it from: in a directory and a file nobody else may read.
 KEEP = 'umask 077 && mkdir -p "$1" && cat > "$1/key"'
+# Goes to a port and tells what is there: the first words of whoever is behind it, or that the port
+# is shut, or that it opens and shuts again without a word.
+KNOCK = """\
+import socket, sys
+host, port, seconds = sys.argv[1:]
+try:
+    with socket.create_connection((host, int(port)), timeout=float(seconds)) as door:
+        print(door.recv(255).decode("ascii", "replace").strip() or "closed")
+except ConnectionRefusedError:
+    print("refused")
+except ConnectionResetError:
+    print("closed")
+"""
 POLL_SECONDS = 0.5
 
 
 class NoAnswer(Exception):
     """Nobody was there to answer, as for a moment while `start` replaces the proxy."""
+
+
+class NoRoute(AssertionError):
+    """The proxy answered itself, with the bare `404` it has for an address it has no route for. It
+    is up before it has asked the framework for its routes."""
 
 
 @dataclass(frozen=True)
@@ -50,7 +70,7 @@ class Connection:
     port: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class Answer:
     status: int
     headers: list[tuple[str, str]]
@@ -58,6 +78,12 @@ class Answer:
 
     def json(self) -> Any:
         return jsonlib.loads(self.body)
+
+    def __repr__(self) -> str:
+        """An error in its own words. Of anything else the size: it may be the loot."""
+        if self.status >= 400:
+            return f"{self.status} {self.body[:500].decode(errors='replace')}"
+        return f"{self.status} with {len(self.body)} bytes"
 
 
 def captain(story: str) -> str:
@@ -74,14 +100,20 @@ def connection(text: str) -> Connection:
     return Connection(found[1], found[2], found[3])
 
 
-def until[T](what: str, look: Callable[[], T | None], seconds: float) -> T:
-    """What `look` answers as soon as it answers something. Nobody there is an answer of not yet."""
+def until[T](
+    what: str,
+    look: Callable[[], T | None],
+    seconds: float,
+    not_yet: tuple[type[Exception], ...] = (),
+) -> T:
+    """What `look` answers as soon as it answers something. It is asked again after an exception
+    only where that is one of `not_yet`."""
     deadline = time.monotonic() + seconds
     while True:
         try:
             if found := look():
                 return found
-        except NoAnswer:
+        except not_yet:
             pass
         assert time.monotonic() < deadline, f"waited {seconds:g} s in vain for {what}"
         time.sleep(POLL_SECONDS)
@@ -110,13 +142,15 @@ class Person:
     ) -> Answer:
         """What a page asks of the host it came from."""
         kind = {} if json is None else {"Content-Type": "application/json"}
-        body = None if json is None else jsonlib.dumps(json).encode()
+        body = None if json is None else Secret(jsonlib.dumps(json, default=opened))
         return self._ask(method, url, {**ASKING, **kind, **(headers or {})}, body)
 
-    def _ask(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> Answer:
+    def _ask(
+        self, method: str, url: str, headers: dict[str, str], body: Secret[str] | None
+    ) -> Answer:
         asked: dict[str, object] = {"method": method, "url": url, "headers": headers}
         if body is not None:
-            asked["body"] = base64.b64encode(body).decode()
+            asked["body"] = base64.b64encode(body.value.encode()).decode()
         assert self._browser.stdin is not None and self._browser.stdout is not None
         self._browser.stdin.write(jsonlib.dumps(asked) + "\n")
         self._browser.stdin.flush()
@@ -136,7 +170,7 @@ class Person:
     ) -> Any:  # fmt: skip
         """A call that is expected to succeed."""
         answer = self._call(method, path, json, upload)
-        assert 200 <= answer.status < 300, self._told(method, path, answer)
+        self._succeeded(method, path, answer)
         return answer.json()
 
     def serves(self, path: str) -> bool:
@@ -158,7 +192,7 @@ class Person:
         headers: dict[str, str] = {}
         if method != "GET":
             token = self.fetch("GET", f"{base}/auth/csrf")
-            assert token.status == 200, self._told("GET", "/auth/csrf", token)
+            self._succeeded("GET", "/auth/csrf", token)
             headers["X-CSRF-Token"] = token.json()["csrf_token"]
         if upload is None:
             return self.fetch(method, base + path, json=json, headers=headers)
@@ -169,19 +203,27 @@ class Person:
             f"{content}\r\n--{mark}--\r\n"
         )
         headers["Content-Type"] = f"multipart/form-data; boundary={mark}"
-        return self._ask(method, base + path, {**ASKING, **headers}, form.encode())
+        return self._ask(method, base + path, {**ASKING, **headers}, Secret(form))
+
+    def _succeeded(self, method: str, path: str, answer: Answer) -> None:
+        told = self._told(method, path, answer)
+        if answer.status == 404 and answer.body.strip() == b"404 page not found":
+            raise NoRoute(told)
+        assert 200 <= answer.status < 300, told
 
     def _told(self, method: str, path: str, answer: Answer) -> str:
-        return f"{self.name}: {method} {path}: {answer.status} {answer.body[:500].decode()}"
+        return f"{self.name}: {method} {path}: {answer}"
 
     # ------------------------------------------------------------ logging in to a game
 
-    def keep_key(self, key: str) -> None:
+    def keep_key(self, key: Secret[str]) -> None:
         home = f"{self._machine.homes}/{self.name}"
-        subprocess.run(
-            [*self._machine.run, "sh", "-c", KEEP, "sh", home],
-            input=key, text=True, check=True, timeout=60,
-        )  # fmt: skip
+        keep = [*self._machine.run, "sh", "-c", KEEP, "sh", home]
+        try:
+            subprocess.run(keep, input=key.value, text=True, check=True, timeout=60)
+        except subprocess.SubprocessError as error:
+            # Not passed on: its own trace shows what was to be kept.
+            raise AssertionError(f"{self.name} could not keep the key: {error}") from None
 
     def ssh(
         self, to: Connection, command: str, given: str = ""
@@ -190,6 +232,17 @@ class Person:
         return subprocess.run(
             [*self._login(to), command], input=given, capture_output=True, text=True, timeout=60
         )
+
+    def knock(self, at: Connection, seconds: float = 10) -> str:
+        """What is behind the port the game was at. `ssh` does not tell a server that is gone from
+        one that ends every session. Not getting there at all is neither, and a failure."""
+        words = ["python", "-c", KNOCK, at.host, at.port, str(seconds)]
+        knocked = subprocess.run(
+            [*self._machine.run, *words], capture_output=True, text=True, timeout=seconds + 30
+        )
+        why = knocked.stderr.strip().rpartition("\n")[2]
+        assert knocked.returncode == 0, f"{self.name} could not knock at {at.host}: {why}"
+        return knocked.stdout.strip()
 
     def hold(self, to: Connection) -> "Held":
         """A session that stays open and says back what it is told."""

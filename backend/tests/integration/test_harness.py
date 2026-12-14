@@ -53,17 +53,23 @@ class Agent:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, **answers: list[Any]) -> None:
         self.calls: list[str] = []
+        self.times: list[float] = []
+        self.now, self.takes = 1000.0, 0.0  # the clock, and what a call adds to it
         self.answers = answers
+        monkeypatch.setattr(harness.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(Stack, "command", self.command)
         monkeypatch.setattr(harness.time, "sleep", self.wait)
 
     def wait(self, seconds: float) -> None:
-        """No test waits for an agent that only plays busy."""
+        """No test waits for an agent that only plays busy; its clock goes on."""
+        self.now += seconds
 
     def command(self, name: str, body: dict[str, Any], timeout: float = 300) -> Any:
         assert name == "remove_instance"
         instance = body["instance_id"]
         self.calls.append(instance)
+        self.times.append(timeout)
+        self.now += self.takes
         script = self.answers[instance]
         return script.pop(0) if len(script) > 1 else script[0]
 
@@ -92,7 +98,7 @@ def test_one_that_stays_busy_is_named_with_the_answer_and_stops_no_other(
 ) -> None:
     agent = Agent(monkeypatch, a=[BUSY], b=[GONE])
 
-    assert remove_instances(stack(), ["a", "b"], seconds=0) == {"a": "503 instance_busy"}
+    assert remove_instances(stack(), ["a", "b"]) == {"a": "503 instance_busy"}
     assert agent.calls == ["a", "b"]  # no time given: one question each
 
 
@@ -115,4 +121,28 @@ def test_an_agent_that_does_not_answer_is_named_and_not_raised(
 
     monkeypatch.setattr(Stack, "command", silent)
 
-    assert remove_instances(stack(), ["a"], seconds=0) == {"a": "no answer"}
+    assert remove_instances(stack(), ["a"]) == {"a": "no answer"}
+
+
+def test_all_removals_together_take_no_longer_than_they_were_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first takes nearly all of the time: the second gets what is left of it, and the third is
+    not asked for any more and said not to have been."""
+    agent = Agent(monkeypatch, a=[GONE], b=[BUSY], c=[GONE])
+    agent.takes = 70
+
+    unconfirmed = remove_instances(stack(), ["a", "b", "c"], seconds=100)
+
+    assert agent.calls == ["a", "b"]
+    assert agent.times == [75, 30]  # what the worker gives this command, and what was left
+    assert unconfirmed == {"b": "503 instance_busy", "c": "not asked for, the time was up"}
+
+
+def test_an_instance_that_stays_busy_is_asked_for_until_the_time_is_up_and_not_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = Agent(monkeypatch, a=[BUSY])
+    agent.takes = 9
+    assert remove_instances(stack(), ["a"], seconds=30) == {"a": "503 instance_busy"}
+    assert len(agent.calls) == 3

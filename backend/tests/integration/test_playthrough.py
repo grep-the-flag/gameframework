@@ -10,7 +10,6 @@ The tests walk one event in order, each leaving the state the next stands on: ru
 They bring up a stack of their own and need a daemon without another one.
 """
 
-import difflib
 import json
 import subprocess
 import time
@@ -23,19 +22,22 @@ import yaml
 
 from ..stack.compose_cli import REQUIRED
 from .h7.board import solve
-from .h7.clearing import clear, last_words, sweep
+from .h7.clearing import clear, images_as_they_were, last_words, sweep
 from .h7.event import FINISH_SECONDS, TEARDOWN_SECONDS, Loot, Player, Staff
 from .h7.look import Files, Object, files_of, holding, objects, private_lines, volumes_of
 from .h7.person import Connection, Held, Machine, Person, until
 from .h7.released import (
     PLATFORMS,
+    PULLING_SECONDS,
     Game,
+    difference,
     image_at_the_tag,
     manifest_at_the_tag,
     pinned,
     pull,
     with_digest,
 )
+from .h7.secret import Secret
 from .harness import (
     EDGE_ADDRESS,
     REPO,
@@ -77,9 +79,11 @@ def tell(request: pytest.FixtureRequest) -> Tell:
 
 @dataclass
 class End:
-    """Whether the last test has passed. Until then a run that stops has failed."""
+    """Whether the last test has passed. Until then a run that stops has failed, and what is
+    cleared up behind it are the runs the test has created, by their ids."""
 
     reached: bool = False
+    runs: set[str] = field(default_factory=set[str])
 
 
 @pytest.fixture(scope="module")
@@ -93,23 +97,19 @@ def stack(end: End, tell: Tell) -> Iterator[Stack]:
     end it is cleared up, and what that took is told."""
     left = objects()
     assert left == [], f"the daemon still has another run's instances: {left}"
-    here = {game.reference for game in GAMES if image_is_here(game)}
-    try:
-        with production_stack(fixtures=False) as running:
-            assert running.up.returncode == 0, running.up.stderr[-4000:]
-            yield running
+    project: str | None = None
+    with images_as_they_were([game.reference for game in GAMES]):
+        try:
+            with production_stack(fixtures=False) as running:
+                project = running.project
+                assert running.up.returncode == 0, running.up.stderr[-4000:]
+                yield running
+                if not end.reached:
+                    tell("\n".join(last_words(running)))
+                    tell("\n".join(clear(running, end.runs)))
+        finally:
             if not end.reached:
-                tell("\n".join([*last_words(running), *clear(running)]))
-    finally:
-        if not end.reached:
-            tell("\n".join(["the stack is down", *sweep()]))
-        for game in GAMES:
-            if game.reference not in here:
-                docker("image", "rm", game.reference, check=False)
-
-
-def image_is_here(game: Game) -> bool:
-    return docker("image", "inspect", game.reference, check=False).returncode == 0
+                tell("\n".join(sweep(project, end.runs)))
 
 
 @pytest.fixture(scope="module")
@@ -159,18 +159,16 @@ def test_the_games_are_the_released_ones(game: Game) -> None:
     """Each pinned manifest is the one at its tag with that tag's digest in it, and the digest
     stands for both platforms. A failure says whether somebody did not answer or what differs."""
     released = with_digest(manifest_at_the_tag(game), game.digest)
-    differences = difflib.unified_diff(
-        released.splitlines(), game.manifest.splitlines(), "released", "pinned here", lineterm=""
-    )
-    assert "\n".join(differences) == ""
+    assert difference(released, game.manifest) == ""
     digest, platforms = image_at_the_tag(game)
     assert digest == game.digest, f"{game.image}:{game.tag} is not what is pinned here"
     assert platforms >= PLATFORMS
 
 
 def test_the_images_are_pulled(stack: Stack) -> None:
+    last_start = time.monotonic() + PULLING_SECONDS
     for game in GAMES:
-        assert pull(stack, game.reference)["digest"] == game.digest
+        assert pull(stack, game.reference, last_start)["digest"] == game.digest
 
 
 def test_staff_log_in_at_the_edge_each_with_a_session_of_their_own(
@@ -182,7 +180,7 @@ def test_staff_log_in_at_the_edge_each_with_a_session_of_their_own(
     username, password = first_administrator(stack).stdout.split()
     assert username == "admin"
 
-    admin.api("POST", "/auth/login", json={"username": username, "password": password})
+    admin.api("POST", "/auth/login", json={"username": username, "password": Secret(password)})
     first = admin.api("GET", "/auth/session")
     assert (first["role"], first["must_change_password"]) == ("admin", False)
     read_again = first_administrator(stack).returncode
@@ -214,7 +212,7 @@ def test_a_look_changes_nothing_and_finds_what_is_there(stack: Stack, machine: M
     assert "read-only transaction" in refused.value.stderr
 
     keeper = Person(machine, "keeper")
-    keeper.keep_key("a line nobody else has\n")
+    keeper.keep_key(Secret("a line nobody else has\n"))
     keeper.leave()
     files = files_of(machine.run[-1])
     assert holding(files, "a line nobody else has") == ["home/keeper/key"]
@@ -241,9 +239,10 @@ class Team:
     id: str
     handle: str
     handles: dict[str, str]  # of its players, by name
-    # Neither is printed when a comparison fails.
-    key: dict[str, str] = field(default_factory=dict[str, str], repr=False)
-    flag: str = field(default="", repr=False)
+    # The pair as A's container holds it. What the players are given is compared with it; what they
+    # log in with is what they were given.
+    key_seen: Secret[dict[str, str]] = field(init=False, repr=False)
+    flag: Secret[str] = field(init=False, repr=False)
 
     @property
     def record(self) -> str:
@@ -260,6 +259,7 @@ class World:
     b: str
     deployed: list[Object]
     volumes: list[str]
+    box_port: int
     north: Team
     south: Team
     anna: Player
@@ -300,8 +300,8 @@ def two(stack: Stack) -> World:
 
 
 @pytest.fixture(scope="module")
-def staff(stack: Stack, arrives: Arrives) -> Staff:
-    return Staff(stack, arrives("admin"), arrives("supervisor"))
+def staff(stack: Stack, arrives: Arrives, end: End) -> Staff:
+    return Staff(stack, arrives("admin"), arrives("supervisor"), end.runs)
 
 
 def inventory(world: World) -> None:
@@ -363,11 +363,9 @@ def nothing_is_left(world: World, last: Player) -> None:
     assert world.look(PORTS.format(run=world.run)) == "0|1"
     assert world.staff.dead_jobs() == []
 
-    def nobody_answers() -> bool:
-        code, said = last.is_let_in()
-        return code == 255 and "Permission denied" not in said
-
-    until("the box's port to be closed", nobody_answers, seconds=30)
+    # The run's port may stay open at the proxy until the next start, with nobody behind it.
+    nobody = ("refused", "closed")
+    until("the box to be gone", lambda: last.knock() in nobody, seconds=30)
     shut_out(last)
 
 
@@ -417,6 +415,31 @@ def test_one_instance_per_game_is_deployed(two: World) -> None:
     inventory(two)
 
 
+def where_the_games_live(world: World) -> None:
+    """What the operator is shown of the two (api-surface.md §2.8): the host name the players find
+    the one at, the port they find the other at, and both healthy. The containers it names are the
+    ones that are there."""
+    shown = world.staff.games()
+    assert (shown["run_id"], shown["agent_reachable"]) == (world.run, True)
+    puzzle, box = sorted(shown["items"], key=lambda game: game["minigame_id"])
+    for game, name in ((puzzle, PUZZLE), (box, BOX)):
+        assert (game["minigame_id"], game["health"], game["failed_teams"]) == (name, "healthy", [])
+        [container] = game["containers"]
+        assert (container["role"], container["state"]) == ("main", "running")
+        there = docker("inspect", "--format", "{{.Id}}", container["handle"]).stdout.strip()
+        deployed = [o.id for o in world.deployed if (o.kind, o.game) == ("container", name)]
+        assert deployed == [there]
+
+    assert (puzzle["hostname"], puzzle["ports"]) == (f"ahab.{REQUIRED['GF_EVENT_DOMAIN']}", [])
+    [port] = box["ports"]
+    assert (box["hostname"], port["container_port"], port["released_at"]) == (None, 22, None)
+    world.box_port = port["host_port"]  # every player's text will say the same
+
+
+def test_the_operator_sees_where_the_games_live(two: World) -> None:
+    where_the_games_live(two)
+
+
 def test_b_is_refused_before_a_is_solved(two: World) -> None:
     second = two.anna.challenge(2)
     assert (second["state"], second["offered"]) == ("locked", False)
@@ -433,16 +456,17 @@ def test_the_key_exists_once_a_is_started_and_nobody_can_read_it(two: World) -> 
 
     puzzle, box = two.files(PUZZLE), two.files(BOX)
     for team in (two.north, two.south):
-        record = json.loads(puzzle[team.record])
-        team.key = record["rewards"][KEY]["value"]
-        assert set(team.key) == {"private_key", "public_key"}
-        for line in private_lines(team.key["private_key"]):
+        pair = json.loads(puzzle[team.record])["rewards"][KEY]["value"]
+        halves = sorted(pair)
+        assert halves == ["private_key", "public_key"]
+        team.key_seen = Secret(pair)
+        for line in private_lines(team.key_seen.part("private_key")):
             assert holding(puzzle, line) == [team.record]
             assert holding(box, line) == []
-        assert holding(box, team.key["public_key"]) == []
-    assert two.north.key != two.south.key
+        assert holding(box, team.key_seen.part("public_key")) == []
+    assert two.north.key_seen != two.south.key_seen
     # The box has a private key of its own: what is looked for is the team's, not any.
-    assert b"BEGIN OPENSSH PRIVATE KEY" in box["etc/ssh/ssh_host_ed25519_key"]
+    assert "etc/ssh/ssh_host_ed25519_key" in holding(box, "BEGIN OPENSSH PRIVATE KEY")
 
 
 def test_the_player_who_wins_a_gets_the_key_and_every_member_reads_it(two: World) -> None:
@@ -454,11 +478,11 @@ def test_the_player_who_wins_a_gets_the_key_and_every_member_reads_it(two: World
 
     won = two.ben.finish_the_puzzle()
 
-    assert won == [Loot(KEY, "ssh_keypair", two.north.key)]  # the key as it was at the start
-    two.ben.person.keep_key(won[0].value["private_key"])
+    assert won == [Loot(KEY, "ssh_keypair", two.north.key_seen)]  # the key as it was at the start
+    two.ben.take_the_key()
     two.ben.sees_solved(1)
     for player in (two.anna, two.ben):
-        assert player.loot() == [Loot(KEY, "ssh_keypair", two.north.key, two.a)]
+        assert player.loot() == [Loot(KEY, "ssh_keypair", two.north.key_seen, two.a)]
     assert two.cora.loot() == []
 
     announcement = {"type": "challenge.solved", "payload": {"challenge_id": two.a}}
@@ -487,36 +511,38 @@ def test_a_solved_a_alone_hands_nothing_to_b(two: World) -> None:
     assert two.staff.jobs("provision", f"{BOX}:{two.north.id}") == []
     box = two.files(BOX)
     assert two.north.record not in box
-    assert holding(box, two.north.key["public_key"]) == []
+    assert holding(box, two.north.key_seen.part("public_key")) == []
 
 
 def test_b_gets_the_public_key_alone_and_only_once_it_is_started(two: World) -> None:
     two.anna.start(2, two.staff)  # the game refuses a provision that carries the private half
 
     box = two.files(BOX)
-    assert two.north.record in holding(box, two.north.key["public_key"])
-    for line in private_lines(two.north.key["private_key"]):
+    assert two.north.record in holding(box, two.north.key_seen.part("public_key"))
+    for line in private_lines(two.north.key_seen.part("private_key")):
         assert holding(box, line) == []
     # South has started A and not solved it.
     assert two.south.record not in box
-    assert holding(box, two.south.key["public_key"]) == []
+    assert holding(box, two.south.key_seen.part("public_key")) == []
 
 
 def test_everyone_logs_in_as_themselves_with_the_line_from_their_text(two: World) -> None:
-    two.anna.person.keep_key(two.anna.loot()[0].value["private_key"])
+    two.anna.take_the_key()  # the one the framework has shown her
 
     two.cora.finish_the_puzzle()
     two.cora.sees_solved(1)
-    assert two.cora.loot() == [Loot(KEY, "ssh_keypair", two.south.key, two.a)]
-    two.cora.person.keep_key(two.south.key["private_key"])
+    assert two.cora.loot() == [Loot(KEY, "ssh_keypair", two.south.key_seen, two.a)]
+    two.cora.take_the_key()
     two.cora.start(2, two.staff)
 
     # anna and ben hold the same key: whose line it was shows in the name alone.
     for player, team in ((two.anna, two.north), (two.ben, two.north), (two.cora, two.south)):
         own = team.handles[player.person.name]
-        assert player.read_where_to_log_in(2).user == own
+        told = player.read_where_to_log_in(2)
+        assert (told.user, told.port) == (own, str(two.box_port))
         assert player.log_in() == own
     assert len({*two.north.handles.values(), *two.south.handles.values()}) == 3
+    assert two.cora.knock().startswith("SSH-2.0-")  # what will not be there after the run
 
 
 def test_another_teams_flag_is_refused(two: World, tell: Tell) -> None:
@@ -561,9 +587,9 @@ def test_a_flag_solves_b_and_the_announcement_names_nobody(two: World) -> None:
 
     two.anna.submit(2, two.north.flag)
 
-    assert [each["payload"] for each in two.announced_to(two.north)] == [
-        {"challenge_id": two.a},
-        {"challenge_id": two.b},
+    assert two.announced_to(two.north) == [
+        {"type": "challenge.solved", "payload": {"challenge_id": two.a}},
+        {"type": "challenge.solved", "payload": {"challenge_id": two.b}},
     ]
     who = two.anna.person.api("GET", "/auth/session")["user_id"]
     assert two.solver(two.north, two.b) == who  # the framework knows, and tells ben nothing
@@ -587,8 +613,7 @@ def test_north_is_out_of_b_and_souths_open_session_goes_on(two: World) -> None:
 
     assert two.held["anna"].ended(seconds=15)
     for player in (two.anna, two.ben):
-        code, said = player.is_let_in()
-        assert code == 255 and "Permission denied" in said
+        assert player.try_to_log_in() == player.refusal
 
     assert two.held["cora"].says("cora plays on") == "cora plays on"
     assert two.cora.log_in() == two.south.handles["cora"]
@@ -612,7 +637,7 @@ class Solo(World):
     dora: Player
     emil: Player
     teams: dict[str, str]  # the id of each one's team, by name
-    last_flag: str
+    last_flag: Secret[str]
 
 
 @pytest.fixture(scope="module")
@@ -658,6 +683,7 @@ def test_a_solo_import_makes_a_team_of_everyone(
 
     staff.start(solo.run)
     inventory(solo)
+    where_the_games_live(solo)
     solo.dora = Player(arrives("dora"), "de", machine.app)
     solo.emil = Player(arrives("emil"), "en", machine.app)
     for player in (solo.dora, solo.emil):
@@ -673,12 +699,13 @@ def test_two_people_play_alone_and_the_standings_are_per_person(solo: Solo, tell
         player.start(1, solo.staff)
     for player in both:
         player.go_to_the_cabin()
-        won = player.finish_the_puzzle()
-        player.person.keep_key(won[0].value["private_key"])
+        player.finish_the_puzzle()
+        player.take_the_key()
         player.sees_solved(1)
         player.start(2, solo.staff)
-        player.read_where_to_log_in(2)
+        assert player.read_where_to_log_in(2).port == str(solo.box_port)
         player.log_in()
+        assert player.knock().startswith("SSH-2.0-")
 
     began = time.monotonic()
     for player in both:

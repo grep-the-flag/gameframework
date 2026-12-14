@@ -2,6 +2,8 @@
 GitHub, the registry and the agent, are asked by the play-through."""
 
 import subprocess
+import urllib.error
+from email.message import Message
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +13,19 @@ from gameframework.services.orchestrator import command_bound_seconds
 
 from ..harness import Stack
 from . import released
-from .released import Game, pinned, pull, three_times, with_digest
+from .released import (
+    PULLING_SECONDS,
+    Game,
+    difference,
+    image_at_the_tag,
+    manifest_at_the_tag,
+    pinned,
+    pull,
+    three_times,
+    with_digest,
+)
 
-RELEASED = """\
+RELEASED = b"""\
 id: a-game
 version: 1.2.3
 # image: not this one
@@ -35,15 +47,34 @@ def test_a_pinned_manifest_is_the_released_one_with_the_digest_in_one_line() -> 
     ]
     assert changed == [
         (
-            "image: ghcr.io/org/minigame-a-game   # where it is",
-            f"image: {REFERENCE}   # where it is",
+            b"image: ghcr.io/org/minigame-a-game   # where it is",
+            f"image: {REFERENCE}   # where it is".encode(),
         )
     ]
 
 
+@pytest.mark.parametrize(
+    ("pinned_text", "told"),
+    [
+        (RELEASED.rstrip(b"\n"), "-b'  port: 8000\\n'\n+b'  port: 8000'"),
+        (RELEASED.replace(b"\n", b"\r\n"), "+b'id: a-game\\r\\n'"),
+        (RELEASED.replace(b"8000", b"8001"), "+b'  port: 8001\\n'"),
+    ],
+    ids=["no last line break", "other line breaks", "another value"],
+)
+def test_a_pin_that_is_not_the_release_byte_for_byte_is_told_by_the_line(
+    pinned_text: bytes, told: str
+) -> None:
+    assert told in difference(RELEASED, pinned_text)
+
+
+def test_a_pin_that_is_the_release_has_no_difference() -> None:
+    assert difference(RELEASED, bytes(RELEASED)) == ""
+
+
 def test_the_pins_are_read_from_the_files_the_framework_installs(tmp_path: Path) -> None:
     (tmp_path / "a-game").mkdir()
-    (tmp_path / "a-game" / "minigame.yaml").write_text(with_digest(RELEASED, DIGEST))
+    (tmp_path / "a-game" / "minigame.yaml").write_bytes(with_digest(RELEASED, DIGEST))
 
     [game] = pinned(tmp_path)
 
@@ -84,14 +115,71 @@ def test_an_answer_the_second_time_is_an_answer() -> None:
     assert three_times("the registry", second) == "here"
 
 
+GAME = Game("a-game", "1.2.3", "ghcr.io/org/minigame-a-game", DIGEST, b"")
+
+
+@pytest.mark.parametrize(("status", "asked"), [(404, 1), (403, 1), (503, 3)])
+def test_github_is_asked_again_only_when_it_could_not_answer(
+    monkeypatch: pytest.MonkeyPatch, status: int, asked: int
+) -> None:
+    asks: list[str] = []
+
+    def urlopen(url: str, timeout: float) -> Any:
+        asks.append(url)
+        raise urllib.error.HTTPError(url, status, "Some Reason", Message(), None)
+
+    monkeypatch.setattr(released.urllib.request, "urlopen", urlopen)
+    with pytest.raises(AssertionError) as raised:
+        manifest_at_the_tag(GAME)
+    assert len(asks) == asked
+    assert "GitHub" in str(raised.value) and str(status) in str(raised.value)
+    assert ("did not answer" in str(raised.value)) is (asked == 3)
+
+
+@pytest.mark.parametrize(
+    ("words", "asked"),
+    [
+        ("ERROR: ghcr.io/org/minigame-a-game:v1.2.3: not found\n", 1),
+        ("ERROR: failed to fetch anonymous token: unexpected status from GET request to "
+         "https://ghcr.io/token: 403 Forbidden\n", 1),
+        ("ERROR: unexpected status from HEAD request to https://ghcr.io/v2: 502 Bad Gateway\n", 3),
+        ("ERROR: failed to do request: dial tcp: lookup ghcr.io: no such host\n", 3),
+    ],
+    ids=["no such tag", "no such game", "broken", "not there"],
+)  # fmt: skip
+def test_the_registry_is_asked_again_only_when_it_could_not_answer(
+    monkeypatch: pytest.MonkeyPatch, words: str, asked: int
+) -> None:
+    """The words are the tool's own, as `docker buildx imagetools inspect` said them."""
+    asks: list[int] = []
+
+    def docker(*args: str, check: bool = True, timeout: float = 600) -> Any:
+        asks.append(1)
+        raise subprocess.CalledProcessError(1, args, stderr=words)
+
+    monkeypatch.setattr(released, "docker", docker)
+    with pytest.raises(AssertionError) as raised:
+        image_at_the_tag(GAME)
+    assert len(asks) == asked
+    assert "the registry" in str(raised.value) and words.strip() in str(raised.value)
+    assert ("did not answer" in str(raised.value)) is (asked == 3)
+
+
 class Agent:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *answers: Any) -> None:
         self.answers, self.times = list(answers), list[float]()
+        self.now, self.takes = 1000.0, 0.0  # the clock, and what a call adds to it
         monkeypatch.setattr(Stack, "command", self.command)
+        monkeypatch.setattr(released.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(released.time, "sleep", self.wait)
+
+    def wait(self, seconds: float) -> None:
+        self.now += seconds
 
     def command(self, name: str, body: dict[str, Any], timeout: float = 300) -> Any:
         assert (name, body) == ("preload_image", {"image_ref": REFERENCE})
         self.times.append(timeout)
+        self.now += self.takes
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -104,7 +192,7 @@ HERE = (200, {"digest": DIGEST, "pulled": True})
 
 def test_a_pull_gets_longer_than_the_agent_gives_itself(monkeypatch: pytest.MonkeyPatch) -> None:
     agent = Agent(monkeypatch, HERE)
-    assert pull(STACK, REFERENCE) == HERE[1]
+    assert pull(STACK, REFERENCE, agent.now + PULLING_SECONDS) == HERE[1]
     assert agent.times == [command_bound_seconds("preload_image")]
 
 
@@ -117,7 +205,7 @@ def test_a_pull_that_may_still_succeed_is_tried_again(
     monkeypatch: pytest.MonkeyPatch, first: Any
 ) -> None:
     agent = Agent(monkeypatch, first, HERE)
-    assert pull(STACK, REFERENCE) == HERE[1]
+    assert pull(STACK, REFERENCE, agent.now + PULLING_SECONDS) == HERE[1]
     assert len(agent.times) == 2
 
 
@@ -126,19 +214,33 @@ def test_a_pull_the_registry_refuses_is_over_at_once_and_says_why(
 ) -> None:
     agent = Agent(monkeypatch, (404, {"code": "image_not_found", "detail": "no such digest"}))
     with pytest.raises(AssertionError, match="image_not_found.*no such digest"):
-        pull(STACK, REFERENCE)
+        pull(STACK, REFERENCE, agent.now + PULLING_SECONDS)
     assert len(agent.times) == 1
 
 
-def test_no_pull_begins_after_five_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = iter([0.0, 200.0, 301.0])
-    monkeypatch.setattr(released.time, "monotonic", lambda: next(clock))
+def test_no_pull_is_tried_again_after_five_minutes_the_pause_before_it_included(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     agent = Agent(monkeypatch, *[(502, {"code": "registry_unreachable"})] * 9)
+    agent.takes = 146  # the second answer comes at 297 s: after the pause it would be 302
     with pytest.raises(AssertionError, match="registry_unreachable"):
-        pull(STACK, REFERENCE)
+        pull(STACK, REFERENCE, agent.now + PULLING_SECONDS)
+    assert len(agent.times) == 2
+
+
+def test_the_second_image_gets_its_try_and_no_five_minutes_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two slow images, each tried again and again, would take longer than the job has."""
+    agent = Agent(monkeypatch, HERE, *[(502, {"code": "registry_unreachable"})] * 9)
+    last_start = agent.now + PULLING_SECONDS
+    agent.takes = 400
+    assert pull(STACK, REFERENCE, last_start) == HERE[1]
+    agent.takes = 1
+    with pytest.raises(AssertionError, match="registry_unreachable"):
+        pull(STACK, REFERENCE, last_start)
     assert len(agent.times) == 2
 
 
 def test_a_game_knows_its_tag_and_its_reference() -> None:
-    game = Game("a-game", "1.2.3", "ghcr.io/org/minigame-a-game", DIGEST, "")
-    assert (game.tag, game.reference) == ("v1.2.3", REFERENCE)
+    assert (GAME.tag, GAME.reference) == ("v1.2.3", REFERENCE)

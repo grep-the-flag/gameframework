@@ -15,10 +15,12 @@ from gameframework.services.rewards import (
 )
 
 from .look import Files, Object, holding, parse_objects, private_lines, read_archive
+from .secret import Secret
 
 # As the framework makes them, for a team and for somebody else.
 PAIR, OTHER = _generate_ssh_keypair(), _generate_ssh_keypair()
 KEY = PAIR["private_key"]
+LINES = [line.value for line in private_lines(Secret(KEY))]
 
 # ---------------------------------------------------------------- the lines of a private key
 
@@ -28,25 +30,27 @@ def test_a_keys_own_lines_hold_its_whole_secret_between_them() -> None:
     assert isinstance(private, Ed25519PrivateKey)
     secret = private.private_bytes_raw()
 
-    lines = private_lines(KEY)
-
-    assert len(lines) == 4
-    assert secret in base64.b64decode("".join(lines))
-    assert all(secret not in base64.b64decode(line) for line in lines)  # why each one is looked for
+    assert len(LINES) == 4
+    together = secret in base64.b64decode("".join(LINES))
+    alone = [secret in base64.b64decode(line) for line in LINES]
+    assert together
+    assert alone == [False] * 4  # why each one is looked for
 
 
 def test_what_every_key_of_the_kind_has_is_none_of_its_own_lines() -> None:
-    assert not set(private_lines(KEY)) & set(OTHER["private_key"].splitlines())
+    shared = set(LINES) & set(OTHER["private_key"].splitlines())
+    assert len(shared) == 0
 
 
 def found(files: dict[str, bytes]) -> list[str]:
     """Where anything of the key is, as a test asks it."""
-    return sorted({path for line in private_lines(KEY) for path in holding(files, line)})
+    lines = private_lines(Secret(KEY))
+    return sorted({path for line in lines for path in holding(files, line)})
 
 
 @pytest.mark.parametrize("at", range(4))
 def test_one_line_of_the_key_is_enough_to_find_it(at: int) -> None:
-    files = {"etc/motd": b"harmless", "var/log/job": f"a {private_lines(KEY)[at]} b".encode()}
+    files = {"etc/motd": b"harmless", "var/log/job": f"a {LINES[at]} b".encode()}
     assert found(files) == ["var/log/job"]
 
 

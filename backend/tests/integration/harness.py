@@ -42,6 +42,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gameframework.services.orchestrator import command_bound_seconds
+
 from ..stack.compose_cli import COMPOSE_FILE, REPO, REQUIRED, compose, socket_gid
 
 COMPOSE_MINIMUM = (2, 24)
@@ -1202,20 +1204,32 @@ def managed(*kind: str) -> list[str]:
     return sorted({line for line in listed.splitlines() if line})
 
 
-def remove_instances(stack: Stack, instances: list[str], seconds: float = 0) -> dict[str, str]:
+def remove_instances(
+    stack: Stack, instances: list[str], seconds: float | None = None
+) -> dict[str, str]:
     """Each instance removed through the agent, and no row written. Answers what could not be
     confirmed: the instances the agent did not answer `200` for, each with its last answer.
 
-    An answer that asking again can change — `5xx`, the agent's transient class (contract §7), or
-    none at all — is asked for again until `seconds` are over; a deploy still under way holds its
-    instance and answers `instance_busy`. Without `seconds` each is asked for once."""
-    deadline = time.monotonic() + seconds
+    Without `seconds` each is asked for once. With them, an answer that asking again can change —
+    `5xx`, the agent's transient class (contract §7), or none at all — is asked for again; a deploy
+    still under way holds its instance and answers `instance_busy`. All of it together takes no
+    longer than `seconds`: a call gets what the worker would give it or what is left, and one cut
+    short is not confirmed, as the agent may still be at it."""
+    deadline = None if seconds is None else time.monotonic() + seconds
     asked, unconfirmed = list(instances), dict[str, str]()
     while True:
         again: list[str] = []
         for instance_id in asked:
+            limit: dict[str, float] = {}
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left < 1:
+                    unconfirmed.setdefault(instance_id, "not asked for, the time was up")
+                    continue
+                limit = {"timeout": min(left, command_bound_seconds("remove_instance"))}
+            body = {"instance_id": instance_id}
             try:
-                status, answer = stack.command("remove_instance", {"instance_id": instance_id})
+                status, answer = stack.command("remove_instance", body, **limit)
             except (subprocess.SubprocessError, ValueError):
                 status, unconfirmed[instance_id] = 0, "no answer"
             else:
@@ -1225,7 +1239,7 @@ def remove_instances(stack: Stack, instances: list[str], seconds: float = 0) -> 
             elif status == 0 or status >= 500:
                 again.append(instance_id)
         asked = again
-        if not asked or time.monotonic() >= deadline:
+        if not asked or deadline is None:
             return unconfirmed
         time.sleep(1)
 

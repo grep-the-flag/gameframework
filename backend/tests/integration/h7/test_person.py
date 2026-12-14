@@ -2,9 +2,13 @@
 stand-in that answers from a table and tells what it was asked; `test_machine.py` has the real
 one, and the play-through both against the real framework."""
 
+import socket
 import stat
+import struct
 import sys
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,6 +18,7 @@ import yaml
 
 from ...stack.compose_cli import REPO
 from .person import Connection, Machine, NoAnswer, Person, captain, connection, until
+from .secret import Secret
 
 EVENT = yaml.safe_load((REPO / "fixtures/events/demo-heist/event.yaml").read_text())
 LINE = Connection("p-1a2b3c", "tcp.event.test", "20007")
@@ -157,19 +162,27 @@ def test_a_refusal_is_the_one_that_was_expected(anna: Person) -> None:
 # ---------------------------------------------------------------- waiting
 
 
-def test_waiting_ends_with_what_was_waited_for_and_takes_nobody_there_for_not_yet(
-    anna: Person,
-) -> None:
-    """`start` replaces the proxy, and whoever asks in that moment gets no answer."""
+def test_waiting_ends_with_what_was_waited_for(anna: Person) -> None:
     looks: list[int] = []
 
     def look() -> Any:
         looks.append(1)
-        if len(looks) == 1:
-            anna.api("GET", "/nobody")
         return "running" if len(looks) == 3 else None
 
     assert until("the run to be running", look, seconds=10) == "running"
+
+
+def test_waiting_takes_for_not_yet_what_it_was_told_to_and_nothing_else(anna: Person) -> None:
+    looks: list[int] = []
+
+    def look() -> Any:
+        looks.append(1)
+        return "there" if len(looks) == 2 else anna.api("GET", "/nobody")
+
+    with pytest.raises(NoAnswer, match="Connection refused"):
+        until("somebody to answer", look, seconds=10)
+    looks.clear()
+    assert until("somebody to answer", look, seconds=10, not_yet=(NoAnswer,)) == "there"
 
 
 def test_waiting_in_vain_says_for_what(anna: Person) -> None:
@@ -184,7 +197,7 @@ def test_waiting_in_vain_says_for_what(anna: Person) -> None:
 
 def test_a_key_is_kept_where_nobody_else_reads_it(anna: Person, machine: Machine) -> None:
     """`ssh` refuses a key file others may read."""
-    anna.keep_key("line one\nline two\n")
+    anna.keep_key(Secret("line one\nline two\n"))
 
     [kept] = [path for path in Path(machine.homes).rglob("*") if path.is_file()]
     assert kept.read_text() == "line one\nline two\n"
@@ -226,3 +239,52 @@ def test_a_session_that_does_not_answer_is_not_taken_for_one_that_does(tmp_path:
             held.says("still here", seconds=0.3)
     finally:
         held.end()
+
+
+# ---------------------------------------------------------------- knocking
+
+
+def behind(door: Callable[[socket.socket], None]) -> Connection:
+    """A port of this computer with somebody behind it who does this to whoever comes."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def serve() -> None:
+        caller, _ = server.accept()
+        door(caller)
+        server.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return Connection("p-1", "127.0.0.1", str(server.getsockname()[1]))
+
+
+def greets(caller: socket.socket) -> None:
+    caller.sendall(b"SSH-2.0-OpenSSH_10.2\r\n")
+    caller.close()
+
+
+def resets(caller: socket.socket) -> None:
+    caller.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    caller.close()
+
+
+def test_knocking_tells_a_game_from_a_door_with_nobody_behind_it(knocker: Person) -> None:
+    """The proxy's door stays after a run and closes on everybody, as nothing is behind it."""
+    assert knocker.knock(behind(greets)) == "SSH-2.0-OpenSSH_10.2"
+    assert knocker.knock(behind(socket.socket.close)) == "closed"
+    assert knocker.knock(behind(resets)) == "closed"
+    free = socket.create_server(("127.0.0.1", 0))
+    nobody = Connection("p-1", "127.0.0.1", str(free.getsockname()[1]))
+    free.close()
+    assert knocker.knock(nobody) == "refused"
+
+
+def test_not_getting_to_the_door_is_not_finding_nobody_there(knocker: Person) -> None:
+    with pytest.raises(AssertionError, match="timed out"):
+        knocker.knock(behind(lambda caller: time.sleep(5)), seconds=0.3)
+    with pytest.raises(AssertionError, match="could not knock at .*no.such.host.invalid"):
+        knocker.knock(Connection("p-1", "no.such.host.invalid", "22"))
+
+
+@pytest.fixture
+def knocker(tmp_path: Path) -> Person:
+    return Person(Machine((), ("true",), str(tmp_path), ""), "emil")

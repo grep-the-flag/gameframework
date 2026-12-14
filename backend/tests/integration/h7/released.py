@@ -4,9 +4,11 @@ A pinned manifest is the released one with one thing added, the digest of the re
 file itself says which release that is: its `version` is the tag. What can differ is asked of those
 who know, GitHub for the manifest and the registry for the digest, and each failure names who."""
 
+import difflib
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,8 +23,12 @@ from ..harness import Stack, docker
 
 PLATFORMS = {"linux/amd64", "linux/arm64"}
 TRIES = 3
-# No pull begins later than this; one that has begun gets the agent's own time.
+PAUSE_SECONDS = 5
+# How long pulls are tried again, all of them together. One that has begun gets the agent's own
+# time, ten minutes, and each image gets one try: that is what the job's limit leaves room for.
 PULLING_SECONDS = 300
+# The registry's tool where the registry has answered: there is no such thing, or not for us.
+REFUSED = re.compile(r": not found$|: 4\d\d [A-Z]", re.M)
 
 
 @dataclass(frozen=True)
@@ -31,7 +37,7 @@ class Game:
     version: str
     image: str
     digest: str
-    manifest: str
+    manifest: bytes
 
     @property
     def tag(self) -> str:
@@ -46,29 +52,45 @@ def pinned(directory: Path) -> list[Game]:
     """The games in a directory shaped as the drop-in directory is."""
     games: list[Game] = []
     for path in sorted(directory.glob("*/minigame.yaml")):
-        text = path.read_text()
-        manifest = yaml.safe_load(text)
+        content = path.read_bytes()
+        manifest = yaml.safe_load(content)
         image, _, digest = manifest["image"].partition("@")
-        games.append(Game(manifest["id"], manifest["version"], image, digest, text))
+        games.append(Game(manifest["id"], manifest["version"], image, digest, content))
     return games
 
 
-def with_digest(released: str, digest: str) -> str:
+def with_digest(released: bytes, digest: str) -> bytes:
     """The released manifest with the digest in its image line, and nothing else touched."""
-    pinned_text, lines = re.subn(r"(?m)^(image: [^\s@]+)", rf"\1@{digest}", released)
+    put = rb"\1@" + digest.encode()
+    pinned_content, lines = re.subn(rb"(?m)^(image: [^\s@]+)", put, released)
     assert lines == 1, "a manifest has one image line"
-    return pinned_text
+    return pinned_content
+
+
+def difference(released: bytes, pinned: bytes) -> str:
+    """What a pin is not the release in, by the line, each with its line break. Empty for the same
+    bytes and for nothing else."""
+    was, now = (
+        [repr(line) for line in each.splitlines(keepends=True)] for each in (released, pinned)
+    )
+    return "\n".join(difflib.unified_diff(was, now, "released", "pinned here", lineterm=""))
+
+
+class Refused(Exception):
+    """An answer, and one that asking again does not change."""
 
 
 def three_times[T](who: str, ask: Callable[[], T]) -> T:
     """What somebody outside answers. Not answering may pass, so it is asked again; whoever does
-    not answer at all is named, with what came instead."""
+    not answer at all is named, with what came instead. A refusal is an answer, and final."""
     said = ""
     for attempt in range(TRIES):
         if attempt:
-            time.sleep(5)
+            time.sleep(PAUSE_SECONDS)
         try:
             return ask()
+        except Refused as answer:
+            raise AssertionError(f"{who} answered: {answer}") from None
         except subprocess.CalledProcessError as error:
             said = str(error.stderr).strip()
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -76,13 +98,18 @@ def three_times[T](who: str, ask: Callable[[], T]) -> T:
     raise AssertionError(f"{who} did not answer, asked {TRIES} times: {said}")
 
 
-def manifest_at_the_tag(game: Game) -> str:
+def manifest_at_the_tag(game: Game) -> bytes:
     repository = game.image.removeprefix("ghcr.io/")
     url = f"https://raw.githubusercontent.com/{repository}/{game.tag}/minigame.yaml"
 
-    def ask() -> str:
-        with urllib.request.urlopen(url, timeout=30) as answer:
-            return answer.read().decode()
+    def ask() -> bytes:
+        try:
+            with urllib.request.urlopen(url, timeout=30) as answer:
+                return answer.read()
+        except urllib.error.HTTPError as error:
+            if error.code < 500:
+                raise Refused(str(error)) from None
+            raise
 
     return three_times(f"GitHub, for {url},", ask)
 
@@ -96,19 +123,23 @@ def image_at_the_tag(game: Game) -> tuple[str, set[str]]:
     )
 
     def ask() -> str:
-        return docker(
-            "buildx", "imagetools", "inspect", name, "--format", wanted, timeout=60
-        ).stdout
+        try:
+            return docker(
+                "buildx", "imagetools", "inspect", name, "--format", wanted, timeout=60
+            ).stdout
+        except subprocess.CalledProcessError as error:
+            if REFUSED.search(error.stderr):
+                raise Refused(error.stderr.strip()) from None
+            raise
 
     digest, *platforms = three_times(f"the registry, for {name},", ask).split()
     return digest, set(platforms)
 
 
-def pull(stack: Stack, reference: str) -> dict[str, Any]:
+def pull(stack: Stack, reference: str, last_start: float) -> dict[str, Any]:
     """The image, through the agent, as no route does it yet. Tried again where the agent says that
     this may help (orchestrator-agent-contract.md §7, the transient class), and where it said
-    nothing in the time it gives itself."""
-    began = time.monotonic()
+    nothing in the time it gives itself, but not once the clock has passed `last_start`."""
     while True:
         try:
             status, answer = stack.command(
@@ -121,7 +152,7 @@ def pull(stack: Stack, reference: str) -> dict[str, Any]:
         if status == 200:
             return answer
         may_pass = status == 0 or status >= 500
-        if not may_pass or time.monotonic() - began > PULLING_SECONDS:
+        if not may_pass or time.monotonic() + PAUSE_SECONDS > last_start:
             said = f"{answer.get('code')}: {answer.get('detail')}"
             raise AssertionError(f"{reference} was not pulled: {said}")
-        time.sleep(5)
+        time.sleep(PAUSE_SECONDS)

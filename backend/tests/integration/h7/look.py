@@ -80,5 +80,12 @@ def objects() -> list[Object]:
     return found
 
 
+def volumes_of(found: list[Object]) -> list[str]:
+    """The volumes their containers mount. The agent gives them none; a game's image may."""
+    containers = [each.id for each in found if each.kind == "container"]
+    names = '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}\n{{end}}{{end}}'
+    return docker("inspect", "--format", names, *containers).stdout.split()
+
+
 def parse_objects(kind: str, listed: str) -> list[Object]:
     return [Object(kind, *line.split("\t")) for line in listed.splitlines()]

@@ -10,14 +10,31 @@ The tests walk one event in order, each leaving the state the next stands on: ru
 They bring up a stack of their own and need a daemon without another one.
 """
 
+import difflib
+import json
 import subprocess
+import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 
 from ..stack.compose_cli import REQUIRED
-from .h7.look import files_of, holding, objects
-from .h7.person import Connection, Machine, Person, until
+from .h7.board import solve
+from .h7.clearing import clear, last_words, sweep
+from .h7.event import Player, Staff
+from .h7.look import Files, Object, files_of, holding, objects, private_lines, volumes_of
+from .h7.person import Connection, Held, Machine, Person, until
+from .h7.released import (
+    PLATFORMS,
+    Game,
+    image_at_the_tag,
+    manifest_at_the_tag,
+    pinned,
+    pull,
+    with_digest,
+)
 from .harness import (
     EDGE_ADDRESS,
     REPO,
@@ -31,21 +48,66 @@ from .harness import (
 
 pytestmark = pytest.mark.playthrough
 
+DEMO = REPO / "fixtures/events/demo-heist"
+GAMES = pinned(DEMO / "minigames")
 PLAYERS_MACHINE = REPO / "backend/tests/integration/h7"
 FIRST_PASSWORD = "handed-over-by-the-admin"
 OWN_PASSWORD = "chosen-by-supervisor"
+PUZZLE, BOX = "slide-puzzle", "writable-cron-job"
+KEY = "player_ssh_keypair"
+DENIED = (403, "forward_auth_denied")
 
 Arrives = Callable[[str], Person]
+Tell = Callable[[str], None]
 
 
 @pytest.fixture(scope="module")
-def stack() -> Iterator[Stack]:
-    """The stack alone, without the suites' own minigames."""
+def tell(request: pytest.FixtureRequest) -> Tell:
+    """Says something in the output of the run itself, whether it passes or not."""
+    capture: Any = request.config.pluginmanager.getplugin("capturemanager")
+
+    def say(text: str) -> None:
+        with capture.global_and_fixture_disabled():
+            print(f"\n{text}", flush=True)
+
+    return say
+
+
+@dataclass
+class End:
+    """Whether the last test has passed. Until then a run that stops has failed."""
+
+    reached: bool = False
+
+
+@pytest.fixture(scope="module")
+def end() -> End:
+    return End()
+
+
+@pytest.fixture(scope="module")
+def stack(end: End, tell: Tell) -> Iterator[Stack]:
+    """The stack alone, without the suites' own minigames. Behind a run that did not come to its
+    end it is cleared up, and what that took is told."""
     left = objects()
-    assert left == [], "the daemon still has another run's instances: remove them first"
-    with production_stack(fixtures=False) as running:
-        assert running.up.returncode == 0, running.up.stderr[-4000:]
-        yield running
+    assert left == [], f"the daemon still has another run's instances: {left}"
+    here = {game.reference for game in GAMES if image_is_here(game)}
+    try:
+        with production_stack(fixtures=False) as running:
+            assert running.up.returncode == 0, running.up.stderr[-4000:]
+            yield running
+            if not end.reached:
+                tell("\n".join([*last_words(running), *clear(running)]))
+    finally:
+        if not end.reached:
+            tell("\n".join(["the stack is down", *sweep()]))
+        for game in GAMES:
+            if game.reference not in here:
+                docker("image", "rm", game.reference, check=False)
+
+
+def image_is_here(game: Game) -> bool:
+    return docker("image", "inspect", game.reference, check=False).returncode == 0
 
 
 @pytest.fixture(scope="module")
@@ -85,6 +147,28 @@ def first_administrator(stack: Stack) -> subprocess.CompletedProcess[str]:
         "exec", stack.container("backend"), "python", "-m", "gameframework.cli",
         "initial-admin-credentials", check=False,
     )  # fmt: skip
+
+
+# ==================================================================== before the event
+
+
+@pytest.mark.parametrize("game", GAMES, ids=lambda game: game.id)
+def test_the_games_are_the_released_ones(game: Game) -> None:
+    """Each pinned manifest is the one at its tag with that tag's digest in it, and the digest
+    stands for both platforms. A failure says whether somebody did not answer or what differs."""
+    released = with_digest(manifest_at_the_tag(game), game.digest)
+    differences = difflib.unified_diff(
+        released.splitlines(), game.manifest.splitlines(), "released", "pinned here", lineterm=""
+    )
+    assert "\n".join(differences) == ""
+    digest, platforms = image_at_the_tag(game)
+    assert digest == game.digest, f"{game.image}:{game.tag} is not what is pinned here"
+    assert platforms >= PLATFORMS
+
+
+def test_the_images_are_pulled(stack: Stack) -> None:
+    for game in GAMES:
+        assert pull(stack, game.reference)["digest"] == game.digest
 
 
 def test_staff_log_in_at_the_edge_each_with_a_session_of_their_own(
@@ -143,3 +227,377 @@ def test_the_players_machine_has_ssh_and_knows_where_the_games_are(machine: Mach
 
     assert tried.returncode == 255
     assert "tcp.event.test port 20000: Connection refused" in tried.stderr
+
+
+# ==================================================================== two teams
+
+
+@dataclass
+class Team:
+    """A team as the test knows it, from what the routes answered."""
+
+    id: str
+    handle: str
+    handles: dict[str, str]  # of its players, by name
+    key: dict[str, str] = field(default_factory=dict[str, str])
+    flag: str = ""
+
+    @property
+    def record(self) -> str:
+        """Where either game keeps what it knows of the team."""
+        return f"var/lib/game/teams/{self.id}.json"
+
+
+class World:
+    """One run and what has been seen of it. The tests fill it in as they go."""
+
+    staff: Staff
+    run: str
+    a: str
+    b: str
+    deployed: list[Object]
+    volumes: list[str]
+    north: Team
+    south: Team
+    anna: Player
+    ben: Player
+    cora: Player
+    half: dict[str, Any]
+    held: dict[str, Held]
+    box_before: Files
+
+    def __init__(self, stack: Stack) -> None:
+        self.stack = stack
+        self.began = time.monotonic()
+
+    def look(self, statement: str) -> str:
+        return sql(self.stack, statement, read_only=True)
+
+    def files(self, game: str) -> Files:
+        """A copy of the files of the game's container, as they are now."""
+        [container] = [o.id for o in self.deployed if (o.kind, o.game) == ("container", game)]
+        return files_of(container)
+
+    def announced_to(self, team: Team) -> list[dict[str, Any]]:
+        rows = "json_agg(json_build_object('type', event_type, 'payload', payload) order by id)"
+        topic = f"team.{team.id}.status"
+        listed = f"select coalesce({rows}, '[]') from outbox_event where topic = '{topic}'"
+        return json.loads(self.look(listed))
+
+    def solver(self, team: Team, challenge: str) -> str:
+        return self.look(
+            "select coalesce(solved_by_user_id::text, 'nobody') from team_challenge "
+            f"where team_id = '{team.id}' and challenge_id = '{challenge}' and state = 'solved'"
+        )
+
+
+@pytest.fixture(scope="module")
+def two(stack: Stack) -> World:
+    return World(stack)
+
+
+@pytest.fixture(scope="module")
+def staff(stack: Stack, arrives: Arrives) -> Staff:
+    return Staff(stack, arrives("admin"), arrives("supervisor"))
+
+
+def inventory(world: World) -> None:
+    """What the start has deployed, each object by its own id, and nothing beside it. What is left
+    at the end is told by this list."""
+    world.deployed = objects()
+    assert {each.run for each in world.deployed} == {world.run}
+    assert sorted((each.kind, each.game, each.part) for each in world.deployed) == [
+        ("container", PUZZLE, "main"),
+        ("container", BOX, "main"),
+        ("network", PUZZLE, "callback"),
+        ("network", PUZZLE, "mgmt"),
+        ("network", PUZZLE, "proxy-main"),
+        ("network", BOX, "mgmt"),
+        ("network", BOX, "proxy-main"),
+    ]
+    world.volumes = volumes_of(world.deployed)
+    instances = world.look(
+        "select minigame_id, management_token_encrypted is not null, container_ref is not null "
+        f"from minigame_instance where event_run_id = '{world.run}' order by minigame_id"
+    )
+    assert instances.split() == [f"{PUZZLE}|t|t", f"{BOX}|t|t"]
+    assert world.look(PORTS.format(run=world.run)) == "1|0"
+
+
+# How many of the run's ports are in use, and how many were given back as the run finished.
+PORTS = (
+    "select count(*) filter (where p.released_at is null), "
+    "count(*) filter (where p.released_at = r.finished_at) from minigame_port p "
+    "join minigame_instance i on i.id = p.minigame_instance_id "
+    "join event_run r on r.id = i.event_run_id where r.id = '{run}'"
+)
+
+
+def nothing_is_left(world: World, last: Player) -> None:
+    """After the last solve: the run over without anybody's word, and nothing of it there."""
+    assert last.person.api("GET", "/event")["run"]["status"] == "finished"
+    finished_by = world.look(
+        "select coalesce(actor_user_id::text, 'nobody') from audit_log "
+        f"where action = 'event_run_finished' and event_run_id = '{world.run}'"
+    )
+    assert finished_by == "nobody"
+
+    through = world.staff.finished("finish", world.run)
+    ids = {each.id for each in objects()}
+    assert ids & {each.id for each in world.deployed} == set()
+    assert ids == set()
+    volumes = docker("volume", "ls", "--quiet").stdout.split()
+    assert set(volumes) & set(world.volumes) == set()
+    assert through, world.staff.jobs("finish", world.run)
+    # One job has done it: nobody had to come after it.
+    assert len(world.staff.jobs("finish", world.run)) == 1
+
+    held = world.look(
+        "select count(*) from minigame_instance where management_token_encrypted is not null "
+        "or peer_token_encrypted is not null or container_ref is not null"
+    )
+    assert held == "0"
+    assert world.look(PORTS.format(run=world.run)) == "0|1"
+    assert world.staff.dead_jobs() == []
+
+    def nobody_answers() -> bool:
+        code, said = last.is_let_in()
+        return code == 255 and "Permission denied" not in said
+
+    until("the box's port to be closed", nobody_answers, seconds=30)
+    shut_out(last)
+
+
+def shut_out(player: Player) -> None:
+    """The framework's own denial. The game answers strangers with a 403 as well, without a body, so
+    the status alone would not say who refused."""
+    answer = player.ask_for_the_board()
+    assert (answer.status, answer.json()["code"]) == DENIED
+
+
+def test_the_operator_prepares_and_starts_the_event(
+    two: World, staff: Staff, arrives: Arrives, machine: Machine, tell: Tell
+) -> None:
+    two.staff = staff
+    installed = staff.install(DEMO / "minigames")
+    assert installed == {
+        "installed": [f"minigame/{game.id}/{game.version}" for game in GAMES],
+        "errors": [],
+    }
+    two.run = staff.prepare((DEMO / "event.yaml").read_text())
+    people = staff.enrol(two.run, "anna", "ben", "cora")
+
+    def team(name: str, *members: str) -> Team:
+        made = staff.team(two.run, name, *(people[member]["user_id"] for member in members))
+        return Team(made["id"], made["handle"], {who: people[who]["handle"] for who in members})
+
+    two.north, two.south = team("North", "anna", "ben"), team("South", "cora")
+    login = {"username": "anna", "password": "anna"}
+    arrives("anna").refused("POST", "/auth/login", 409, "run_not_started", json=login)
+
+    began = time.monotonic()
+    staff.start(two.run)
+    tell(f"the run was running {time.monotonic() - began:.1f} s after the start was asked for")
+
+    two.anna = Player(arrives("anna"), "de", machine.app)
+    two.ben = Player(arrives("ben"), "de", machine.app)
+    two.cora = Player(arrives("cora"), "en", machine.app)
+    two.anna.join()
+    two.cora.join()
+    login = {"username": "ben", "password": "ben"}
+    two.ben.person.refused("POST", "/auth/login", 409, "activation_required", json=login)
+    two.ben.join(staff.code_for(people["ben"]["user_id"]))
+    two.a, two.b = (two.anna.challenge(order)["id"] for order in (1, 2))
+
+
+def test_one_instance_per_game_is_deployed(two: World) -> None:
+    inventory(two)
+
+
+def test_b_is_refused_before_a_is_solved(two: World) -> None:
+    second = two.anna.challenge(2)
+    assert (second["state"], second["offered"]) == ("locked", False)
+    two.anna.person.refused("POST", f"/challenges/{two.b}/start", 409, "challenge_not_offered")
+
+
+def test_the_key_exists_once_a_is_started_and_nobody_can_read_it(two: World) -> None:
+    two.anna.start(1, two.staff)
+    two.cora.start(1, two.staff)
+    for player in (two.anna, two.ben, two.cora):
+        player.go_to_the_cabin()
+        assert player.board()["solved"] is False
+        assert player.loot() == []
+
+    puzzle, box = two.files(PUZZLE), two.files(BOX)
+    for team in (two.north, two.south):
+        record = json.loads(puzzle[team.record])
+        team.key = record["rewards"][KEY]["value"]
+        assert set(team.key) == {"private_key", "public_key"}
+        for line in private_lines(team.key["private_key"]):
+            assert holding(puzzle, line) == [team.record]
+            assert holding(box, line) == []
+        assert holding(box, team.key["public_key"]) == []
+    assert two.north.key != two.south.key
+    # The box has a private key of its own: what is looked for is the team's, not any.
+    assert b"BEGIN OPENSSH PRIVATE KEY" in box["etc/ssh/ssh_host_ed25519_key"]
+
+
+def test_the_player_who_wins_a_gets_the_key_and_every_member_reads_it(two: World) -> None:
+    # South is in the middle of its own game, and stays there.
+    board = two.cora.board()
+    moves = solve(board["tiles"])
+    two.half = two.cora.move(board["moves"], moves[: len(moves) // 2])
+    assert two.half["solved"] is False
+
+    won = two.ben.finish_the_puzzle()
+
+    key = {"name": KEY, "type": "ssh_keypair", "value": two.north.key}  # as it was at the start
+    assert won == {"solved": True, "loot": [key]}
+    two.ben.person.keep_key(won["loot"][0]["value"]["private_key"])
+    two.ben.sees_solved(1)
+    for player in (two.anna, two.ben):
+        assert player.loot() == [{"challenge_id": two.a, **key}]
+    assert two.cora.loot() == []
+
+    announcement = {"type": "challenge.solved", "payload": {"challenge_id": two.a}}
+    assert two.announced_to(two.north) == [announcement]
+    assert two.solver(two.north, two.a) == "nobody"  # the game reported it, and knows no person
+
+
+def test_north_is_out_of_a_and_south_plays_on(two: World) -> None:
+    shut_out(two.anna)
+    shut_out(two.ben)
+    two.anna.person.refused("POST", f"/challenges/{two.a}/start", 409, "challenge_not_offered")
+
+    through = two.staff.finished("teardown", f"{PUZZLE}:{two.north.id}")
+    puzzle = two.files(PUZZLE)
+    assert two.north.record not in puzzle
+    assert two.south.record in puzzle
+    assert through, two.staff.jobs("teardown", f"{PUZZLE}:{two.north.id}")
+
+    assert two.cora.board() == two.half
+
+
+def test_a_solved_a_alone_hands_nothing_to_b(two: World) -> None:
+    """B can be started and is not: the moment in which the key is the team's and not yet B's."""
+    second = two.anna.challenge(2)
+    assert (second["state"], second["offered"]) == ("startable", True)
+    assert two.staff.jobs("provision", f"{BOX}:{two.north.id}") == []
+    box = two.files(BOX)
+    assert two.north.record not in box
+    assert holding(box, two.north.key["public_key"]) == []
+
+
+def test_b_gets_the_public_key_alone_and_only_once_it_is_started(two: World) -> None:
+    two.anna.start(2, two.staff)  # the game refuses a provision that carries the private half
+
+    box = two.files(BOX)
+    assert two.north.record in holding(box, two.north.key["public_key"])
+    for line in private_lines(two.north.key["private_key"]):
+        assert holding(box, line) == []
+    # South has started A and not solved it.
+    assert two.south.record not in box
+    assert holding(box, two.south.key["public_key"]) == []
+
+
+def test_everyone_logs_in_as_themselves_with_the_line_from_their_text(two: World) -> None:
+    two.anna.person.keep_key(two.anna.loot()[0]["value"]["private_key"])
+
+    two.cora.finish_the_puzzle()
+    two.cora.sees_solved(1)
+    [loot] = two.cora.loot()
+    assert (loot["challenge_id"], loot["value"]) == (two.a, two.south.key)
+    two.cora.person.keep_key(loot["value"]["private_key"])
+    two.cora.start(2, two.staff)
+
+    # anna and ben hold the same key: whose line it was shows in the name alone.
+    for player, team in ((two.anna, two.north), (two.ben, two.north), (two.cora, two.south)):
+        own = team.handles[player.person.name]
+        assert player.read_where_to_log_in(2).user == own
+        assert player.log_in() == own
+    assert len({*two.north.handles.values(), *two.south.handles.values()}) == 3
+
+
+def test_another_teams_flag_is_refused(two: World, tell: Tell) -> None:
+    two.held = {
+        "anna": two.anna.person.hold(two.anna.at),
+        "cora": two.cora.person.hold(two.cora.at),
+    }
+    for name, session in two.held.items():
+        assert session.says(f"{name} is in") == f"{name} is in"
+
+    began = time.monotonic()
+    two.anna.change_the_script()
+    two.cora.change_the_script()
+    two.north.flag, two.south.flag = two.anna.wait_for_the_flag(), two.cora.wait_for_the_flag()
+    tell(f"two teams: both flags {time.monotonic() - began:.1f} s after the scripts were changed")
+    assert two.north.flag != two.south.flag
+
+    path = f"/challenges/{two.b}/flag"
+    two.cora.person.refused("POST", path, 422, "flag_incorrect", json={"flag": two.north.flag})
+    assert two.cora.challenge(2)["state"] == "active"
+    scored = f"team_id = '{two.south.id}' and challenge_id = '{two.b}'"
+    assert two.look(f"select count(*) from score_entry where {scored}") == "0"
+
+
+def credentials(box: Files, team: Team) -> dict[str, list[str]]:
+    """Everything in the box that lets the team in or runs for it, each kind on its own."""
+    service = f"svc-{team.handle}"
+    names = {*team.handles.values(), service}
+    accounts = {line.split(":")[0] for line in box["etc/passwd"].decode().splitlines()}
+    return {
+        "record": [path for path in [team.record] if path in box],
+        "keys": [path for path in box if path.removeprefix("etc/ssh/game-keys/") in names],
+        "accounts": sorted(names & accounts),
+        "job": [path for path in [f"var/lib/game-jobs/{service}"] if path in box],
+    }
+
+
+def test_a_flag_solves_b_and_the_announcement_names_nobody(two: World) -> None:
+    for name, session in two.held.items():
+        assert session.says(f"{name} is still in") == f"{name} is still in"
+    two.box_before = two.files(BOX)
+
+    two.anna.submit(2, two.north.flag)
+
+    assert [each["payload"] for each in two.announced_to(two.north)] == [
+        {"challenge_id": two.a},
+        {"challenge_id": two.b},
+    ]
+    who = two.anna.person.api("GET", "/auth/session")["user_id"]
+    assert two.solver(two.north, two.b) == who  # the framework knows, and tells ben nothing
+    for path in ("/challenges", f"/challenges/{two.b}", "/event"):
+        read = json.dumps(two.ben.person.api("GET", path))
+        for name in (who, "anna", two.north.handles["anna"]):
+            assert name not in read
+    assert two.ben.challenge(2)["state"] == "solved"
+
+
+def test_north_is_out_of_b_and_souths_open_session_goes_on(two: World) -> None:
+    through = two.staff.finished("teardown", f"{BOX}:{two.north.id}")
+    before, after = two.box_before, two.files(BOX)
+
+    for team, players in ((two.north, 2), (two.south, 1)):
+        counted = {kind: len(found) for kind, found in credentials(before, team).items()}
+        assert counted == {"record": 1, "keys": players, "accounts": players + 1, "job": 1}
+    assert credentials(after, two.north) == {"record": [], "keys": [], "accounts": [], "job": []}
+    assert credentials(after, two.south) == credentials(before, two.south)
+    assert through, two.staff.jobs("teardown", f"{BOX}:{two.north.id}")
+
+    assert two.held["anna"].ended(seconds=15)
+    for player in (two.anna, two.ben):
+        code, said = player.is_let_in()
+        assert code == 255 and "Permission denied" in said
+
+    assert two.held["cora"].says("cora plays on") == "cora plays on"
+    assert two.cora.log_in() == two.south.handles["cora"]
+    assert two.cora.person.api("GET", "/event")["run"]["status"] == "running"
+
+
+def test_the_last_solve_ends_the_run_and_nothing_is_left(two: World, tell: Tell, end: End) -> None:
+    two.cora.submit(2, two.south.flag)
+    began = time.monotonic()
+    nothing_is_left(two, two.cora)
+    tell(f"two teams: nothing left {time.monotonic() - began:.1f} s after the last flag")
+    tell(f"two teams: {time.monotonic() - two.began:.0f} s from the preparation to the end")
+    end.reached = True

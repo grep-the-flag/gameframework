@@ -11,11 +11,13 @@ from datetime import timedelta
 
 import pytest
 
+from gameframework.db.models.authoring import RewardType
 from gameframework.db.models.infrastructure import Job, JobState
 from gameframework.db.models.play import TeamChallengeState
 from gameframework.db.models.runs import RunStatus
 from gameframework.services import jobs
 
+from ..leaks import logged
 from .conftest import T0, World
 
 MakeWorld = Callable[..., World]
@@ -207,7 +209,7 @@ def test_the_lease_is_renewed_before_the_call(
 def test_no_secret_reaches_a_log_line_or_the_job_error(
     make_world: MakeWorld, caplog: pytest.LogCaptureFixture
 ) -> None:
-    world = make_world()
+    world = make_world(produces=(("flag", RewardType.token), ("loot_key", RewardType.ssh_keypair)))
     world.provisioned()
     secrets = world.secrets()
     world.game.respond("teardown", 422)
@@ -217,8 +219,8 @@ def test_no_secret_reaches_a_log_line_or_the_job_error(
 
     assert secrets
     for label, value in secrets.items():
-        assert value not in caplog.text, f"{label} reached a log line"
-        assert value not in (job.last_error or ""), f"{label} reached the job's last_error"
+        assert not logged(caplog.text, value), f"{label} reached a log line"
+        assert not logged(job.last_error or "", value), f"{label} reached the job's last_error"
 
 
 def test_a_lost_lease_ends_the_teardown_at_once_and_raises_no_alert(

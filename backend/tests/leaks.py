@@ -1,6 +1,7 @@
-"""Whether a decoded JSON document holds a secret, whatever the secret looks like.
+"""Whether a secret shows where it must not, whatever it looks like: in a decoded JSON document, or
+in a log.
 
-Looked for in the document's JSON text instead, a secret of several lines — a key in PEM — is never
+Looked for in a document's JSON text instead, a secret of several lines — a key in PEM — is never
 found: JSON writes its line breaks as `\\n`. So every text of the document is looked at as it is."""
 
 from collections.abc import Iterator
@@ -22,3 +23,10 @@ def _texts(document: object) -> Iterator[str]:
     elif isinstance(document, list):
         for item in cast(list[Any], document):
             yield from _texts(item)
+
+
+def logged(log: str, secret: str) -> bool:
+    """One line of it is enough: whoever logs a key may log it in JSON, where its line breaks are
+    two other characters, or a piece of it. Lines too short to say anything do not count."""
+    lines = [line for line in secret.splitlines() if len(line) >= 16]
+    return any(line in log for line in lines or [secret])

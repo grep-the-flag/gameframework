@@ -30,7 +30,7 @@ from gameframework.db.models.play import TeamChallengeState, VaultEntry
 from gameframework.db.models.runs import RunStatus
 from gameframework.services import jobs, provisioning
 
-from ..leaks import holds
+from ..leaks import holds, logged
 from .conftest import T0, World
 
 State = TeamChallengeState
@@ -833,5 +833,5 @@ def test_no_secret_reaches_a_log_line_or_the_job_error(
     secrets = world.secrets()
     assert len(secrets) > 10  # the management token and every member of every stored value
     for label, value in secrets.items():
-        assert value not in caplog.text, f"{label} reached a log line"
-        assert value not in (job.last_error or ""), f"{label} reached the job's last_error"
+        assert not logged(caplog.text, value), f"{label} reached a log line"
+        assert not logged(job.last_error or "", value), f"{label} reached the job's last_error"

@@ -108,6 +108,27 @@ jobs:
       - run: uv sync
       - run: uv run pytest -m playthrough -x --no-cov -v --durations=10
 
+  # H4/H6 (M3-Task-Plan.md Task 18): the suite stands inside the games' containers and tries to get
+  # out, and watches open sessions across a pause and a finish (ADR-0018), over the same stack. The
+  # marker stands alone, and a job of its own keeps its minutes beside `integration` and not inside
+  # it. Its controls ask the internet once each way (tests/integration/isolation/probes.py). What the
+  # passing tests print, the measurement and the daemon's warnings among it, is in the log.
+  isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: docker version
+      - run: docker compose version
+      - run: uv sync
+      - run: uv run pytest -m isolation --no-cov -v -rP --durations=10
+
   # The owned Traefik plugin (ADR-0008; M3-Task-Plan.md Task 7): standard library only, formatted,
   # vetted and tested in the toolchain stage of deploy/traefik-plugin/Dockerfile — the Go release
   # the pinned Traefik is built with, pinned there where Dependabot tracks it — run through docker

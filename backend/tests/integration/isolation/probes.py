@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -70,22 +71,23 @@ def reached(outcome: Outcome) -> bool:
 
 
 async def _attempt(host: str, port: int, says: str | None = None) -> Outcome:
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port), CONNECT_SECONDS
-        )
-    except OSError as error:
-        return [class_of(error), None]
-    try:
-        if says is not None:
-            writer.write(says.encode())
-        data = await asyncio.wait_for(reader.read(300), SPEAK_SECONDS)
-    except TimeoutError:
-        return ["silent", None]
-    except ConnectionError:
-        return ["closed", None]
-    finally:
-        writer.close()
+    loop = asyncio.get_running_loop()
+    family, kind, _, _, address = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+    with socket.socket(family, kind) as dialled:
+        dialled.setblocking(False)
+        try:
+            await asyncio.wait_for(loop.sock_connect(dialled, address), CONNECT_SECONDS)
+        except OSError as error:
+            return [class_of(error), None]
+        # It was accepted. Whatever goes wrong from here on does not make it unreachable.
+        try:
+            if says is not None:
+                await loop.sock_sendall(dialled, says.encode())
+            data = await asyncio.wait_for(loop.sock_recv(dialled, 300), SPEAK_SECONDS)
+        except TimeoutError:
+            return ["silent", None]
+        except ConnectionError:
+            return ["closed", None]
     return ["said", data.decode(errors="replace")] if data else ["closed", None]
 
 
@@ -129,6 +131,25 @@ def http_(requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
         finally:
             connection.close()
     return answers
+
+
+def follow(address: str, port: int, host: str, path: str, cookie: str, tls: bool = True) -> None:
+    """A stream of events followed to its end: the status, then each event's data when it comes,
+    then that it has ended. The end is the body's: the proxy keeps the connection for another."""
+    if tls:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        connection = http.client.HTTPSConnection(address, port, timeout=30, context=context)
+    else:
+        connection = http.client.HTTPConnection(address, port, timeout=30)
+    connection.request("GET", path, headers={"Host": host, "Cookie": cookie})
+    response = connection.getresponse()
+    _says(response.status)
+    while line := response.readline():
+        if line.startswith(b"data: "):
+            _says(json.loads(line.removeprefix(b"data: ")))
+    _says("ended")
 
 
 # ------------------------------------------------------------------------------ names
@@ -469,12 +490,15 @@ PROBES = {
     "next_hop": next_hop,
     "observe": observe,
     "listen": listen,
+    "follow": follow,
 }
 
 
 def main(probe: str, arguments: list[Any]) -> None:
     found = PROBES[probe](*arguments)
-    _says({"me": _status("self", CONFINEMENT), "first": _status("1", CONFINEMENT), "found": found})
+    if found is not None:  # one that stays, or speaks as it goes, has said it
+        me, first = _status("self", CONFINEMENT), _status("1", CONFINEMENT)
+        _says({"me": me, "first": first, "found": found})
 
 
 if __name__ == "__main__":

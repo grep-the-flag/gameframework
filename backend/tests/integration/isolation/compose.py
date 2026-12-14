@@ -69,12 +69,14 @@ class Staying:
     def __init__(self, container: str, process: subprocess.Popen[str]) -> None:
         self.container = container
         self.said: list[Any] = []
+        self.times: list[float] = []  # when each was heard
         self._process = process
         threading.Thread(target=self._listen, daemon=True).start()
 
     def _listen(self) -> None:
         assert self._process.stdout is not None
         for line in self._process.stdout:
+            self.times.append(time.monotonic())
             self.said.append(json.loads(line))
 
     def first(self) -> Any:

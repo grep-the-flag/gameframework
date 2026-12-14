@@ -75,6 +75,12 @@ def test_an_accepted_connection_is_classed_by_what_comes_over_it(
         assert probes.connect([[LOCAL, port]]) == [expected]
 
 
+def test_a_connection_reset_at_once_was_accepted_all_the_same() -> None:
+    """The reset may come while the caller is still setting the connection up."""
+    with door(slams) as port:
+        assert [probes.connect([[LOCAL, port]]) for _ in range(50)] == [[["closed", None]]] * 50
+
+
 def test_what_is_to_be_said_is_said_first() -> None:
     with door(echoes) as port:
         assert probes.connect([[LOCAL, port, "PROXY"]]) == [["said", "heard PROXY"]]
@@ -326,3 +332,53 @@ def test_udp_sockets_count_when_they_wait_for_anybody_on_more_than_loopback(
         + "   5: " + "0" * 24 + "01000000:14EB " + "0" * 32 + ":0000 07 00000000:00000000\n"
     )  # fmt: skip
     assert probes.udp(str(tmp_path)) == ["0.0.0.0:5353", "[::]:5354"]
+
+
+# ---------------------------------------------------------------- streams
+
+
+def test_a_stream_is_told_event_by_event_and_ends_when_its_body_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two streams of one server, chunked as a proxy sends them on. The first event is there while
+    the stream is open; one stream ends and its connection stays; the other goes on."""
+    ends = {"/one": threading.Event(), "/two": threading.Event()}
+    over = threading.Event()
+
+    def streams(come: socket.socket) -> None:
+        path = come.recv(2000).split(b" ")[1].decode()
+        come.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        number = 0
+        while not ends[path].is_set():
+            number += 1
+            event = f"data: {number}\n\n".encode()
+            come.sendall(f"{len(event):x}\r\n".encode() + event + b"\r\n")
+            ends[path].wait(0.05)
+        come.sendall(b"0\r\n\r\n")
+        over.wait(10)
+
+    said: dict[str, list[object]] = {"/one": [], "/two": []}
+
+    def says(what: object) -> None:
+        said[threading.current_thread().name].append(what)
+
+    monkeypatch.setattr(probes, "_says", says)
+
+    def heard(path: str, count: int) -> bool:
+        deadline = time.monotonic() + 5
+        while len(said[path]) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return len(said[path]) >= count
+
+    with door(streams) as port:
+        for path in ends:
+            arguments = (LOCAL, port, "a.test", path, "c=1", False)
+            threading.Thread(target=probes.follow, args=arguments, name=path, daemon=True).start()
+        assert heard("/one", 3) and said["/one"][:3] == [200, 1, 2]
+        assert "ended" not in said["/one"]
+        ends["/one"].set()
+        so_far = len(said["/two"])
+        assert heard("/two", so_far + 3) and "ended" not in said["/two"]
+        assert said["/one"][-1] == "ended" and not over.is_set()
+        ends["/two"].set()
+        over.set()

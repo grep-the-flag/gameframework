@@ -2,6 +2,7 @@
 what becomes of an instance the agent is still busy with. Without Docker: the agent's answers are
 scripted, and what is looked at is what the harness makes of them."""
 
+import fnmatch
 import json
 import subprocess
 from typing import Any
@@ -183,3 +184,46 @@ def test_a_last_removal_that_is_not_answered_is_not_followed_by_a_pause(
 
     assert agent.now - began <= 225
     assert unconfirmed == {"c": "no answer"}
+
+
+# ---------------------------------------------------------------- the fixtures' images
+
+
+def test_a_push_that_fails_leaves_nothing_of_this_stacks_images_and_all_of_anothers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second fixture's push is cut off: what the first left and what the second had built go,
+    without anybody having written them down."""
+    mine, other = f"{harness.REGISTRY}/p", f"{harness.REGISTRY}/another/pair-web-main"
+    held = {(other, "fixture", "<none>"), (other, "<none>", "sha256:" + "a" * 64)}
+    before = set(held)
+
+    def docker(
+        *args: str, check: bool = True, timeout: float = 600
+    ) -> subprocess.CompletedProcess[str]:
+        out = ""
+        if args[0] == "build":
+            held.add((args[3].removesuffix(":fixture"), "fixture", "<none>"))
+        elif args[0] == "push" and "companion" in args[2]:
+            raise subprocess.CalledProcessError(1, args)
+        elif args[:2] == ("image", "ls"):
+            wanted = args[4].removeprefix("reference=")
+            found = [image for image in held if fnmatch.fnmatch(image[0], wanted)]
+            out = "\n".join(" ".join(image) for image in found)
+        elif args[:2] == ("image", "rm"):
+            held.difference_update(
+                {(r, t, d) for r, t, d in held if args[2] in (f"{r}:{t}", f"{r}@{d}")}
+            )
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(harness, "docker", docker)
+    monkeypatch.setattr(harness, "wait_for_registry", lambda: None)
+    monkeypatch.setattr(harness, "registry_digest", lambda name, tag: "sha256:" + "b" * 64)  # pyright: ignore
+    with pytest.raises(subprocess.CalledProcessError):
+        harness._fixture_images("p", "p-registry")  # pyright: ignore[reportPrivateUsage]
+    held.add((f"{mine}/pair-web-main", "<none>", "sha256:" + "b" * 64))  # and one was preloaded
+    assert held > before
+
+    harness.forget_images("p")
+
+    assert held == before

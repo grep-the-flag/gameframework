@@ -126,17 +126,33 @@ def registry_digest(name: str, tag: str) -> str:
         return response.headers["Docker-Content-Digest"]
 
 
-def pushed(name: str, context: Path) -> str:
-    """Build a fixture, push it to the registry, and leave the daemon holding nothing of it under
-    the registry's name: neither the tag it was pushed from nor a digest an earlier run pulled.
-    Returns the digest-pinned reference a deploy names."""
-    repository = f"{REGISTRY}/{name}"
+def pushed(project: str, name: str, context: Path) -> str:
+    """Build a fixture, push it to the registry, and leave the daemon holding nothing of it.
+    Returns the digest-pinned reference a deploy names.
+
+    It lives under the stack's own name, which no run before this one had: whatever the daemon holds
+    there is this run's, and `forget_images` takes it when the stack goes."""
+    repository = f"{REGISTRY}/{project}/{name}"
     docker("build", "--quiet", "--tag", f"{repository}:fixture", str(context))
     docker("push", "--quiet", f"{repository}:fixture")
-    reference = f"{repository}@{registry_digest(name, 'fixture')}"
-    docker("image", "rm", f"{repository}:fixture")
-    docker("image", "rm", reference, check=False)
+    reference = f"{repository}@{registry_digest(f'{project}/{name}', 'fixture')}"
+    forget_images(project, name)
     return reference
+
+
+def forget_images(project: str, name: str = "*") -> None:
+    """Every image the daemon holds under a stack's own name, or one fixture's, by every tag and
+    digest it has there. Asked of the daemon and not remembered: a build or a push that was cut
+    short left something that nobody wrote down."""
+    listed = docker(
+        "image", "ls", "--digests", "--filter", f"reference={REGISTRY}/{project}/{name}",
+        "--format", "{{.Repository}} {{.Tag}} {{.Digest}}", check=False,
+    ).stdout  # fmt: skip
+    for repository, tag, digest in (line.split() for line in listed.splitlines()):
+        if tag != "<none>":
+            docker("image", "rm", f"{repository}:{tag}", check=False)
+        if digest != "<none>":
+            docker("image", "rm", f"{repository}@{digest}", check=False)
 
 
 def wait_for_registry() -> None:
@@ -194,7 +210,7 @@ class Stack:
         return int(status), json.loads(text)
 
 
-def _fixture_images(registry: str) -> dict[str, str]:
+def _fixture_images(project: str, registry: str) -> dict[str, str]:
     """The suites' minigame images, built and pushed to a registry of that name."""
     ensure_present(REGISTRY_IMAGE)
     docker(
@@ -202,10 +218,11 @@ def _fixture_images(registry: str) -> dict[str, str]:
         REGISTRY_IMAGE,
     )  # fmt: skip
     wait_for_registry()
-    images = {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
-    images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
-    images[LIFECYCLE_WEB] = pushed(LIFECYCLE_WEB, FIXTURES / LIFECYCLE_WEB)
-    images[CALLBACK_WEB] = pushed(CALLBACK_WEB, FIXTURES / CALLBACK_WEB)
+    images = {
+        role: pushed(project, f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()
+    }
+    for name in (STREAMING_WEB, LIFECYCLE_WEB, CALLBACK_WEB):
+        images[name] = pushed(project, name, FIXTURES / name)
     return images
 
 
@@ -226,7 +243,7 @@ def production_stack(*, fixtures: bool = True) -> Generator[Stack]:
     try:
         ensure_present(PYTHON_IMAGE)
         if fixtures:
-            images.update(_fixture_images(registry))
+            images.update(_fixture_images(project, registry))
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -245,9 +262,8 @@ def production_stack(*, fixtures: bool = True) -> Generator[Stack]:
             env=env, files=(COMPOSE_FILE,), project=project, check=False, timeout=600,
         )  # fmt: skip
         docker("rm", "--force", "--volumes", registry, check=False)
-        # What the agent's preload pulled, so that nothing of a run stays on the daemon.
-        for reference in images.values():
-            docker("image", "rm", reference, check=False)
+        # What was built and what the agent's preload pulled, so that nothing of a run stays.
+        forget_images(project)
 
 
 def pair_web_body(images: dict[str, str]) -> dict[str, Any]:
@@ -1019,6 +1035,28 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
         f"/runs/{config['run_id']}/transition", json={"action": config.get("action", "start")}
     )
     print(json.dumps({"status": answer.status_code, "body": answer.json()}))
+"""
+
+
+# Run inside the backend container as `python - <config>`: the player logs in through the real
+# route, and the session cookie is printed — to the harness, never to a log.
+LOGIN = """\
+import json, sys
+
+from fastapi.testclient import TestClient
+
+from gameframework.main import app
+
+config = json.loads(sys.argv[1])
+with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as client:
+    token = client.get("/api/v1/auth/csrf").json()["csrf_token"]
+    login = client.post(
+        "/api/v1/auth/login", headers={"X-CSRF-Token": token},
+        json={"username": config["username"], "password": config["password"]},
+    )
+    assert login.status_code == 200, login.text
+    cookie = next(c.value for c in client.cookies.jar if c.name == "__Secure-gf_session")
+    print(json.dumps({"cookie": cookie}))
 """
 
 

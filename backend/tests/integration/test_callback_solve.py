@@ -42,6 +42,7 @@ import pytest
 from ..stack.compose_cli import REQUIRED
 from .harness import (
     CALLBACK_WEB,
+    LOGIN,
     Player,
     Stack,
     await_poll,
@@ -86,27 +87,6 @@ GAME_CALL = (
     "    status, body = error.code, error.read()\n"
     "print(json.dumps({'status': status, 'body': json.loads(body or b'null')}))\n"
 )
-
-# Run inside the backend container as `python - <config>`: the player logs in through the real
-# route, and the session cookie is printed — to the harness, never to a log.
-LOGIN = """\
-import json, sys
-
-from fastapi.testclient import TestClient
-
-from gameframework.main import app
-
-config = json.loads(sys.argv[1])
-with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as client:
-    token = client.get("/api/v1/auth/csrf").json()["csrf_token"]
-    login = client.post(
-        "/api/v1/auth/login", headers={"X-CSRF-Token": token},
-        json={"username": config["username"], "password": config["password"]},
-    )
-    assert login.status_code == 200, login.text
-    cookie = next(c.value for c in client.cookies.jar if c.name == "__Secure-gf_session")
-    print(json.dumps({"cookie": cookie}))
-"""
 
 # Run inside a container as `python -c <this> <volume>`: every file under the volume with its size
 # and modification time, in order — what a write would change.

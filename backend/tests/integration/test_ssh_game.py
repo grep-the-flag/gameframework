@@ -227,7 +227,7 @@ class World:
 
 @pytest.fixture(scope="module")
 def world(stack: Stack) -> Iterator[World]:
-    reference = pushed(FIXTURE, FIXTURES / FIXTURE)
+    reference = pushed(stack.project, FIXTURE, FIXTURES / FIXTURE)
     status, answer = stack.command("preload_image", {"image_ref": reference})
     assert status == 200, answer
     remove_every_instance(stack)

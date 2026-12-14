@@ -173,7 +173,7 @@ networks:
     finally:
         docker("rm", "--force", client, api, check=False)
         compose(
-            "down", "--volumes", "--remove-orphans",
+            "down", "--volumes", "--remove-orphans", "--rmi", "local",
             env=env, files=files, project=project, check=False, timeout=300,
         )  # fmt: skip
 

@@ -220,7 +220,7 @@ def production_stack() -> Generator[Stack]:
     finally:
         docker("rm", "--force", client, check=False)
         compose(
-            "down", "--volumes", "--remove-orphans",
+            "down", "--volumes", "--remove-orphans", "--rmi", "local",
             env=env, files=(COMPOSE_FILE,), project=project, check=False, timeout=600,
         )  # fmt: skip
         docker("rm", "--force", "--volumes", registry, check=False)

@@ -30,7 +30,7 @@ from gameframework.db.models.play import TeamChallengeState, VaultEntry
 from gameframework.db.models.runs import RunStatus
 from gameframework.services import jobs, provisioning
 
-from ..leaks import holds, logged
+from ..leaks import closed, holds, kept_log, logged
 from .conftest import T0, World
 
 State = TeamChallengeState
@@ -251,31 +251,42 @@ def test_every_consumed_slot_is_read_from_the_vault_and_projected_as_consumes(
 
     world.run_job()
 
-    rewards = world.body()["rewards"]
-    assert rewards["player_ssh_keypair"] == {
-        "type": "ssh_keypair",
-        "direction": "consumes",
-        "value": {"public_key": stored["player_ssh_keypair"]["public_key"]},
+    # Compared closed: a failure here shows which member differs, and none of the values.
+    rewards = closed(world.body()["rewards"])
+    assert isinstance(rewards, dict)
+    consumed = {
+        "player_ssh_keypair": (
+            "ssh_keypair",
+            {"public_key": stored["player_ssh_keypair"]["public_key"]},
+        ),
+        "vault_admin_password": (
+            "password",
+            {
+                "password_hash": stored["vault_admin_password"]["password_hash"],
+                "scheme": "sha512-crypt",
+            },
+        ),
+        "gate_token": ("token", stored["gate_token"]["token"]),
     }
-    assert rewards["vault_admin_password"] == {
-        "type": "password",
-        "direction": "consumes",
-        "value": {
-            "password_hash": stored["vault_admin_password"]["password_hash"],
-            "scheme": "sha512-crypt",
-        },
-    }
-    assert rewards["gate_token"] == {
-        "type": "token",
-        "direction": "consumes",
-        "value": stored["gate_token"]["token"],
-    }
+    expected = closed(
+        {
+            name: {"type": kind, "direction": "consumes", "value": value}
+            for name, (kind, value) in consumed.items()
+        }
+    )
+    assert isinstance(expected, dict)
+    projected = {name: rewards[name] for name in expected}
+    assert projected == expected
     # the one recorded exception: the consumer operates the endpoint, so it holds the private key
-    assert rewards["tls_endpoint"]["value"] == {
-        "private_key": stored["tls_endpoint"]["private_key"],
-        "certificate": stored["tls_endpoint"]["certificate"],
-        "ca_certificate": stored["tls_endpoint"]["ca_certificate"],
-    }
+    endpoint = rewards["tls_endpoint"]["value"]
+    held = closed(
+        {
+            "private_key": stored["tls_endpoint"]["private_key"],
+            "certificate": stored["tls_endpoint"]["certificate"],
+            "ca_certificate": stored["tls_endpoint"]["ca_certificate"],
+        }
+    )
+    assert endpoint == held
     assert world.vault_entries() == seeded + 1  # only this challenge's own flag was generated
 
 
@@ -815,7 +826,6 @@ def _exhausted(world: World) -> None:
 )
 def test_no_secret_reaches_a_log_line_or_the_job_error(
     make_world: MakeWorld,
-    caplog: pytest.LogCaptureFixture,
     script: Callable[[World], None] | None,
 ) -> None:
     """Per operation — generation, the vault read, the call, the poll, the park — and per secret:
@@ -825,14 +835,15 @@ def test_no_secret_reaches_a_log_line_or_the_job_error(
     )
     if script is not None:
         script(world)
-    caplog.set_level(logging.DEBUG)
 
-    job = world.run_job()
-    while job.state is JobState.pending:
-        job = world.retry(job)
+    with kept_log() as lines:
+        job = world.run_job()
+        while job.state is JobState.pending:
+            job = world.retry(job)
 
     secrets = world.secrets()
     assert len(secrets) > 10  # the management token and every member of every stored value
-    in_the_log = [label for label, value in secrets.items() if logged(caplog.text, value)]
+    log = "\n".join(lines)
+    in_the_log = [label for label, value in secrets.items() if logged(log, value)]
     in_the_job = [label for label, value in secrets.items() if logged(job.last_error or "", value)]
     assert (in_the_log, in_the_job) == ([], [])

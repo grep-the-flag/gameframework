@@ -17,7 +17,7 @@ from gameframework.db.models.play import TeamChallengeState
 from gameframework.db.models.runs import RunStatus
 from gameframework.services import jobs
 
-from ..leaks import logged
+from ..leaks import kept_log, logged
 from .conftest import T0, World
 
 MakeWorld = Callable[..., World]
@@ -206,19 +206,18 @@ def test_the_lease_is_renewed_before_the_call(
     assert events[events.index("teardown") - 1] == "renew"
 
 
-def test_no_secret_reaches_a_log_line_or_the_job_error(
-    make_world: MakeWorld, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_no_secret_reaches_a_log_line_or_the_job_error(make_world: MakeWorld) -> None:
     world = make_world(produces=(("flag", RewardType.token), ("loot_key", RewardType.ssh_keypair)))
     world.provisioned()
     secrets = world.secrets()
     world.game.respond("teardown", 422)
-    caplog.set_level(logging.DEBUG)
 
-    job = _teardown(world)
+    with kept_log() as lines:
+        job = _teardown(world)
 
-    assert secrets
-    in_the_log = [label for label, value in secrets.items() if logged(caplog.text, value)]
+    assert secrets and lines  # something was logged to look through
+    log = "\n".join(lines)
+    in_the_log = [label for label, value in secrets.items() if logged(log, value)]
     in_the_job = [label for label, value in secrets.items() if logged(job.last_error or "", value)]
     assert (in_the_log, in_the_job) == ([], [])
 

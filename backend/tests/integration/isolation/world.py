@@ -59,7 +59,7 @@ class World:
         self.run: str = prepared["run_id"]
         self.games: dict[str, dict[str, Any]] = {game["id"]: game["manifest"] for game in games}
         self.team: dict[str, str] = {p["team"]: p["team_id"] for p in prepared["players"]}
-        self._prepared = prepared
+        self.prepared = prepared
         started = start_through_route(stack, prepared)
         assert started["status"] == 202, started
         until(self._running, "the run to be running", START_SECONDS)
@@ -113,7 +113,7 @@ class World:
 
     def _play(self, team: str, game: str) -> str:
         """The team's player logs in and starts the game's challenge. Answers the session."""
-        username = next(p["username"] for p in self._prepared["players"] if p["team"] == team)
+        username = next(p["username"] for p in self.prepared["players"] if p["team"] == team)
         challenge = sql(
             self.stack,
             "select c.id from challenge c join event_run r on r.event_definition_id = "
@@ -121,7 +121,7 @@ class World:
         )
         config = {
             "origin": REQUIRED["GF_FRONTEND_ORIGIN"], "username": username,
-            "password": self._prepared["password"], "team_id": self.team[team],
+            "password": self.prepared["password"], "team_id": self.team[team],
             "challenge_id": challenge, "until": ["active", "provision_failed"],
             "timeout": PROVISION_SECONDS,
         }  # fmt: skip

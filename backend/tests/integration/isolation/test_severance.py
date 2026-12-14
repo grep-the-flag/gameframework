@@ -1,0 +1,83 @@
+"""What a session's record says about the router, on and across every boundary; and that the moment
+a transition is asked for is taken after everything that has to happen before."""
+
+import sys
+import time
+
+import pytest
+
+from .severance import OnWord, Record, kind_of
+
+# A measurement: asked for at 100, the router surely gone at 110, watched until 170.
+T0, T1, OVER = 100.0, 110.0, 170.0
+
+
+def record(
+    last: float = 99.0,
+    sent: float = 98.9,
+    ended: float | None = None,
+    failed: float | None = None,
+    ready: bool = True,
+) -> Record:
+    return Record("anybody", ready=ready, sent=sent, last=last, ended=ended, failed=failed)
+
+
+@pytest.mark.parametrize(
+    ("what", "found", "expected"),
+    [
+        ("answered a line sent at the very end", record(last=170.1, sent=170.0), "went on"),
+        ("and ended a moment later", record(last=170.1, sent=170.0, ended=170.2), "went on"),
+        ("only just not", record(last=170.1, sent=169.9, ended=170.3), "ended later"),
+        # The change was committed, the proxy fetched it and cut the session, and only then did
+        # anybody look at the document: that is the finding, not a failed measurement.
+        ("ended before anybody looked", record(ended=100.2), "ended with the router"),
+        ("ended when it was surely gone", record(ended=110.0), "ended with the router"),
+        ("ended just after that", record(ended=110.1), "ended later"),
+        ("ended before the last answer came", record(last=165.0, ended=170.05), "ended later"),
+        ("ended just before it was asked for", record(ended=99.9), "void"),
+        ("never was ready", record(ready=False), "void"),
+        ("a line told it in time", record(last=101.0, failed=109.0), "ended with the router"),
+        ("a line told it later", record(last=111.0, failed=116.0), "ended later"),
+        ("a silent one, told by its last line", record(last=99.0, failed=170.5), "undetermined"),
+        ("an interval across the boundary", record(last=109.0, failed=111.0), "undetermined"),
+    ],
+)  # fmt: skip
+def test_a_record_falls_into_one_class(what: str, found: Record, expected: str) -> None:
+    assert kind_of(found, T0, T1, OVER, there=True) == expected, what
+
+
+def test_a_game_that_did_not_answer_makes_every_record_void() -> None:
+    """A session that ends with its container says nothing about the router."""
+    assert kind_of(record(ended=105.0), T0, T1, OVER, there=False) == "void"
+    assert kind_of(record(last=170.1, sent=170.0), T0, T1, OVER, there=False) == "void"
+
+
+def test_a_record_that_says_nothing_is_not_taken_for_one_that_does() -> None:
+    with pytest.raises(ValueError, match="neither"):
+        kind_of(record(), T0, T1, OVER, there=True)
+
+
+SLOW = """\
+import sys, time
+time.sleep(0.4)
+print('"ready"', flush=True)
+sys.stdin.readline()
+print('{"status": 200}', flush=True)
+"""
+
+
+def test_the_moment_of_asking_is_after_the_login_and_before_the_answer() -> None:
+    """PLAN-025: a start-up and a login take a second, and a session that ended meanwhile would have
+    been counted as ended by the router."""
+    began = time.monotonic()
+    with OnWord([sys.executable, "-c", SLOW]) as asking:
+        assert time.monotonic() - began >= 0.4  # it is ready, and nothing has been asked yet
+        asked, answer, answered = asking.go()
+    assert began + 0.4 <= asked <= answered
+    assert answer == {"status": 200}
+
+
+def test_somebody_who_never_gets_ready_is_a_failure_with_what_he_said() -> None:
+    with pytest.raises(AssertionError, match="no such user"):
+        with OnWord([sys.executable, "-c", "import sys; sys.exit('no such user')"]):
+            pass

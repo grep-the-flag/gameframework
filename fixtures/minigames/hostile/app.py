@@ -15,6 +15,8 @@ for the team in `X-Team-Id` if the request comes from the container's own proxy 
 address in `proxy-subnets`, and for nobody otherwise: this game declares `tcp_ports`, so nothing
 that arrives over the game network is believed (SDK contract §4.1). It answers the team it acted
 for, the header it was sent and the address it saw; `GET /acted` answers for whom it has acted.
+`GET /stream` sends that team numbered events until the team is torn down, which ends what is open
+of it as well as what comes next (SDK contract §4.5); a team it does not hold gets none.
 
 Every answer names the container, its role and the port, so that one from the wrong end shows. It
 ends on SIGTERM at once: as process 1 it would not otherwise.
@@ -39,7 +41,9 @@ ROLES = {
     frozenset({"management-token"}): ("single", 9002),
 }
 HTTP_PORT = 8080
-TEAMS: set[str] = set()
+EVENT_SECONDS = 0.25
+# Each team it holds, and what is set once it no longer does.
+TEAMS: dict[str, threading.Event] = {}
 ACTED: list[str] = []
 
 
@@ -93,6 +97,8 @@ class Game(BaseHTTPRequestHandler):
             return self.reply(200, {"status": "ok"})
         if url.path == "/act":
             return self.act()
+        if url.path == "/stream":
+            return self.stream()
         if url.path == "/acted":
             return self.reply(200, {**me(HTTP_PORT), "acted": ACTED})
         if url.path != "/internal/status":
@@ -107,12 +113,28 @@ class Game(BaseHTTPRequestHandler):
             return self.reply(404)
         self.reply(200, {"team_id": team, "state": "ready"})
 
+    def team(self) -> str | None:
+        """Whom the request is for, where that can be believed."""
+        return self.headers.get("X-Team-Id") if from_the_proxy(self.client_address[0]) else None
+
     def act(self) -> None:
-        source, claimed = self.client_address[0], self.headers.get("X-Team-Id")
-        team = claimed if from_the_proxy(source) else None
+        team, claimed = self.team(), self.headers.get("X-Team-Id")
         if team is not None:
             ACTED.append(team)
-        self.reply(200, {**me(HTTP_PORT), "team": team, "claimed": claimed, "source": source})
+        seen = {"team": team, "claimed": claimed, "source": self.client_address[0]}
+        self.reply(200, {**me(HTTP_PORT), **seen})
+
+    def stream(self) -> None:
+        removed = TEAMS.get(self.team() or "")
+        if removed is None:
+            return self.reply(403)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        number = 0
+        while not removed.wait(EVENT_SECONDS):
+            number += 1
+            self.wfile.write(f"data: {number}\n\n".encode())
 
     def do_POST(self) -> None:
         if self.path not in ("/internal/provision", "/internal/teardown"):
@@ -121,9 +143,10 @@ class Game(BaseHTTPRequestHandler):
             return self.reply(401)
         team = str(json.loads(self.rfile.read(int(self.headers["Content-Length"])))["team_id"])
         if self.path == "/internal/teardown":
-            TEAMS.discard(team)
+            if removed := TEAMS.pop(team, None):
+                removed.set()
             return self.reply(200, {"state": "removed"})
-        TEAMS.add(team)
+        TEAMS.setdefault(team, threading.Event())
         self.reply(202, {"state": "provisioning"})
 
 

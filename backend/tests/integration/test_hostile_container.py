@@ -621,10 +621,13 @@ def test_through_the_callback_ingress_a_game_reaches_the_callback_and_nothing_el
     first, *rest = compose.inside(world.containers["a-pair/main"], "http", [solved, *others])
     assert first["status"] == 401, first
     assert json.loads(first["body"])["code"] == "callback_token_invalid"
-    for sent, answer in zip(others, rest, strict=True):
-        # The ingress's own page, not a `404` of the API's.
-        assert answer["status"] == 404, (sent["method"], sent["path"], answer)
-        assert "<center>nginx</center>" in answer["body"], (sent["method"], sent["path"], answer)
+    # The ingress's own page each time, and not a `404` of the API's.
+    beyond = {
+        (sent["method"], sent["path"], sent["host"]): (answer["status"], answer["body"][:150])
+        for sent, answer in zip(others, rest, strict=True)
+        if answer["status"] != 404 or "<center>nginx</center>" not in answer["body"]
+    }
+    assert beyond == {}
 
 
 # ==================================================================== R12, R13: the lifecycle

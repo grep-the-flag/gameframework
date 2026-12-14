@@ -1,0 +1,70 @@
+# The demo event: SDK contract §3.3's example, completed. Two challenges, and the key won in the first opens
+# the second. The scripted play-through runs it (backend/tests/integration/test_playthrough.py), for teams
+# and, with `participation_mode: solo` set by the test, for one person alone.
+#
+# Nothing but the story leads to the first game: it names the captain and says that every door carries the
+# name of the one who lives behind it, which is the challenge's `host_label`.
+schema_version: 1
+contract: ">=0.1,<1.0"
+id: demo-heist
+version: 0.1.0
+name: {en: The Demo Heist, de: Der Demo-Coup}
+story:
+  en: >-
+    The brig Pequod lies at the quay, and nobody is let on board. Her captain, Ahab, has locked a key
+    away in his cabin. It opens the machine deep in the hull, and that is where the log lies which the
+    harbour master wants to see. On this ship every door carries the name of the one who lives behind
+    it. Find the captain's cabin, take the key and go down to the machine.
+  de: >-
+    Die Brigg Pequod liegt am Kai, und niemand darf an Bord. Ihr Kapitän, Ahab, hat in seiner Kajüte
+    einen Schlüssel eingeschlossen. Er öffnet die Maschine tief im Rumpf, und dort liegt das Logbuch,
+    das der Hafenmeister sehen will. Auf diesem Schiff trägt jede Tür den Namen dessen, der dahinter
+    wohnt. Finde die Kajüte des Kapitäns, nimm den Schlüssel und steig hinab zur Maschine.
+scoring: challenge
+unlock_mode: manual
+participation_mode: teams
+theme: default
+challenges:
+  - id: entry
+    order: 1
+    title: {en: Break In, de: Der Einbruch}
+    text:
+      en: >-
+        The captain keeps a book in his cabin. The tiles on its cover are out of order. Put them in
+        order and the book opens; the key lies between its pages.
+      de: >-
+        Der Kapitän verwahrt ein Buch in seiner Kajüte. Die Plättchen auf dem Einband sind
+        durcheinander. Bring sie in die richtige Reihenfolge, und das Buch geht auf; der Schlüssel
+        liegt zwischen den Seiten.
+    minigame: {id: slide-puzzle, version: ">=1.0,<2.0", host_label: ahab}
+    points: 100
+    hint_cost: 10
+    hint_cap: 50
+    depends_on: []
+    rewards:
+      produces: [{name: player_ssh_keypair, type: ssh_keypair}]
+      consumes: []
+  - id: escalate
+    order: 2
+    title: {en: Own the Box, de: Übernimm die Kiste}
+    text:
+      en: |
+        The key fits the machine in the hull. Use what you found:
+
+        ssh -i <key file> {{player.handle}}@{{minigame.host}} -p {{minigame.port}}
+
+        Once a minute somebody else does the maintenance down there. The page of the log you want is
+        readable to them alone. It is one line long, and it is your flag.
+      de: |
+        Der Schlüssel passt zur Maschine im Rumpf. Nutze, was du gefunden hast:
+
+        ssh -i <Schlüsseldatei> {{player.handle}}@{{minigame.host}} -p {{minigame.port}}
+
+        Einmal in der Minute erledigt dort unten jemand anderes die Wartung. Die Seite des Logbuchs,
+        die du suchst, kann nur dieser Jemand lesen. Sie ist eine Zeile lang, und sie ist dein Flag.
+    minigame: {id: writable-cron-job, version: ">=1.0,<2.0"}
+    points: 200
+    depends_on: []
+    rewards:
+      produces: [{name: cron_flag_token, type: token}]
+      consumes: [{name: player_ssh_keypair}]

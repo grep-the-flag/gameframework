@@ -14,7 +14,7 @@ from gameframework.services.rewards import (
     _generate_ssh_keypair,  # pyright: ignore[reportPrivateUsage]
 )
 
-from .look import Object, holding, parse_objects, private_lines, read_archive
+from .look import Files, Object, holding, parse_objects, private_lines, read_archive
 
 # As the framework makes them, for a team and for somebody else.
 PAIR, OTHER = _generate_ssh_keypair(), _generate_ssh_keypair()
@@ -111,3 +111,9 @@ def test_every_object_is_counted_also_one_too_many_and_one_without_a_name() -> N
 
 def test_nothing_listed_is_no_object() -> None:
     assert parse_objects("network", "") == []
+
+
+def test_a_failed_comparison_does_not_print_what_the_container_holds() -> None:
+    """Keys and flags are in there, and a run's output is read by more people than its games are."""
+    files = Files({"var/lib/game/teams/t.json": KEY.encode()})
+    assert repr(files) == "<1 files>"

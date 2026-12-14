@@ -2,6 +2,7 @@
 of the framework or a page of a game, each taken by the person it belongs to."""
 
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,12 +16,23 @@ PROVISIONED_SECONDS = 90
 SOLVED_SECONDS = 30
 # The proxy asks the framework for its routes every five seconds.
 ROUTED_SECONDS = 30
-JOB_SECONDS = 60
+TEARDOWN_SECONDS = 30
+FINISH_SECONDS = 60
 # One minute until the job runs, and another for a script saved while it was running.
 FLAG_SECONDS = 125
 
 # Where an operator puts the manifests (backend/Dockerfile, GF_DATA_DIR; api-surface.md §2.18).
 DROP_IN = "/var/lib/gameframework/dropin"
+
+
+@dataclass(frozen=True)
+class Loot:
+    """What a solved challenge yields. The value is compared like the rest and never printed."""
+
+    name: str
+    type: str
+    value: dict[str, str] = field(repr=False)
+    challenge: str | None = None  # the framework says it, a game does not know it
 
 
 class Staff:
@@ -79,7 +91,7 @@ class Staff:
     def dead_jobs(self) -> list[dict[str, Any]]:
         return self.supervisor.api("GET", "/jobs?state=dead")["items"]
 
-    def finished(self, kind: str, key: str, seconds: float = JOB_SECONDS) -> bool:
+    def finished(self, kind: str, key: str, seconds: float) -> bool:
         """Whether the job is through within that time. Not being so is no failure here: what it
         should have done is looked at next, and says more."""
 
@@ -138,8 +150,10 @@ class Player:
 
         until(f"{self.person.name} to see challenge {order} solved", solved, SOLVED_SECONDS)
 
-    def loot(self) -> list[dict[str, Any]]:
-        return self.person.api("GET", "/me/team/rewards")["items"]
+    def loot(self) -> list[Loot]:
+        """What the framework holds for the team."""
+        items = self.person.api("GET", "/me/team/rewards")["items"]
+        return [Loot(i["name"], i["type"], i["value"], i["challenge_id"]) for i in items]
 
     # ------------------------------------------------------------ the puzzle
 
@@ -171,10 +185,12 @@ class Player:
             said = answer.json()
         return said
 
-    def finish_the_puzzle(self) -> dict[str, Any]:
-        """The answer that wins."""
+    def finish_the_puzzle(self) -> list[Loot]:
+        """The puzzle won, and what the answer to the last move holds."""
         board = self.board()
-        return self.move(board["moves"], solve(board["tiles"]))
+        answer = self.move(board["moves"], solve(board["tiles"]))
+        assert answer["solved"] is True
+        return [Loot(i["name"], i["type"], i["value"]) for i in answer["loot"]]
 
     # ------------------------------------------------------------ the box
 

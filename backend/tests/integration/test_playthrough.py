@@ -19,11 +19,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+import yaml
 
 from ..stack.compose_cli import REQUIRED
 from .h7.board import solve
 from .h7.clearing import clear, last_words, sweep
-from .h7.event import Player, Staff
+from .h7.event import FINISH_SECONDS, TEARDOWN_SECONDS, Loot, Player, Staff
 from .h7.look import Files, Object, files_of, holding, objects, private_lines, volumes_of
 from .h7.person import Connection, Held, Machine, Person, until
 from .h7.released import (
@@ -40,6 +41,7 @@ from .harness import (
     REPO,
     Stack,
     docker,
+    in_backend,
     player_network,
     production_stack,
     sql,
@@ -239,8 +241,9 @@ class Team:
     id: str
     handle: str
     handles: dict[str, str]  # of its players, by name
-    key: dict[str, str] = field(default_factory=dict[str, str])
-    flag: str = ""
+    # Neither is printed when a comparison fails.
+    key: dict[str, str] = field(default_factory=dict[str, str], repr=False)
+    flag: str = field(default="", repr=False)
 
     @property
     def record(self) -> str:
@@ -342,7 +345,7 @@ def nothing_is_left(world: World, last: Player) -> None:
     )
     assert finished_by == "nobody"
 
-    through = world.staff.finished("finish", world.run)
+    through = world.staff.finished("finish", world.run, FINISH_SECONDS)
     ids = {each.id for each in objects()}
     assert ids & {each.id for each in world.deployed} == set()
     assert ids == set()
@@ -451,12 +454,11 @@ def test_the_player_who_wins_a_gets_the_key_and_every_member_reads_it(two: World
 
     won = two.ben.finish_the_puzzle()
 
-    key = {"name": KEY, "type": "ssh_keypair", "value": two.north.key}  # as it was at the start
-    assert won == {"solved": True, "loot": [key]}
-    two.ben.person.keep_key(won["loot"][0]["value"]["private_key"])
+    assert won == [Loot(KEY, "ssh_keypair", two.north.key)]  # the key as it was at the start
+    two.ben.person.keep_key(won[0].value["private_key"])
     two.ben.sees_solved(1)
     for player in (two.anna, two.ben):
-        assert player.loot() == [{"challenge_id": two.a, **key}]
+        assert player.loot() == [Loot(KEY, "ssh_keypair", two.north.key, two.a)]
     assert two.cora.loot() == []
 
     announcement = {"type": "challenge.solved", "payload": {"challenge_id": two.a}}
@@ -469,7 +471,7 @@ def test_north_is_out_of_a_and_south_plays_on(two: World) -> None:
     shut_out(two.ben)
     two.anna.person.refused("POST", f"/challenges/{two.a}/start", 409, "challenge_not_offered")
 
-    through = two.staff.finished("teardown", f"{PUZZLE}:{two.north.id}")
+    through = two.staff.finished("teardown", f"{PUZZLE}:{two.north.id}", TEARDOWN_SECONDS)
     puzzle = two.files(PUZZLE)
     assert two.north.record not in puzzle
     assert two.south.record in puzzle
@@ -501,13 +503,12 @@ def test_b_gets_the_public_key_alone_and_only_once_it_is_started(two: World) -> 
 
 
 def test_everyone_logs_in_as_themselves_with_the_line_from_their_text(two: World) -> None:
-    two.anna.person.keep_key(two.anna.loot()[0]["value"]["private_key"])
+    two.anna.person.keep_key(two.anna.loot()[0].value["private_key"])
 
     two.cora.finish_the_puzzle()
     two.cora.sees_solved(1)
-    [loot] = two.cora.loot()
-    assert (loot["challenge_id"], loot["value"]) == (two.a, two.south.key)
-    two.cora.person.keep_key(loot["value"]["private_key"])
+    assert two.cora.loot() == [Loot(KEY, "ssh_keypair", two.south.key, two.a)]
+    two.cora.person.keep_key(two.south.key["private_key"])
     two.cora.start(2, two.staff)
 
     # anna and ben hold the same key: whose line it was shows in the name alone.
@@ -574,7 +575,7 @@ def test_a_flag_solves_b_and_the_announcement_names_nobody(two: World) -> None:
 
 
 def test_north_is_out_of_b_and_souths_open_session_goes_on(two: World) -> None:
-    through = two.staff.finished("teardown", f"{BOX}:{two.north.id}")
+    through = two.staff.finished("teardown", f"{BOX}:{two.north.id}", TEARDOWN_SECONDS)
     before, after = two.box_before, two.files(BOX)
 
     for team, players in ((two.north, 2), (two.south, 1)):
@@ -594,10 +595,121 @@ def test_north_is_out_of_b_and_souths_open_session_goes_on(two: World) -> None:
     assert two.cora.person.api("GET", "/event")["run"]["status"] == "running"
 
 
-def test_the_last_solve_ends_the_run_and_nothing_is_left(two: World, tell: Tell, end: End) -> None:
+def test_the_last_solve_ends_the_run_and_nothing_is_left(two: World, tell: Tell) -> None:
     two.cora.submit(2, two.south.flag)
     began = time.monotonic()
     nothing_is_left(two, two.cora)
     tell(f"two teams: nothing left {time.monotonic() - began:.1f} s after the last flag")
     tell(f"two teams: {time.monotonic() - two.began:.0f} s from the preparation to the end")
+
+
+# ==================================================================== two people, each alone
+
+
+class Solo(World):
+    """The same event for people who play alone, after the teams have gone."""
+
+    dora: Player
+    emil: Player
+    teams: dict[str, str]  # the id of each one's team, by name
+    last_flag: str
+
+
+@pytest.fixture(scope="module")
+def solo(stack: Stack) -> Solo:
+    return Solo(stack)
+
+
+# The standings as the framework has them. `GET /leaderboard` is M5's, so the service that will
+# answer it is asked, inside the API's container, in a transaction that cannot write.
+STANDINGS = """\
+import json, sys, uuid
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from gameframework.db.models.runs import EventRun
+from gameframework.db.session import get_engine
+from gameframework.services.ledger import leaderboard
+
+with Session(get_engine()) as db:
+    db.execute(text("set transaction read only"))
+    run = db.get(EventRun, uuid.UUID(sys.argv[1]))
+    print(json.dumps([[str(each.team_id), each.points] for each in leaderboard(db, run)]))
+"""
+
+
+def test_a_solo_import_makes_a_team_of_everyone(
+    solo: Solo, staff: Staff, arrives: Arrives, machine: Machine
+) -> None:
+    solo.staff = staff
+    event = yaml.safe_load((DEMO / "event.yaml").read_text())
+    alone = yaml.safe_dump({**event, "participation_mode": "solo"}, allow_unicode=True)
+    solo.run = staff.prepare(alone)
+    people = staff.enrol(solo.run, "dora", "emil")
+
+    listed = staff.supervisor.api("GET", "/teams?limit=200")["items"]
+    made = {
+        team["id"]: team["captain_user_id"] for team in listed if team["event_run_id"] == solo.run
+    }
+    ids = {person["user_id"]: name for name, person in people.items()}
+    assert sorted(made.values()) == sorted(ids)  # one each, and nobody has asked for a team
+    solo.teams = {ids[captain]: team for team, captain in made.items()}
+
+    staff.start(solo.run)
+    inventory(solo)
+    solo.dora = Player(arrives("dora"), "de", machine.app)
+    solo.emil = Player(arrives("emil"), "en", machine.app)
+    for player in (solo.dora, solo.emil):
+        player.join()  # without a code: everybody is the captain of their own team
+        session = player.person.api("GET", "/auth/session")
+        assert session["is_captain"] is True
+        assert session["team_id"] == solo.teams[player.person.name]
+
+
+def test_two_people_play_alone_and_the_standings_are_per_person(solo: Solo, tell: Tell) -> None:
+    both = (solo.dora, solo.emil)
+    for player in both:
+        player.start(1, solo.staff)
+    for player in both:
+        player.go_to_the_cabin()
+        won = player.finish_the_puzzle()
+        player.person.keep_key(won[0].value["private_key"])
+        player.sees_solved(1)
+        player.start(2, solo.staff)
+        player.read_where_to_log_in(2)
+        player.log_in()
+
+    began = time.monotonic()
+    for player in both:
+        player.change_the_script()
+    flags = [player.wait_for_the_flag() for player in both]
+    tell(f"two alone: both flags {time.monotonic() - began:.1f} s after the scripts were changed")
+
+    solo.dora.submit(2, flags[0])
+    solo.last_flag = flags[1]
+    # One has finished and one has not: two equal numbers would fit a wrong grouping as well.
+    standings = json.loads(in_backend(solo.stack, STANDINGS, solo.run))
+    assert sorted(standings) == sorted([[solo.teams["dora"], 300], [solo.teams["emil"], 100]])
+
+
+def test_the_solo_run_ends_by_its_last_solve_and_nothing_is_left(
+    solo: Solo, tell: Tell, end: End
+) -> None:
+    solo.emil.submit(2, solo.last_flag)
+    nothing_is_left(solo, solo.emil)
+
+    # A solve is its team's, and here the team is the person: every member of the team that solved,
+    # which is one row for each solve and the one who played. Who submitted a flag is known beside
+    # it; the puzzle reports its solve itself and names nobody, in this mode as in the other.
+    solves = solo.look(
+        "select member.username, c.order_num, coalesce(solver.username, 'nobody') "
+        "from team_challenge tc join challenge c on c.id = tc.challenge_id "
+        "join event_participation p on p.team_id = tc.team_id "
+        'join "user" member on member.id = p.user_id '
+        'left join "user" solver on solver.id = tc.solved_by_user_id '
+        f"where p.event_run_id = '{solo.run}' and tc.state = 'solved' order by 1, 2"
+    )
+    assert solves.split() == ["dora|1|nobody", "dora|2|dora", "emil|1|nobody", "emil|2|emil"]
+    tell(f"two alone: {time.monotonic() - solo.began:.0f} s from the preparation to the end")
     end.reached = True

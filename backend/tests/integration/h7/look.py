@@ -4,6 +4,7 @@ objects the orchestrator agent has made. Nothing here changes anything."""
 import base64
 import subprocess
 import tarfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import IO
 
@@ -16,8 +17,13 @@ from gameframework.services.rewards import (
 
 from ..harness import docker
 
-# Every regular file of a container by its path, without the slash in front.
-Files = dict[str, bytes]
+
+class Files(dict[str, bytes]):
+    """Every regular file of a container by its path, without the slash in front. Printed, it is
+    their number: a failed assertion shows what it compared, and these hold keys and flags."""
+
+    def __repr__(self) -> str:
+        return f"<{len(self)} files>"
 
 
 def files_of(container: str) -> Files:
@@ -31,7 +37,7 @@ def files_of(container: str) -> Files:
 
 
 def read_archive(stream: IO[bytes]) -> Files:
-    files: Files = {}
+    files = Files()
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for entry in archive:
             if entry.isfile() and (content := archive.extractfile(entry)) is not None:
@@ -39,7 +45,7 @@ def read_archive(stream: IO[bytes]) -> Files:
     return files
 
 
-def holding(files: Files, text: str) -> list[str]:
+def holding(files: Mapping[str, bytes], text: str) -> list[str]:
     """The files the text is in."""
     return [path for path, content in files.items() if text.encode() in content]
 

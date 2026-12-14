@@ -16,8 +16,7 @@ import json
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -35,6 +34,7 @@ from .harness import (
     pushed,
     remove_every_instance,
     sql,
+    ssh_client,
     start_through_route,
     transition_through_route,
 )
@@ -146,20 +146,6 @@ def wait(done: Callable[[], bool], what: str, timeout: float) -> float:
         assert time.monotonic() - began < timeout, f"timed out waiting for {what}"
         time.sleep(0.5)
     return time.monotonic() - began
-
-
-@contextmanager
-def ssh_client(name: str, network: str, image: str) -> Generator[None]:
-    """A throwaway container holding the `ssh` client, on the player network. Removed before the
-    network is: a network with a container on it is not removed."""
-    docker(
-        "run", "--detach", "--name", name, "--network", network,
-        "--entrypoint", "sleep", image, "1800",
-    )  # fmt: skip
-    try:
-        yield
-    finally:
-        docker("rm", "--force", name, check=False)
 
 
 class World:

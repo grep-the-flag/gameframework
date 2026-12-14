@@ -31,12 +31,12 @@ class World:
         self.unconfirmed: dict[str, str] = {}
         self.did: list[str] = []
         self.now = 1000.0
-        for name in ("sql", "objects", "transition_through_route", "in_backend", "docker", "clear"):
+        for name in ("sql", "objects", "transition_through_route", "in_backend", "clear"):
             monkeypatch.setattr(ending, name, getattr(self, name))
+        monkeypatch.setattr(Stack, "compose", lambda _, *args: self.compose(*args))  # pyright: ignore
         monkeypatch.setattr(ending, "last_words", lambda *_: ["--- last words"])  # pyright: ignore
         monkeypatch.setattr(ending.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(ending.time, "sleep", self.sleep)
-        monkeypatch.setattr(Stack, "container", lambda _, service: f"the-{service}")  # pyright: ignore
 
     def sleep(self, seconds: float) -> None:
         """Time passes, and whoever is at work gets something done."""
@@ -76,8 +76,9 @@ class World:
             self.finish_ends_in = "succeeded"
         return json.dumps({"status": 202})
 
-    def docker(self, *args: str) -> None:
-        self.did.append(" ".join(args))
+    def compose(self, *args: str) -> None:
+        assert args[0] == "up" and "--force-recreate" in args, "a stopped worker does not start"
+        self.did.append(f"{args[-1]} made anew")
         self.worker = True
 
     def clear(self, stack: Stack, runs: set[str], unconfirmed: dict[str, str]) -> list[str]:
@@ -115,7 +116,7 @@ def test_a_start_that_is_over_while_an_instance_may_still_come_up_is_cleared_up(
     world.status, world.jobs, world.daemon = "created", {"start": "dead"}, []
     with pytest.raises(AssertionError, match="may still be deployed.*i1"):
         end_run(STACK, PREPARED)
-    assert world.did == [f"cleared ['{RUN}']", "start job parked", "start the-worker"]
+    assert world.did == [f"cleared ['{RUN}']", "start job parked", "worker made anew"]
     assert world.holding == []
 
 
@@ -123,7 +124,7 @@ def test_a_start_still_at_work_is_parked_before_the_worker_comes_back(world: Wor
     world.status, world.jobs = "created", {"start": "leased"}
     with pytest.raises(AssertionError, match="start job is leased"):
         end_run(STACK, PREPARED)
-    assert world.did.index("start job parked") < world.did.index("start the-worker")
+    assert world.did.index("start job parked") < world.did.index("worker made anew")
 
 
 def test_a_finish_job_nobody_is_there_for_is_not_waited_for_longer_than_its_time(

@@ -18,7 +18,7 @@ from typing import Any
 from ...stack.compose_cli import REQUIRED
 from ..h7.clearing import FAILED, clear, last_words
 from ..h7.look import Object, objects
-from ..harness import Stack, docker, in_backend, sql, transition_through_route
+from ..harness import Stack, in_backend, sql, transition_through_route
 from ..test_provisioning_lifecycle import CALL
 
 FINISH_SECONDS = 150
@@ -80,7 +80,9 @@ def _put_in_order(stack: Stack, prepared: dict[str, Any]) -> list[str]:
         )
         if _status(stack, run) in ("running", "paused"):
             transition_through_route(stack, prepared, "finish")
-        docker("start", stack.container("worker"))
+        # Made anew and not started again: the networks it stood on when it was stopped are gone
+        # with the instances, and Docker does not start a container that still names one.
+        stack.compose("up", "--detach", "--no-deps", "--no-build", "--force-recreate", "worker")
         if _job(stack, "finish", run) == "dead":
             # The sweep leaves a dead job to the operator, so this is the operator's way.
             _retry(stack, prepared, _job(stack, "finish", run, column="id"))

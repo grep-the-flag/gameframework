@@ -305,9 +305,9 @@ def measure(
 ) -> Measured:  # fmt: skip
     """One transition, with these sessions open across it. `asking` is ready to send it."""
     watch = _Watch(sessions, there)
-    asked, answer, answered = asking.go()
-    found = Measured(transition, asked, answered, answer["status"])
     try:
+        asked, answer, answered = asking.go()
+        found = Measured(transition, asked, answered, answer["status"])
         if _until(lambda: not routers(stack), LEAVING_SECONDS):
             found.seen = time.monotonic()
             await_poll(stack, polls(stack))

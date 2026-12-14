@@ -269,8 +269,12 @@ def test_a_held_session_answers_until_it_ends_and_its_end_is_noticed(tmp_path: P
 
     assert held.says("still here") == "still here"
     assert not held.ended(seconds=0.2)
+    assert held.ended_at is None
+    before = time.monotonic()
     held.end()
     assert held.ended(seconds=5)
+    time.sleep(0.2)
+    assert held.ended_at is not None and before <= held.ended_at <= time.monotonic() - 0.1
 
 
 def test_a_session_that_does_not_answer_is_not_taken_for_one_that_does(tmp_path: Path) -> None:

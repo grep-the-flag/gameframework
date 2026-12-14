@@ -289,12 +289,15 @@ class Held:
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
         )
         self._heard: queue.SimpleQueue[str] = queue.SimpleQueue()
+        # When its output ended, which is when the session did.
+        self.ended_at: float | None = None
         threading.Thread(target=self._listen, daemon=True).start()
 
     def _listen(self) -> None:
         assert self._process.stdout is not None
         for line in self._process.stdout:
             self._heard.put(line.rstrip("\n"))
+        self.ended_at = time.monotonic()
 
     def says(self, line: str, seconds: float = 10) -> str:
         assert self._process.stdin is not None

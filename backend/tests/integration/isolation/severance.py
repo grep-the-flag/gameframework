@@ -33,6 +33,8 @@ LEAVING_SECONDS = 30.0
 
 WENT_ON, WITH_THE_ROUTER, LATER = "went on", "ended with the router", "ended later"
 UNDETERMINED, VOID = "undetermined", "void"
+# What ADR-0018 names, and what a red measurement asks for.
+AGAIN = "measure again, then change ADR-0018 and this test together"
 
 # The names of the TCP routers in the document the backend renders for the proxy.
 DOCUMENT = """\
@@ -84,11 +86,22 @@ class Record:
     failed: float | None
 
 
+def why_void(record: Record, asked: float, there: bool) -> str | None:
+    """Why this record says nothing about the router, where it does not."""
+    if not there:
+        return "the game did not answer all along"
+    if not record.ready:
+        return "it never answered a line before the transition"
+    if record.ended is not None and record.ended < asked:
+        return "it ended before the transition was asked for"
+    return None
+
+
 def kind_of(record: Record, asked: float, gone: float, over: float, there: bool) -> str:
     """The one class a record falls into: `asked` is when the transition was asked for, `gone` when
     the router surely was, `over` when the time was up, `there` whether the game answered all
     along."""
-    if not there or not record.ready or (record.ended is not None and record.ended < asked):
+    if why_void(record, asked, there):
         return VOID
     if record.sent >= over:
         return WENT_ON
@@ -235,14 +248,32 @@ class Measured:
     refusals: list[tuple[str, int, str]] = field(default_factory=list[tuple[str, int, str]])
     records: list[Record] = field(default_factory=list[Record])
 
+    def game_was_there(self) -> bool:
+        return bool(self.there) and all(self.there)
+
     def kinds(self) -> dict[str, str]:
         if self.gone is None or self.over is None:
             return {record.who: VOID for record in self.records}
-        there = bool(self.there) and all(self.there)
+        there = self.game_was_there()
         return {
             record.who: kind_of(record, self.asked, self.gone, self.over, there)
             for record in self.records
         }
+
+    def voided(self) -> list[str]:
+        """Why this is no measurement, where it is none."""
+        if not self.records:
+            return ["no session was measured"]
+        if self.seen is None:
+            return ["the document still held the run's TCP routers"]
+        if self.gone is None:
+            return ["new sessions were not refused by the proxy"]
+        there = self.game_was_there()
+        return [
+            f"{record.who}: {reason}"
+            for record in self.records
+            if (reason := why_void(record, self.asked, there))
+        ]
 
     def after(self, moment: float | None, since: float | None = None) -> str:
         begin = self.asked if since is None else since
@@ -266,6 +297,15 @@ class Measured:
                 f"{self.after(record.ended)} s, unanswered after t0 {self.after(record.failed)} s"
             )
         return "\n".join(lines)
+
+
+def as_recorded(found: Measured) -> None:
+    """ADR-0018 has it: every session that was open went on. A void measurement says nothing,
+    neither for that nor against it."""
+    voided = found.voided()
+    assert not voided, f"void, and no answer either way: {voided}\n{found.told()}"
+    other = {who: kind for who, kind in found.kinds().items() if kind != WENT_ON}
+    assert not other, f"not every session went on: {other}; {AGAIN}\n{found.told()}"
 
 
 def routers(stack: Stack) -> list[str]:

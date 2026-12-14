@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from .severance import OnWord, Record, kind_of
+from .severance import AGAIN, Measured, OnWord, Record, as_recorded, kind_of
 
 # A measurement: asked for at 100, the router surely gone at 110, watched until 170.
 T0, T1, OVER = 100.0, 110.0, 170.0
@@ -55,6 +55,55 @@ def test_a_game_that_did_not_answer_makes_every_record_void() -> None:
 def test_a_record_that_says_nothing_is_not_taken_for_one_that_does() -> None:
     with pytest.raises(ValueError, match="neither"):
         kind_of(record(), T0, T1, OVER, there=True)
+
+
+def measured(
+    *records: Record,
+    there: bool = True,
+    seen: float | None = 101.0,
+    gone: float | None = T1,
+    over: float | None = OVER,
+) -> Measured:
+    found = Measured("pause", T0, T0 + 0.1, 200, seen=seen, gone=gone, over=over)
+    found.there, found.records = [True, there], list(records)
+    return found
+
+
+WENT_ON = record(last=170.1, sent=170.0)
+
+
+def test_where_every_session_went_on_the_record_stands() -> None:
+    as_recorded(measured(WENT_ON, WENT_ON))
+
+
+@pytest.mark.parametrize(
+    "other",
+    [record(ended=105.0), record(ended=120.0), record(last=99.0, failed=170.5)],
+    ids=["ended with the router", "ended later", "undetermined"],
+)
+def test_one_session_that_did_not_go_on_is_red_and_says_what_to_do(other: Record) -> None:
+    with pytest.raises(AssertionError, match=AGAIN):
+        as_recorded(measured(WENT_ON, other))
+
+
+@pytest.mark.parametrize(
+    ("found", "reason"),
+    [
+        (measured(WENT_ON, there=False), "the game did not answer all along"),
+        (measured(record(ready=False)), "it never answered a line before"),
+        (measured(record(ended=99.9)), "it ended before the transition was asked for"),
+        (measured(WENT_ON, seen=None, gone=None, over=None), "the document still held"),
+        (measured(WENT_ON, gone=None, over=None), "new sessions were not refused"),
+        (measured(), "no session was measured"),
+    ],
+    ids=["no game", "not ready", "gone before", "router in the document", "not refused", "empty"],
+)
+def test_a_void_measurement_is_red_with_its_reason_and_is_no_answer(
+    found: Measured, reason: str
+) -> None:
+    with pytest.raises(AssertionError, match=reason) as red:
+        as_recorded(found)
+    assert "void" in str(red.value) and AGAIN not in str(red.value)
 
 
 SLOW = """\

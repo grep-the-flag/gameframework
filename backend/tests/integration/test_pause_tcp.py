@@ -14,9 +14,10 @@ the game away and a session that dies with its game says nothing about the route
 proxy accepts and answers nobody. So `ssh` has to give up, and the one behind the port has to be
 the proxy and not the game.
 
-**What becomes of an open session is measured** (`isolation/severance.py`) and printed. These
-tests hold the measurement to its protocol and say nothing yet about its answer: ADR-0018 names it
-first."""
+**What becomes of an open session is measured** (`isolation/severance.py`), printed, and held to
+what ADR-0018 records of the measurement: every session went on. A measurement that is void is red
+with its reason and is no answer either way; a changed answer is red and asks for the ADR and this
+test together."""
 
 import json
 import time
@@ -50,8 +51,8 @@ from .isolation import compose
 from .isolation.ending import end_run
 from .isolation.games import HOSTILE, hostile_pair
 from .isolation.severance import (
-    VOID,
     Measured,
+    as_recorded,
     held,
     is_refused,
     measure,
@@ -251,11 +252,11 @@ def test_a_paused_run_refuses_every_new_http_request(world: World, paused: Pause
     assert paused.during == dict.fromkeys(READERS, (403, "forward_auth_denied"))
 
 
-def test_the_measurement_of_the_pause_is_one(paused: Paused) -> None:
-    """P6. What became of the four sessions is printed; none of them says nothing."""
+def test_every_open_session_goes_on_after_the_pause(paused: Paused) -> None:
+    """P6 (ADR-0018). Four sessions, one talking and one silent for each team."""
     print(paused.measured.told())
     assert len(paused.measured.records) == 4
-    assert VOID not in paused.measured.kinds().values(), paused.measured.told()
+    as_recorded(paused.measured)
 
 
 # ==================================================================== the resume
@@ -399,12 +400,13 @@ def finished(
         )
 
 
-def test_the_measurement_of_the_finish_is_one(finished: Finished) -> None:
-    """P7, and what ended the sessions that were left: the job that takes the game away."""
+def test_every_open_session_goes_on_after_the_finish(finished: Finished) -> None:
+    """P7 (ADR-0018), and what ended the sessions that were left: the job that takes the game
+    away."""
     print(finished.told())
     assert finished.measured.status == 200
     assert finished.measured.seen is not None, "the document still holds the run's TCP routers"
     assert [tried for tried in finished.measured.refusals if not is_refused(tried)] == []
     assert len(finished.measured.records) == 4
-    assert VOID not in finished.measured.kinds().values(), finished.told()
+    as_recorded(finished.measured)
     assert set(finished.container) >= {"die", "destroy"}

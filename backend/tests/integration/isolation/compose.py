@@ -199,7 +199,7 @@ def published(stack: Stack, container: str) -> set[int]:
     }
 
 
-def apparmor(stack: Stack) -> bool:
-    """Whether this daemon confines containers with AppArmor."""
+def daemon_options() -> set[str]:
+    """What this daemon confines containers with, by name: `seccomp`, `apparmor`, `userns`."""
     options = json.loads(docker("info", "--format", "{{json .SecurityOptions}}").stdout)
-    return any(option.partition(",")[0] == "name=apparmor" for option in options)
+    return {option.partition(",")[0].removeprefix("name=") for option in options}

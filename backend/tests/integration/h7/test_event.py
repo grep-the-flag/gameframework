@@ -9,6 +9,8 @@ from typing import Any, Protocol
 
 import pytest
 
+from gameframework.services.preflight import NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
+
 from ..harness import Stack
 from . import person as persons
 from .event import Loot, Player, Staff
@@ -62,13 +64,19 @@ def sits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.Fixtur
     return somebody
 
 
-def staff(sits: Sits, event: list[Any], jobs: list[Any] | None = None) -> Staff:
+def staff(
+    sits: Sits,
+    event: list[Any],
+    jobs: list[Any] | None = None,
+    checked: dict[str, Any] | None = None,
+) -> Staff:
     none = [said(200, {"items": [], "next_cursor": None})]
+    passed = {"passed": True, "errors": [], "warnings": [NO_USER_NAMESPACE, NO_MANDATORY_ACCESS]}
     admin = sits(
         "admin",
         {
             "GET /auth/csrf": TOKEN,
-            f"POST /runs/{RUN}/preflight": [said(200, {"passed": True, "errors": []})],
+            f"POST /runs/{RUN}/preflight": [said(200, checked or passed)],
             f"POST /runs/{RUN}/transition": [said(202, {})],
             "GET /event": event,
         },
@@ -78,6 +86,25 @@ def staff(sits: Sits, event: list[Any], jobs: list[Any] | None = None) -> Staff:
 
 
 STACK = Stack("p", {}, None, "10.0.0.10", "c", {})  # pyright: ignore[reportArgumentType]
+
+
+# ---------------------------------------------------------------- the preflight before it
+
+
+@pytest.mark.parametrize(
+    "checked",
+    [
+        {"passed": False, "errors": ["something"], "warnings": []},
+        {"passed": True, "errors": [], "warnings": [NO_USER_NAMESPACE, "something new"]},
+    ],
+    ids=["it failed", "a warning nobody knows"],
+)
+def test_a_run_is_started_after_a_pass_with_no_other_warning_than_the_daemons(
+    sits: Sits, checked: dict[str, Any]
+) -> None:
+    """Which of the two a daemon earns is the machine's; every other start here has both."""
+    with pytest.raises(AssertionError, match="something"):
+        staff(sits, [RUNNING], checked=checked).start(RUN)
 
 
 # ---------------------------------------------------------------- while `start` replaces the proxy

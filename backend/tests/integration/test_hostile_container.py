@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from gameframework.services.preflight import NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
 from gameframework.services.sessions import SESSION_COOKIE_NAME
 
 from ..stack.compose_cli import REQUIRED
@@ -819,6 +820,19 @@ def in_cgroup_terms(resources: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def test_the_preflight_warns_of_exactly_what_this_daemon_lacks(world: World) -> None:
+    """Contract §3.4, read here from the daemon itself: what it says goes through the agent and the
+    preflight unchanged."""
+    options = compose.daemon_options()
+    assert "seccomp" in options, "control: without it the run would not have passed"
+    lacks = {
+        NO_USER_NAMESPACE: options.isdisjoint({"userns", "rootless"}),
+        NO_MANDATORY_ACCESS: options.isdisjoint({"apparmor", "selinux"}),
+    }
+    print(f"this daemon: {sorted(options)}, warned of: {world.prepared['warnings']}")
+    assert world.prepared["warnings"] == [warning for warning, is_so in lacks.items() if is_so]
+
+
 def test_the_runtime_profile_is_in_effect_in_every_container(world: World) -> None:
     """As the kernel holds the game's first process, and as the daemon says it holds the container,
     compared with an ordinary one. The two containers of a game have different limits: a mix-up
@@ -829,7 +843,7 @@ def test_the_runtime_profile_is_in_effect_in_every_container(world: World) -> No
         "CapInh": none, "CapPrm": held, "CapEff": held, "CapBnd": held, "CapAmb": none,
         "NoNewPrivs": "1", "Seccomp": "2",
     }  # fmt: skip
-    label = "docker-default (enforce)" if compose.apparmor(world.stack) else ""
+    label = "docker-default (enforce)" if "apparmor" in compose.daemon_options() else ""
     with compose.ordinary_container(world.stack) as plain:
         usual = compose.confinement(world.stack, plain)
     assert usual["masked"] and usual["readonly"], f"control: nothing to compare with: {usual}"

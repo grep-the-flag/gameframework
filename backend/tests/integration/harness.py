@@ -1009,6 +1009,7 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
     assert preflight["passed"], preflight["errors"]
     print(json.dumps({
         "run_id": run["id"], "username": username, "password": PASSWORD, "players": players,
+        "warnings": preflight["warnings"],
     }))
 """
 
@@ -1181,7 +1182,7 @@ def prepare_run(
     stack: Stack, games: list[dict[str, Any]], teams: list[str] | None = None
 ) -> dict[str, Any]:
     """A published definition of `games`, a run of it with one team — or the teams `teams` names,
-    each of one player — and a passed preflight."""
+    each of one player — and a passed preflight, with what it warned of."""
     config = json.dumps(
         {"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "games": games, "teams": teams or ["team"]}
     )

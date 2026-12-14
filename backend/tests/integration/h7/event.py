@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from gameframework.services.preflight import NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
+
 from ..harness import Stack
 from .board import requests, solve
 from .person import Answer, Connection, NoAnswer, NoRoute, Person, captain, connection, until
@@ -83,7 +85,9 @@ class Staff:
 
     def start(self, run: str) -> None:
         checked = self.admin.api("POST", f"/runs/{run}/preflight")
-        assert checked == {"passed": True, "errors": []}
+        assert (checked["passed"], checked["errors"]) == (True, []), checked
+        # What the daemon beneath lacks is the machine's business and fails nothing.
+        assert set(checked["warnings"]) <= {NO_USER_NAMESPACE, NO_MANDATORY_ACCESS}, checked
         self.admin.api("POST", f"/runs/{run}/transition", json={"action": "start"})
 
         def running() -> bool:

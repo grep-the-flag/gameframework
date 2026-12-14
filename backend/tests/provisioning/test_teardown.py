@@ -218,9 +218,9 @@ def test_no_secret_reaches_a_log_line_or_the_job_error(
     job = _teardown(world)
 
     assert secrets
-    for label, value in secrets.items():
-        assert not logged(caplog.text, value), f"{label} reached a log line"
-        assert not logged(job.last_error or "", value), f"{label} reached the job's last_error"
+    in_the_log = [label for label, value in secrets.items() if logged(caplog.text, value)]
+    in_the_job = [label for label, value in secrets.items() if logged(job.last_error or "", value)]
+    assert (in_the_log, in_the_job) == ([], [])
 
 
 def test_a_lost_lease_ends_the_teardown_at_once_and_raises_no_alert(

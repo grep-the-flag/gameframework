@@ -286,8 +286,9 @@ def test_a_consumer_never_receives_private_player_material(make_world: MakeWorld
 
     world.run_job()
 
-    assert not holds(world.body(), keypair["private_key"])
-    assert not holds(world.body(), password["password"])
+    private = {"private_key": keypair["private_key"], "password": password["password"]}
+    sent = [label for label, value in private.items() if holds(world.body(), value)]
+    assert sent == []
 
 
 def test_a_consumed_value_missing_from_the_vault_is_a_named_permanent_error_not_a_generation(
@@ -832,6 +833,6 @@ def test_no_secret_reaches_a_log_line_or_the_job_error(
 
     secrets = world.secrets()
     assert len(secrets) > 10  # the management token and every member of every stored value
-    for label, value in secrets.items():
-        assert not logged(caplog.text, value), f"{label} reached a log line"
-        assert not logged(job.last_error or "", value), f"{label} reached the job's last_error"
+    in_the_log = [label for label, value in secrets.items() if logged(caplog.text, value)]
+    in_the_job = [label for label, value in secrets.items() if logged(job.last_error or "", value)]
+    assert (in_the_log, in_the_job) == ([], [])

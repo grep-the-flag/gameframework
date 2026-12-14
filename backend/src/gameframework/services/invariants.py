@@ -12,7 +12,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gameframework.db.models.authoring import Challenge
-from gameframework.db.models.runs import EventParticipation, Team
+from gameframework.db.models.runs import EventParticipation, EventRun, Team
+
+
+def lock_run(db: Session, run_id: uuid.UUID) -> EventRun:
+    """The run's row `FOR UPDATE`, as it is now and not as this session may have read it before. It
+    comes before every other row a transaction locks (§6)."""
+    return db.execute(
+        select(EventRun)
+        .where(EventRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one()
 
 
 def resolve_challenge_for_definition(

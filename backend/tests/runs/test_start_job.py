@@ -12,17 +12,20 @@ The route half of Task 10 (the `202`, the `409`s at the route) is Step 3 and not
 """
 
 import os
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from typing import Literal
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from gameframework.config import Settings, get_settings
@@ -46,6 +49,7 @@ from gameframework.services.orchestrator_models import (
     Resources,
 )
 from gameframework.services.passwords import hash_password
+from gameframework.services.preflight import PreflightResult, RunNotCreatedError, run_preflight
 from gameframework.services.vault import VaultCrypto
 
 from ..conftest import (
@@ -993,12 +997,12 @@ def test_a_lease_lost_between_two_calls_ends_the_job_before_the_next_one(
     _assert_left_created(db_session, scenario)
 
 
-def test_a_lease_lost_before_the_outcome_leaves_the_run_created(
+def test_a_lease_lost_during_the_last_health_probe_ends_the_job_before_step_3(
     client: TestClient, db_session: Session, env: Env
 ) -> None:
-    """Step 3 commits with the job's outcome, under the same fence: a lease lost after the last
-    renewal — here, while the last instance answers its health probe — loses the transition with
-    everything else, and the run is not `running` behind a job that never recorded it."""
+    """What step 2 wrote last is committed under the fence before step 3 begins, so a lease lost
+    while the last instance answers is found out there. One that is lost later, during step 3
+    itself: `TestBesideAnotherSession`."""
     web, duo = Game("b-web", "web", "a"), Game("a-duo", "duo", "b")
     scenario = _scenario(client, db_session, env, web, duo, teams=2)
     job = env.enqueue(scenario)
@@ -1345,3 +1349,241 @@ def test_a_constraint_violation_in_step_3_surfaces_inside_the_handler(
     assert (job.last_error or "").startswith("IntegrityError")
     db_session.refresh(scenario.run)
     assert scenario.run.status is RunStatus.created
+
+
+# ---------------------------------------------------------------------------
+# the run's row, locked first by whoever decides about the start (data-model.md §6)
+# ---------------------------------------------------------------------------
+
+
+class TestBesideAnotherSession:
+    """A start job and a preflight, or two preflights, each on a connection of its own. What one
+    has not committed the other does not see, and who waits for whom is read from PostgreSQL and
+    not guessed from the time. On a database of its own, because here everything is committed."""
+
+    @pytest.fixture
+    def db_session(self, fresh_install_db: Session) -> Session:
+        """In place of the shared one, for every fixture these tests ask for."""
+        return fresh_install_db
+
+    @pytest.fixture
+    def others(self, db_session: Session) -> Iterator[ThreadPoolExecutor]:
+        """Where the others do their part."""
+        with ThreadPoolExecutor() as pool:
+            yield pool
+
+    def test_a_preflight_that_fails_before_the_transition_commits_stops_it(
+        self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor
+    ) -> None:
+        """It began while step 2 was still going on, and the pass it takes back is the one the
+        start was accepted on. Step 3 waits for it and then reads the pass as it is."""
+        scenario = _scenario(client, db_session, env, Game("mini-web"))
+        looks = Preflight(db_session, scenario, env.settings, fails=True)
+        ends: list[Future[None]] = []
+
+        def look_and_wait(url: str) -> None:
+            ends.append(others.submit(looks.run))
+            looks.asks.wait(WAIT_SECONDS)
+            others.submit(looks.answer_once_somebody_waits)
+
+        env.probe.on_call = look_and_wait
+
+        job = env.run(scenario)
+
+        ends[0].result(WAIT_SECONDS)
+        assert isinstance(looks.outcome, PreflightResult) and not looks.outcome.passed
+        _assert_left_created(db_session, scenario)
+        assert job.state is JobState.dead
+        assert (job.last_error or "").startswith("StartPreconditionError")
+        assert "is not current" in (job.last_error or "")
+        assert env.held() == []
+        _assert_instances_reset(db_session, scenario)
+
+    def test_a_preflight_that_comes_after_the_transition_writes_nothing(
+        self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        """It read a run that was `created`, waited for the start, and has to look again."""
+        scenario = _scenario(client, db_session, env, Game("mini-web"))
+        passed_at = scenario.run.preflight_passed_at
+        looks = Preflight(db_session, scenario, env.settings, fails=True)
+        looks.may_answer.set()
+        ends: list[Future[None]] = []
+        real = start_job.start_run
+
+        def start_and_be_waited_for(
+            db: Session, run: EventRun, settings: Settings, actor: uuid.UUID
+        ) -> None:
+            real(db, run, settings, actor)
+            db.flush()
+            ends.append(others.submit(looks.run))
+            await_waiting(db, backend_of(db))
+
+        monkeypatch.setattr(start_job, "start_run", start_and_be_waited_for)
+
+        job = env.run(scenario)
+
+        ends[0].result(WAIT_SECONDS)
+        assert isinstance(looks.outcome, RunNotCreatedError)
+        db_session.refresh(scenario.run)
+        assert job.state is JobState.succeeded
+        assert scenario.run.status is RunStatus.running
+        assert scenario.run.preflight_passed_at == passed_at is not None
+
+    def test_of_two_preflights_the_last_to_look_is_the_last_to_write(
+        self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor
+    ) -> None:
+        """The first is still asking the agent, and will pass, when the second begins and fails."""
+        scenario = _scenario(client, db_session, env, Game("mini-web"))
+        first = Preflight(db_session, scenario, env.settings, fails=False)
+        second = Preflight(db_session, scenario, env.settings, fails=True)
+        second.may_answer.set()
+
+        passes = others.submit(first.run)
+        assert first.asks.wait(WAIT_SECONDS)
+        fails = others.submit(second.run)
+        eventually(lambda: fails.done() or is_waited_for(db_session, first.backend))
+        first.may_answer.set()
+        passes.result(WAIT_SECONDS)
+        fails.result(WAIT_SECONDS)
+
+        assert isinstance(first.outcome, PreflightResult) and first.outcome.passed
+        assert isinstance(second.outcome, PreflightResult) and not second.outcome.passed
+        db_session.refresh(scenario.run)
+        assert scenario.run.preflight_passed_at is None
+
+    def test_step_3_holds_no_instance_while_it_waits_for_the_run(
+        self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor
+    ) -> None:
+        """A preflight that passes holds the run and writes the instances. If the job held one of
+        those and waited for the run, each would wait for the other."""
+        scenario = _scenario(client, db_session, env, Game("mini-web"))
+        run, instance = scenario.run.id, scenario.instances["mini-web"].id
+        holds = Event()
+
+        def hold_the_run_and_write_the_instance() -> None:
+            with Session(db_session.get_bind()) as db:
+                # Below PostgreSQL's deadlock timeout of 1 s, so that it is this statement that
+                # fails and not the job's.
+                db.execute(text("set lock_timeout = '500ms'"))
+                db.execute(select(EventRun.id).where(EventRun.id == run).with_for_update())
+                holds.set()
+                await_waiting(db, backend_of(db))
+                db.execute(
+                    update(MinigameInstance)
+                    .where(MinigameInstance.id == instance)
+                    .values(health=InstanceHealth.unknown)
+                )
+                db.commit()
+
+        writes: list[Future[None]] = []
+
+        def hold(url: str) -> None:
+            writes.append(others.submit(hold_the_run_and_write_the_instance))
+            assert holds.wait(WAIT_SECONDS)
+
+        env.probe.on_call = hold
+
+        job = env.run(scenario)
+
+        writes[0].result(WAIT_SECONDS)
+        assert job.state is JobState.succeeded, job.last_error
+
+    def test_a_lease_lost_during_step_3_loses_the_transition_with_the_outcome(
+        self, client: TestClient, db_session: Session, env: Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Step 3 commits with the job's outcome, under the same fence: the run is not `running`
+        behind a job that never recorded it. What step 2 wrote was committed before and stays."""
+        scenario = _scenario(client, db_session, env, Game("mini-web"), teams=2)
+        job = env.enqueue(scenario)
+        job_id, real = job.id, start_job.start_run
+
+        def start_and_lose_the_lease(
+            db: Session, run: EventRun, settings: Settings, actor: uuid.UUID
+        ) -> None:
+            real(db, run, settings, actor)
+            with Session(db.get_bind()) as worker:
+                worker.execute(
+                    update(Job)
+                    .where(Job.id == job_id)
+                    .values(
+                        lease_owner="worker-2",
+                        lease_expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    )
+                )
+                worker.commit()
+
+        monkeypatch.setattr(start_job, "start_run", start_and_lose_the_lease)
+
+        env.executor.tick()
+
+        db_session.refresh(job)
+        assert (job.state, job.lease_owner, job.last_error) == (JobState.leased, "worker-2", None)
+        _assert_left_created(db_session, scenario)
+        started = select(AuditLog).where(AuditLog.action == "event_run_started")
+        assert db_session.execute(started).scalars().all() == []
+        instance = scenario.instances["mini-web"]
+        db_session.refresh(instance)
+        assert instance.health is InstanceHealth.healthy
+
+
+# How long one waits for the other, and how long is looked for somebody who waits: shorter, so that
+# where nobody does the test goes on and fails on what came of it.
+WAIT_SECONDS, LOOK_SECONDS = 10.0, 3.0
+
+
+def eventually(done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + LOOK_SECONDS
+    while not done() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def backend_of(db: Session) -> int:
+    return db.execute(select(func.pg_backend_pid())).scalar_one()
+
+
+def is_waited_for(db: Session, backend: int) -> bool:
+    """Whether some session waits for a lock this backend holds, asked on a connection of its own:
+    a transaction sees the activity as it was at its first look."""
+    waits = text("select count(*) from pg_stat_activity where :held = any(pg_blocking_pids(pid))")
+    with Session(db.get_bind()) as asks:
+        return asks.execute(waits, {"held": backend}).scalar_one() > 0
+
+
+def await_waiting(db: Session, backend: int) -> None:
+    """Until somebody does. Where nobody ever does it goes on all the same: what came of it is
+    what the test looks at."""
+    eventually(lambda: is_waited_for(db, backend))
+
+
+class Preflight:
+    """A preflight on a connection of its own, which has read the run as the route does and stays
+    with the agent until it may have its answer."""
+
+    def __init__(self, db: Session, scenario: Scenario, settings: Settings, *, fails: bool) -> None:
+        self._db, self._run, self._settings = db, scenario.run.id, settings
+        self._agent = FakeAgent(all_images_present=True)
+        if fails:
+            self._agent.script_callback_ingress(state="exited", health="unhealthy")
+        self._agent.on_command(self._asked)
+        self.asks, self.may_answer = Event(), Event()
+        self.backend = 0
+        self.outcome: PreflightResult | RunNotCreatedError | None = None
+
+    def _asked(self, command: str) -> None:
+        self.asks.set()
+        assert self.may_answer.wait(WAIT_SECONDS)
+
+    def answer_once_somebody_waits(self) -> None:
+        await_waiting(self._db, self.backend)
+        self.may_answer.set()
+
+    def run(self) -> None:
+        with Session(self._db.get_bind()) as db:
+            self.backend = backend_of(db)
+            run = db.get(EventRun, self._run)
+            assert run is not None and run.status is RunStatus.created
+            try:
+                self.outcome = run_preflight(db, run, self._settings, self._agent)
+            except RunNotCreatedError as error:
+                self.outcome = error

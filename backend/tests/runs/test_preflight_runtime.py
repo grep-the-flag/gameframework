@@ -1,6 +1,7 @@
 """M3-Task-Plan.md Task 9: the run preflight's runtime half — the pinned images present in the
 agent's local store, and the callback ingress (api-surface.md §2.6; orchestrator-agent-contract.md
-§5.5, §6; SDK contract §3.4 check 14).
+§5.5, §6; SDK contract §3.4 check 14); and Task 18 Step 3a, the daemon's own confinement
+(orchestrator-agent-contract.md §3.4, §6).
 
 Every test here drives a strict `FakeAgent` (H2) through the route: no image is present unless the
 test says so, and the ingress is running and healthy unless the test scripts it otherwise. The
@@ -12,6 +13,7 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import gameframework_sdk.validation as sdk_validation
 import pytest
@@ -157,11 +159,15 @@ def _run_of(client: TestClient, db_session: Session, *games: Game) -> EventRun:
     return run
 
 
-def _preflight(client: TestClient, run: EventRun) -> tuple[bool, list[str]]:
+def _report(client: TestClient, run: EventRun) -> dict[str, Any]:
     response = client.post(f"/api/v1/runs/{run.id}/preflight")
     assert response.status_code == 200, response.text
-    body = response.json()
-    return body["passed"], body["errors"]
+    return response.json()
+
+
+def _preflight(client: TestClient, run: EventRun) -> tuple[bool, list[str]]:
+    report = _report(client, run)
+    return report["passed"], report["errors"]
 
 
 def _queries(agent: FakeAgent) -> list[list[str]]:
@@ -337,6 +343,27 @@ def test_a_callback_ingress_running_and_healthy_passes(
     assert _preflight(client, run) == (True, [])
 
 
+def test_an_ingress_that_goes_down_after_a_pass_takes_the_pass_with_it(
+    client: TestClient, db_session: Session, agent: FakeAgent
+) -> None:
+    """The last preflight is the one that counts (api-surface.md §2.6). Nothing the runtime checks
+    read is in the config hash, so the hash is still current here and cannot be what refuses the
+    start: the cleared pass is."""
+    game = Game("mini-solo")
+    _stock(agent, game)
+    run = _run_of(client, db_session, game)
+    assert _preflight(client, run) == (True, [])
+    agent.script_callback_ingress(state="exited", health="unhealthy")
+
+    assert _preflight(client, run)[0] is False
+
+    db_session.refresh(run)
+    assert run.preflight_passed_at is None
+    assert run.preflight_config_hash == compute_config_hash(db_session, run, get_settings())
+    start = client.post(f"/api/v1/runs/{run.id}/transition", json={"action": "start"})
+    assert (start.status_code, start.json()["code"]) == (409, "preflight_not_current")
+
+
 def test_callback_missing_from_the_effective_reserved_labels_fails(
     client: TestClient, db_session: Session, agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -454,6 +481,112 @@ def test_an_agent_failure_is_reported_beside_the_database_halfs_findings(
 
 
 # ---------------------------------------------------------------------------
+# the daemon's confinement (orchestrator-agent-contract.md §3.4)
+# ---------------------------------------------------------------------------
+
+NO_SECCOMP = "the container runtime reports no seccomp confinement"
+NO_USER_NAMESPACE = "the container runtime reports no user-namespace remap and is not rootless"
+NO_MANDATORY_ACCESS = "the container runtime reports neither AppArmor nor SELinux"
+SECCOMP, USERNS, APPARMOR = "name=seccomp,profile=builtin", "name=userns", "name=apparmor"
+
+
+def _unconfined(entry: str) -> str:
+    return f"the container runtime reports an unconfined profile ({entry})"
+
+
+@pytest.mark.parametrize(
+    ("options", "errors", "warnings"),
+    [
+        pytest.param([SECCOMP, USERNS, APPARMOR], [], [], id="everything"),
+        pytest.param([SECCOMP, USERNS, "name=selinux"], [], [], id="selinux-for-apparmor"),
+        pytest.param([SECCOMP, "name=rootless", APPARMOR], [], [], id="rootless-for-userns"),
+        pytest.param(
+            ["name=seccomp,profile=/etc/docker/own.json", USERNS, APPARMOR], [], [],
+            id="a-seccomp-profile-of-the-operators-own",
+        ),
+        pytest.param([SECCOMP, APPARMOR], [], [NO_USER_NAMESPACE], id="no-userns"),
+        pytest.param([SECCOMP, USERNS], [], [NO_MANDATORY_ACCESS], id="no-apparmor-or-selinux"),
+        pytest.param(
+            [SECCOMP, "name=cgroupns"], [], [NO_USER_NAMESPACE, NO_MANDATORY_ACCESS],
+            id="two-warnings-fail-nothing",
+        ),
+        pytest.param([USERNS, APPARMOR], [NO_SECCOMP], [], id="no-seccomp"),
+        pytest.param(
+            [], [NO_SECCOMP], [NO_USER_NAMESPACE, NO_MANDATORY_ACCESS], id="nothing-at-all"
+        ),
+        pytest.param(
+            ["name=seccomp,profile=unconfined", USERNS, APPARMOR],
+            [_unconfined("name=seccomp,profile=unconfined")], [],
+            id="seccomp-unconfined",
+        ),
+        pytest.param(
+            [SECCOMP, "name=seccomp,profile=unconfined", USERNS, APPARMOR],
+            [_unconfined("name=seccomp,profile=unconfined")], [],
+            id="one-of-two-seccomp-entries-unconfined",
+        ),
+        pytest.param(
+            [SECCOMP, USERNS, "name=apparmor,profile=unconfined"],
+            [_unconfined("name=apparmor,profile=unconfined")], [],
+            id="apparmor-unconfined",
+        ),
+        pytest.param(
+            [SECCOMP, USERNS, APPARMOR, "name=other,mode=x,profile=unconfined"],
+            [_unconfined("name=other,mode=x,profile=unconfined")], [],
+            id="any-other-option-unconfined",
+        ),
+        # An entry that is not of the form names nothing, whatever it looks like.
+        pytest.param(
+            ["seccomp", "userns", "apparmor"],
+            [NO_SECCOMP], [NO_USER_NAMESPACE, NO_MANDATORY_ACCESS],
+            id="not-the-form-docker-reports",
+        ),
+    ],
+)  # fmt: skip
+def test_the_daemons_confinement_is_checked_as_it_reports_it(
+    client: TestClient, db_session: Session, agent: FakeAgent,
+    options: list[str], errors: list[str], warnings: list[str],
+) -> None:  # fmt: skip
+    game = Game("mini-solo")
+    _stock(agent, game)
+    agent.script_runtime(driver="compose", security_options=options)
+    run = _run_of(client, db_session, game)
+
+    report = _report(client, run)
+
+    assert report == {"passed": not errors, "errors": errors, "warnings": warnings}
+    db_session.refresh(run)
+    assert (run.preflight_passed_at is not None) is (not errors)
+
+
+def test_a_failing_preflight_tells_its_warnings_too(
+    client: TestClient, db_session: Session, agent: FakeAgent
+) -> None:
+    game = Game("mini-solo")
+    _stock(agent, game)
+    agent.script_callback_ingress(state="exited", health="unhealthy")
+    run = _run_of(client, db_session, game)
+    make_participation(db_session, run=run, team_id=None)
+
+    report = _report(client, run)
+
+    assert report["passed"] is False
+    assert len(report["errors"]) == 2
+    assert report["warnings"] == [NO_USER_NAMESPACE, NO_MANDATORY_ACCESS]
+
+
+def test_where_the_agent_did_not_answer_there_is_nothing_to_warn_of(
+    client: TestClient, db_session: Session, agent: FakeAgent
+) -> None:
+    game = Game("mini-solo")
+    agent.fail_next("query_observed_state", AgentError(None, None, "ConnectError", transient=True))
+    run = _run_of(client, db_session, game)
+
+    report = _report(client, run)
+
+    assert (len(report["errors"]), report["warnings"]) == (1, [])
+
+
+# ---------------------------------------------------------------------------
 # the dependency every test above replaces
 # ---------------------------------------------------------------------------
 
@@ -476,12 +609,13 @@ def test_what_the_agent_reports_is_not_part_of_the_config_hash(
     client: TestClient, db_session: Session, agent: FakeAgent
 ) -> None:
     """The hash is a function of the database and the configuration (data-model.md §3.9). A second
-    preflight against an agent that differs in everything the check does not read leaves it where
-    the first put it, and it equals the hash computed with no agent in sight."""
+    preflight against an agent that reports another runtime, one with nothing to warn of, leaves it
+    where the first put it, and it equals the hash computed with no agent in sight."""
     game = Game("mini-solo")
     _stock(agent, game)
     run = _run_of(client, db_session, game)
-    assert _preflight(client, run) == (True, [])
+    warned = _report(client, run)
+    assert (warned["passed"], len(warned["warnings"])) == (True, 2)
     db_session.refresh(run)
     first = run.preflight_config_hash
     assert first == compute_config_hash(db_session, run, get_settings())
@@ -489,10 +623,10 @@ def test_what_the_agent_reports_is_not_part_of_the_config_hash(
     other = FakeAgent()
     _stock(other, game)
     other.set_image("ghcr.io/org/unrelated@sha256:" + "e" * 64)
-    other.script_runtime(driver="swarm", security_options=["seccomp"])
+    other.script_runtime(driver="swarm", security_options=[SECCOMP, USERNS, APPARMOR])
     app.dependency_overrides[get_orchestrator] = lambda: other
 
-    assert _preflight(client, run) == (True, [])
+    assert _report(client, run) == {"passed": True, "errors": [], "warnings": []}
     db_session.refresh(run)
     assert run.preflight_config_hash == first
 

@@ -101,7 +101,8 @@ class FakeAgent:
         self._scripted_states: dict[tuple[str, Role], tuple[ContainerState, int | None]] = {}
         self._proxy_report: tuple[bool, list[int] | None] = (True, None)
         self._hook: Callable[[str], None] | None = None
-        self._runtime = Runtime(driver="compose", security_options=[])
+        # As Docker reports an ordinary daemon (contract §6).
+        self._runtime = Runtime(driver="compose", security_options=["name=seccomp,profile=builtin"])
         self._ingress: tuple[ContainerState, Health] = ("running", "healthy")
 
     # ------------------------------------------------------------------ scripting

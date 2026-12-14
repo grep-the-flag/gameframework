@@ -37,6 +37,7 @@ from gameframework.services.definitions import (
     pinned_resolver,
     validate_definition,
 )
+from gameframework.services.invariants import lock_run
 from gameframework.services.orchestrator import AgentError, Orchestrator
 from gameframework.services.orchestrator_models import QueryObservedStateRequest
 from gameframework.services.ports import PortRangeTooSmallError, apply_allocations, plan_allocations
@@ -61,6 +62,7 @@ class RunNotCreatedError(Exception):
 class PreflightResult:
     passed: bool
     errors: list[str] = field(default_factory=list[str])
+    warnings: list[str] = field(default_factory=list[str])
 
 
 def _load_challenges(db: Session, event_definition_id: uuid.UUID) -> list[Challenge]:
@@ -317,6 +319,9 @@ def _pinned_images(
 # The start job stores every instance's credentials under the vault envelope before it deploys it,
 # so a run cannot start without a key: the preflight names it, and so does the job.
 VAULT_KEY_MISSING = "the vault key is not configured (GF_VAULT_KEY)"
+# The two things a daemon may lack without failing a preflight (agent contract §3.4).
+NO_USER_NAMESPACE = "the container runtime reports no user-namespace remap and is not rootless"
+NO_MANDATORY_ACCESS = "the container runtime reports neither AppArmor nor SELinux"
 
 
 def _agent_error_message(exc: AgentError) -> str:
@@ -331,13 +336,41 @@ def _agent_error_message(exc: AgentError) -> str:
     return f"orchestrator agent answered an error ({cause})"
 
 
-def _runtime_errors(
+def _confinement(security_options: list[str]) -> tuple[list[str], list[str]]:
+    """Errors and warnings from what the daemon says of its own confinement (agent contract §3.4).
+
+    Each entry is `name=<option>[,<key>=<value>]...` (§6); one that is not names nothing, so a
+    daemon that reports differently fails for want of seccomp. A profile of the operator's own is
+    confinement, `unconfined` is none, whichever option carries it. A rootless daemon runs inside a
+    user namespace as a whole, which is what the remap is for."""
+    entries = [
+        (entry, dict(part.split("=", 1) for part in entry.split(",") if "=" in part))
+        for entry in security_options
+    ]
+    named = {fields.get("name") for _, fields in entries}
+    errors = [
+        f"the container runtime reports an unconfined profile ({entry})"
+        for entry, fields in entries
+        if fields.get("profile") == "unconfined"
+    ]
+    if "seccomp" not in named:
+        errors.append("the container runtime reports no seccomp confinement")
+    warnings: list[str] = []
+    if named.isdisjoint({"userns", "rootless"}):
+        warnings.append(NO_USER_NAMESPACE)
+    if named.isdisjoint({"apparmor", "selinux"}):
+        warnings.append(NO_MANDATORY_ACCESS)
+    return errors, warnings
+
+
+def _runtime_findings(
     orchestrator: Orchestrator, images: list[_PinnedImage], settings: Settings
-) -> list[str]:
-    """M3's two checks (api-surface.md §2.6): the pinned images are in the agent's local store, and
-    the callback route is sound. Local image presence and the ingress's state come from one
-    `query_observed_state` for the whole run (orchestrator-agent-contract.md §5.5, §6), which only
-    looks: the dry-run pulls, the preflight never does.
+) -> tuple[list[str], list[str]]:
+    """M3's three checks (api-surface.md §2.6), as errors and warnings: the pinned images are in the
+    agent's local store, the callback route is sound, and the daemon confines what it runs
+    (`_confinement`, the one that can warn). All of it comes from one `query_observed_state` for
+    the whole run (orchestrator-agent-contract.md §5.5, §6), which only looks: the dry-run pulls,
+    the preflight never does.
 
     The reserved-label half of the callback check needs no agent. SDK contract §3.4 check 14 makes
     `callback` the floor of the reserved list; the effective set is that floor together with the
@@ -353,8 +386,8 @@ def _runtime_errors(
             )
         )
     except AgentError as exc:
-        # Neither the images nor the ingress could be read, so neither is reported as failing.
-        return [*errors, _agent_error_message(exc)]
+        # Nothing could be read, so nothing but that is reported as failing, or warned of.
+        return [*errors, _agent_error_message(exc)], []
 
     present = {image.image_ref: image.present for image in observed.images}
     errors += [
@@ -368,7 +401,8 @@ def _runtime_errors(
         errors.append(f"callback ingress is not running (state: {ingress.state})")
     elif ingress.health != "healthy":
         errors.append(f"callback ingress is not healthy (health: {ingress.health})")
-    return errors
+    unconfined, warnings = _confinement(observed.runtime.security_options)
+    return errors + unconfined, warnings
 
 
 def run_preflight(
@@ -388,20 +422,26 @@ def run_preflight(
     reachability check is M3's (api-surface.md §2.6's M2/M3 split) and is
     deliberately not implemented here.
 
-    M3 adds two runtime checks to the same route (`_runtime_errors`): every
-    pinned image — a two-container minigame's companion included — is present
-    in the agent's local store, and the callback ingress is running and
-    healthy with `callback` among the effective reserved labels. Nothing
-    they read enters `compute_config_hash`.
+    M3 adds three runtime checks to the same route (`_runtime_findings`):
+    every pinned image — a two-container minigame's companion included — is
+    present in the agent's local store, the callback ingress is running and
+    healthy with `callback` among the effective reserved labels, and the
+    daemon confines what it runs. Nothing they read enters
+    `compute_config_hash`.
 
-    Success materializes `minigame_instance` rows and allocates
-    `minigame_port` rows. Failure writes nothing at all — in particular it
-    never touches `preflight_passed_at`/`preflight_config_hash`, which are
-    written by the *last successful* preflight and by nothing else
-    (data-model.md §3.9): a failing re-run after an earlier pass leaves
-    that pass on record, and what gates `start` from then on is a stale
-    hash, not a cleared timestamp.
+    Success materializes `minigame_instance` rows, allocates
+    `minigame_port` rows and records the pass and its hash. Failure clears
+    an earlier pass, `preflight_passed_at`, and writes nothing else
+    (data-model.md §3.9): the last preflight is the one that counts. The
+    hash stays, and opens nothing without the timestamp.
+
+    The run's row is locked before the first check and until the one
+    commit, for either verdict (data-model.md §6), so of two preflights the
+    last to look is the last to write, and one that had to wait for a
+    `start` finds the run `running`. While the agent is asked, whoever
+    writes to the run waits with it.
     """
+    run = lock_run(db, run.id)
     if run.status is not RunStatus.created:
         raise RunNotCreatedError()
 
@@ -435,12 +475,15 @@ def run_preflight(
     # The pins are known only where the pipeline resolved every manifest; where it did not, the
     # missing pin is already reported and there is no image to ask about.
     images = [] if pipeline_errors else _pinned_images(challenges, manifest_by_minigame_id)
-    errors += _runtime_errors(orchestrator, images, settings)
+    runtime_errors, warnings = _runtime_findings(orchestrator, images, settings)
+    errors += runtime_errors
     if settings.vault_key is None:
         errors.append(VAULT_KEY_MISSING)
 
     if errors:
-        return PreflightResult(passed=False, errors=errors)
+        run.preflight_passed_at = None
+        db.commit()
+        return PreflightResult(passed=False, errors=errors, warnings=warnings)
 
     assert plan is not None  # pipeline had no errors, so the port check ran and set this
     instances = _materialize_instances(db, run, challenges, manifest_by_minigame_id, settings)
@@ -449,4 +492,4 @@ def run_preflight(
     run.preflight_passed_at = datetime.now(UTC)
     run.preflight_config_hash = compute_config_hash(db, run, settings)
     db.commit()
-    return PreflightResult(passed=True, errors=[])
+    return PreflightResult(passed=True, warnings=warnings)

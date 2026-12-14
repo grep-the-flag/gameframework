@@ -13,7 +13,8 @@ run, a configured vault key) are re-checked, and then:
    under the vault envelope and *committed* before the first call that sends them, then
    `deploy_instance` with the stored values, then a wait for its health.
 3. **The transition.** `services.runs.start_run`, the M2 transaction, which does not commit: the
-   handler flushes it and the runner commits it with the job's outcome, under the lease fence.
+   handler flushes it and the runner commits it with the job's outcome, under the lease fence. It
+   locks the run's row first, so what step 2 wrote is committed before it begins.
 
 **What is a failure.** A *named* failure is a `StartJobError` (a `PermanentJobError`: the runner
 parks the job `dead` at once, with the name and message as `last_error`), from any of the above: the
@@ -187,6 +188,10 @@ def _start(
             raise StartPreconditionError(VAULT_KEY_MISSING)
         _apply_entrypoints(db, lease, run, orchestrator)
         _deploy_instances(db, lease, settings, run, orchestrator)
+        # Step 3 locks the run's row before any other (data-model.md §6), so what step 2 wrote last,
+        # an instance's health, is committed first. Who holds the run may be a preflight that is
+        # asking the agent: the lease is renewed for that call.
+        jobs.fence(db, lease, command_bound_seconds("query_observed_state"))
         with _precondition_errors(run):
             start_run(db, run, settings, actor_user_id)
         # So a constraint violation is raised here, an ordinary failure of the handler, and not

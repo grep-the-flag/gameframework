@@ -7,6 +7,11 @@ import pytest
 import yaml
 from gameframework_sdk.validation import validate_event, validate_minigame
 
+from gameframework.services.artifacts import (
+    _parse_version,  # pyright: ignore[reportPrivateUsage]
+    _satisfies,  # pyright: ignore[reportPrivateUsage]
+)
+
 from ..integration.h7.person import captain
 from ..stack.compose_cli import REPO
 
@@ -20,10 +25,13 @@ LANGUAGES = {"en", "de"}
 
 
 class Pinned:
-    """What an operator who dropped in these two manifests has in store."""
+    """What an operator who dropped in these two manifests has in store: a game is there for a
+    range its version is in, by the framework's own reading of both."""
 
     def resolve(self, minigame_id: str, version_range: str) -> dict[str, Any] | None:
-        return MANIFESTS.get(minigame_id)
+        manifest = MANIFESTS.get(minigame_id)
+        version = _parse_version(manifest["version"]) if manifest is not None else None
+        return manifest if version is not None and _satisfies(version, version_range) else None
 
 
 def test_the_two_games_are_there_each_valid_and_with_a_digest() -> None:
@@ -40,6 +48,16 @@ def test_the_two_games_are_there_each_valid_and_with_a_digest() -> None:
 def test_the_event_is_valid_with_them_for_teams_and_for_one_alone(mode: str) -> None:
     assert EVENT["participation_mode"] == "teams"  # what the solo run changes, and nothing else
     assert validate_event({**EVENT, "participation_mode": mode}, Pinned()) == []
+
+
+@pytest.mark.parametrize("mode", ["teams", "solo"])
+def test_an_event_that_asks_for_another_version_than_the_pinned_one_is_not(mode: str) -> None:
+    """As the import would say: the resolver here chooses by the range as the framework's does."""
+    [first, second] = EVENT["challenges"]
+    later = {**first, "minigame": {**first["minigame"], "version": ">=2.0,<3.0"}}
+    event = {**EVENT, "participation_mode": mode, "challenges": [later, second]}
+    errors = validate_event(event, Pinned())
+    assert len(errors) == 1 and "slide-puzzle" in str(errors[0])
 
 
 def texts(node: object, at: str = "") -> dict[str, dict[str, str]]:

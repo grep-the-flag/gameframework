@@ -22,12 +22,13 @@ FLAG = "SYNTHETICFLAGSYNTHETICFLAGSYNTHE"
 # Each test fails as a test of the play-through would. The values come from outside: pytest prints
 # the lines of a failed test as well.
 FAILURES = """
-import base64, json, os, sys
+import base64, json, logging, os, sys
 
 from tests.integration.h7.event import Loot
-from tests.integration.h7.look import Files, holding
+from tests.integration.h7.look import Files, holding, reward_in
 from tests.integration.h7.person import Machine, Person
 from tests.integration.h7.secret import Secret
+from tests.leaks import closed, kept_log, logged
 
 KEY, FLAG = os.environ["A_KEY"], os.environ["A_FLAG"]
 PAIR = Secret({"private_key": KEY, "public_key": "ssh-ed25519 " + KEY.splitlines()[1]})
@@ -40,9 +41,12 @@ def person(*answers, run=()):
     browser = (sys.executable, "-c", says, *said)
     return Person(Machine(run, browser, "/nowhere", "https://a.b"), "anna")
 
-def answer(status, body):
-    data = base64.b64encode(json.dumps(body).encode()).decode()
+def raw(status, text):
+    data = base64.b64encode(text.encode()).decode()
     return {"status": status, "headers": [["Set-Cookie", FLAG]], "body": data}
+
+def answer(status, body):
+    return raw(status, json.dumps(body))
 
 TOKEN = answer(200, {"csrf_token": "t"})
 
@@ -82,6 +86,30 @@ def test_loot_served_where_a_refusal_was_expected():
 
 def test_a_key_that_could_not_be_kept():
     person(run=("sh", "-c", "exit 3")).keep_key(PAIR.part("private_key"))
+
+def test_an_error_that_echoes_what_was_sent():
+    anna = person(TOKEN, answer(422, {"code": "invalid", "detail": FLAG}))
+    anna.api("POST", "/flag", json={"flag": Secret(FLAG)})
+
+def test_an_error_that_is_no_json_where_a_refusal_was_expected():
+    person(raw(500, "boom " + KEY)).refused("GET", "/me/team/rewards", 500, "no")
+
+def test_a_success_that_is_no_json():
+    person(raw(200, "not json " + KEY)).api("GET", "/me/team/rewards")
+
+def test_a_record_that_cannot_be_read():
+    reward_in(Files({"r": (KEY + "no json").encode()}), "r", "key")
+
+def test_a_projection_with_a_half_too_many():
+    sent = closed({"value": {"private_key": KEY, "public_key": "p"}})
+    expected = closed({"value": {"public_key": "p"}})
+    assert sent == expected
+
+def test_a_log_line_that_should_not_be_there():
+    with kept_log() as lines:
+        logging.getLogger("gameframework.x").error("wrote %s", KEY)
+    found = logged("\\n".join(lines), KEY)
+    assert not found
 """
 
 

@@ -14,7 +14,7 @@ from gameframework.services.rewards import (
     _generate_ssh_keypair,  # pyright: ignore[reportPrivateUsage]
 )
 
-from .look import Files, Object, holding, parse_objects, private_lines, read_archive
+from .look import Files, Object, holding, named_in, parse_objects, private_lines, read_archive
 from .secret import Secret
 
 # As the framework makes them, for a team and for somebody else.
@@ -121,3 +121,30 @@ def test_a_failed_comparison_does_not_print_what_the_container_holds() -> None:
     """Keys and flags are in there, and a run's output is read by more people than its games are."""
     files = Files({"var/lib/game/teams/t.json": KEY.encode()})
     assert repr(files) == "<1 files>"
+
+
+# ---------------------------------------------------------------- what names somebody
+
+NAMES = {
+    "id": "7f3a9c1e",
+    "user name": "anna",
+    "handle": "p-45dfa4",
+    "display name": "Grace Quillfeather",
+}
+
+
+@pytest.mark.parametrize(
+    ("read", "named"),
+    [
+        ({"items": [{"solved_by": "Grace Quillfeather"}]}, ["display name"]),
+        ({"solver": "ANNA"}, ["user name"]),
+        ({"p-45dfa4": True}, ["handle"]),
+        ({"state": "solved", "by": ["7f3a9c1e"]}, ["id"]),
+        ({"state": "solved"}, []),
+    ],
+    ids=["display name", "user name", "handle", "id", "nobody"],
+)
+def test_somebody_is_found_in_what_was_read_by_anything_that_names_them(
+    read: object, named: list[str]
+) -> None:
+    assert named_in(read, NAMES) == named

@@ -1,6 +1,7 @@
 """What is compared with a release, and how often somebody outside is asked. The parties themselves,
 GitHub, the registry and the agent, are asked by the play-through."""
 
+import http.client
 import subprocess
 import urllib.error
 from email.message import Message
@@ -91,6 +92,58 @@ def nobody_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(released.time, "sleep", skip)
 
 
+def test_an_answer_that_broke_off_is_asked_for_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    asks: list[int] = []
+
+    class Body:
+        def __enter__(self) -> "Body":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def read(self) -> bytes:
+            asks.append(1)
+            if len(asks) == 1:
+                raise http.client.IncompleteRead(b"half")
+            return b"whole"
+
+    def urlopen(url: str, timeout: float) -> Body:
+        return Body()
+
+    monkeypatch.setattr(released.urllib.request, "urlopen", urlopen)
+    assert manifest_at_the_tag(GAME) == b"whole"
+    assert len(asks) == 2
+
+
+@pytest.mark.parametrize(
+    ("patched", "raised"),
+    [
+        ("urlopen", http.client.InvalidURL("control characters")),
+        ("docker", FileNotFoundError("no")),
+    ],
+    ids=["an address that is none", "a tool that is not there"],
+)
+def test_what_is_wrong_here_is_said_at_once(
+    monkeypatch: pytest.MonkeyPatch, patched: str, raised: Exception
+) -> None:
+    asks: list[int] = []
+
+    def fails(*args: object, **kwargs: object) -> Any:
+        asks.append(1)
+        raise raised
+
+    if patched == "urlopen":
+        monkeypatch.setattr(released.urllib.request, "urlopen", fails)
+        ask = manifest_at_the_tag
+    else:
+        monkeypatch.setattr(released, "docker", fails)
+        ask = image_at_the_tag
+    with pytest.raises(AssertionError, match=str(raised)):
+        ask(GAME)
+    assert len(asks) == 1
+
+
 def test_somebody_who_does_not_answer_is_asked_three_times_and_then_named() -> None:
     asked: list[int] = []
 
@@ -144,8 +197,12 @@ def test_github_is_asked_again_only_when_it_could_not_answer(
          "https://ghcr.io/token: 403 Forbidden\n", 1),
         ("ERROR: unexpected status from HEAD request to https://ghcr.io/v2: 502 Bad Gateway\n", 3),
         ("ERROR: failed to do request: dial tcp: lookup ghcr.io: no such host\n", 3),
+        ("ERROR: unexpected status from HEAD request to https://ghcr.io/v2: "
+         "429 Too Many Requests\n", 3),
+        ("ERROR: failed to copy: httpReadSeeker: unexpected EOF\n", 3),
+        ('ERROR: template: :1: function "x" not defined\n', 1),
     ],
-    ids=["no such tag", "no such game", "broken", "not there"],
+    ids=["no such tag", "no such game", "broken", "not there", "too often", "cut off", "our fault"],
 )  # fmt: skip
 def test_the_registry_is_asked_again_only_when_it_could_not_answer(
     monkeypatch: pytest.MonkeyPatch, words: str, asked: int
@@ -169,12 +226,13 @@ class Agent:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *answers: Any) -> None:
         self.answers, self.times = list(answers), list[float]()
         self.now, self.takes = 1000.0, 0.0  # the clock, and what a call adds to it
+        self.late = 0.0  # how much longer a pause lasts than asked
         monkeypatch.setattr(Stack, "command", self.command)
         monkeypatch.setattr(released.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(released.time, "sleep", self.wait)
 
     def wait(self, seconds: float) -> None:
-        self.now += seconds
+        self.now += seconds + self.late
 
     def command(self, name: str, body: dict[str, Any], timeout: float = 300) -> Any:
         assert (name, body) == ("preload_image", {"image_ref": REFERENCE})
@@ -239,6 +297,22 @@ def test_the_second_image_gets_its_try_and_no_five_minutes_of_its_own(
     agent.takes = 1
     with pytest.raises(AssertionError, match="registry_unreachable"):
         pull(STACK, REFERENCE, last_start)
+    assert len(agent.times) == 2
+
+
+def test_no_pull_begins_after_the_time_even_if_the_pause_lasted_too_long(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = Agent(monkeypatch, *[(502, {"code": "registry_unreachable"})] * 9)
+    agent.late = PULLING_SECONDS
+    with pytest.raises(AssertionError, match="registry_unreachable"):
+        pull(STACK, REFERENCE, agent.now + PULLING_SECONDS)
+    assert len(agent.times) == 1
+
+
+def test_a_pull_whose_answer_broke_off_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = Agent(monkeypatch, ValueError("half a document"), HERE)
+    assert pull(STACK, REFERENCE, agent.now + PULLING_SECONDS) == HERE[1]
     assert len(agent.times) == 2
 
 

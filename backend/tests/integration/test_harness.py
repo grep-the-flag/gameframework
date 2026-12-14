@@ -23,9 +23,12 @@ def stack() -> Stack:
 # ---------------------------------------------------------------- the time a call may take
 
 
-@pytest.mark.parametrize(("given", "curl"), [({}, 300), ({"timeout": 615}, 615)])
+@pytest.mark.parametrize(
+    ("given", "curl", "margin"),
+    [({}, 300, 30), ({"timeout": 615}, 615, 30), ({"timeout": 70, "margin": 5}, 70, 5)],
+)
 def test_a_call_gets_the_time_it_is_given_and_its_process_a_little_more(
-    monkeypatch: pytest.MonkeyPatch, given: dict[str, float], curl: float
+    monkeypatch: pytest.MonkeyPatch, given: dict[str, float], curl: float, margin: float
 ) -> None:
     """Two limits lie around one call, curl's and the one on the process that runs it. The outer
     one must not end the call first: then nothing would say what the agent answered."""
@@ -42,7 +45,7 @@ def test_a_call_gets_the_time_it_is_given_and_its_process_a_little_more(
     assert stack().command("preload_image", {}, **given) == (200, {"ok": True})
     [(args, outer)] = ran
     assert float(args[args.index("--max-time") + 1]) == curl
-    assert outer > curl
+    assert outer == curl + margin
 
 
 # ---------------------------------------------------------------- removing instances
@@ -53,7 +56,7 @@ class Agent:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, **answers: list[Any]) -> None:
         self.calls: list[str] = []
-        self.times: list[float] = []
+        self.times: list[tuple[float, float]] = []
         self.now, self.takes = 1000.0, 0.0  # the clock, and what a call adds to it
         self.answers = answers
         monkeypatch.setattr(harness.time, "monotonic", lambda: self.now)
@@ -64,12 +67,17 @@ class Agent:
         """No test waits for an agent that only plays busy; its clock goes on."""
         self.now += seconds
 
-    def command(self, name: str, body: dict[str, Any], timeout: float = 300) -> Any:
+    def command(
+        self, name: str, body: dict[str, Any], timeout: float = 300, margin: float = 30
+    ) -> Any:
+        """A call that takes longer than its process may run is cut there, as the real one is."""
         assert name == "remove_instance"
         instance = body["instance_id"]
         self.calls.append(instance)
-        self.times.append(timeout)
-        self.now += self.takes
+        self.times.append((timeout, margin))
+        self.now += min(self.takes, timeout + margin)
+        if self.takes > timeout + margin:
+            raise subprocess.TimeoutExpired("curl", timeout + margin)
         script = self.answers[instance]
         return script.pop(0) if len(script) > 1 else script[0]
 
@@ -116,7 +124,7 @@ def test_an_agent_that_does_not_answer_is_named_and_not_raised(
 ) -> None:
     """Clearing up after a failure goes on past it: the first failure is what is to be read."""
 
-    def silent(self: Stack, name: str, body: dict[str, Any], timeout: float = 300) -> Any:
+    def silent(self: Stack, name: str, body: dict[str, Any], **limits: float) -> Any:
         raise subprocess.CalledProcessError(7, "curl")
 
     monkeypatch.setattr(Stack, "command", silent)
@@ -124,19 +132,33 @@ def test_an_agent_that_does_not_answer_is_named_and_not_raised(
     assert remove_instances(stack(), ["a"]) == {"a": "no answer"}
 
 
-def test_all_removals_together_take_no_longer_than_they_were_given(
+def test_no_removal_begins_after_the_time_and_one_that_has_begun_gets_all_of_its_own(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first takes nearly all of the time: the second gets what is left of it, and the third is
-    not asked for any more and said not to have been."""
-    agent = Agent(monkeypatch, a=[GONE], b=[BUSY], c=[GONE])
-    agent.takes = 70
+    """150 s in which to begin, and the worker's time for each: over within 225 s."""
+    agent = Agent(monkeypatch, a=[GONE], b=[GONE], c=[GONE], d=[GONE])
+    agent.takes, began = 74, agent.now
 
-    unconfirmed = remove_instances(stack(), ["a", "b", "c"], seconds=100)
+    unconfirmed = remove_instances(stack(), ["a", "b", "c", "d"], seconds=150)
 
-    assert agent.calls == ["a", "b"]
-    assert agent.times == [75, 30]  # what the worker gives this command, and what was left
-    assert unconfirmed == {"b": "503 instance_busy", "c": "not asked for, the time was up"}
+    assert agent.calls == ["a", "b", "c"]
+    assert agent.times == [(70, 5)] * 3  # what the worker gives this command, however late
+    assert agent.now - began <= 225
+    assert unconfirmed == {"d": "not asked for, the time was up"}
+
+
+def test_one_that_never_answers_costs_the_time_of_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = Agent(monkeypatch, a=[GONE], b=[GONE], c=[GONE])
+    agent.takes, began = 1000, agent.now
+
+    unconfirmed = remove_instances(stack(), ["a", "b", "c"], seconds=150)
+
+    assert agent.calls == ["a", "b"] and agent.now - began <= 225
+    assert unconfirmed == {
+        "a": "no answer",
+        "b": "no answer",
+        "c": "not asked for, the time was up",
+    }
 
 
 def test_an_instance_that_stays_busy_is_asked_for_until_the_time_is_up_and_not_after(

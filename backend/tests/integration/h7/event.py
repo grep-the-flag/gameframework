@@ -22,6 +22,16 @@ FINISH_SECONDS = 60
 # One minute until the job runs, and another for a script saved while it was running.
 FLAG_SECONDS = 125
 
+# The name each is shown by, none of them saying what the user name does: a read that names somebody
+# is found by either.
+DISPLAY_NAMES = {
+    "anna": "Grace Quillfeather",
+    "ben": "Tobias Marlinspike",
+    "cora": "Ilse Brightwater",
+    "dora": "Vera Longitude",
+    "emil": "Otto Fathom",
+}
+
 # Where an operator puts the manifests (backend/Dockerfile, GF_DATA_DIR; api-surface.md §2.18).
 DROP_IN = "/var/lib/gameframework/dropin"
 
@@ -62,7 +72,7 @@ class Staff:
 
     def enrol(self, run: str, *names: str) -> dict[str, dict[str, str]]:
         """Whom the import made of the names: the ids and handles, by name."""
-        rows = [{"username": name, "name": name.title()} for name in names]
+        rows = [{"username": name, "name": DISPLAY_NAMES[name]} for name in names]
         answer = self.supervisor.api("POST", f"/runs/{run}/users/import", json=rows)
         return {person["username"]: person for person in answer["participants"]}
 

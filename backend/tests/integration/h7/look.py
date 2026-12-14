@@ -2,6 +2,7 @@
 objects the orchestrator agent has made. Nothing here changes anything."""
 
 import base64
+import json
 import subprocess
 import tarfile
 from collections.abc import Mapping
@@ -50,6 +51,22 @@ def holding(files: Mapping[str, bytes], text: str | Secret[str]) -> list[str]:
     """The files the text is in."""
     looked_for = (text.value if isinstance(text, Secret) else text).encode()
     return [path for path, content in files.items() if looked_for in content]
+
+
+def reward_in(files: Mapping[str, bytes], record: str, name: str) -> Secret[dict[str, str]]:
+    """The value of a reward in a game's record. A record that cannot be read is said to be just
+    that: it holds keys, and a parser's own trace would show it."""
+    try:
+        return Secret(json.loads(files[record])["rewards"][name]["value"])
+    except (KeyError, ValueError, TypeError):
+        raise AssertionError(f"{record} holds no reward {name} that can be read") from None
+
+
+def named_in(document: object, names: Mapping[str, str]) -> list[str]:
+    """Which of the names of somebody, by what each is, are anywhere in a decoded JSON document:
+    in a value or in the name of a member, however it is written there."""
+    text = json.dumps(document, ensure_ascii=False).casefold()
+    return [what for what, name in names.items() if name.casefold() in text]
 
 
 def private_lines(key: Secret[str]) -> list[Secret[str]]:

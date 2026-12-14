@@ -94,7 +94,7 @@ def test_the_wait_for_a_started_run_goes_on_past_a_proxy_that_is_being_replaced(
     ("answer", "told"),
     [
         (said(404, {"code": "run_not_found"}), "404 .*run_not_found"),
-        (said(502, "Bad Gateway"), "502 Bad Gateway"),
+        (said(502, "Bad Gateway"), "502 with 11 bytes"),
         (said(401, {"code": "session_required"}), "session_required"),
     ],
     ids=["the framework's own 404", "a proxy without the framework", "a lost session"],

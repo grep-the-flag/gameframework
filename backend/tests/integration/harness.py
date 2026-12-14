@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from gameframework.services.orchestrator import command_bound_seconds
+from gameframework.services.orchestrator import CONNECT_TIMEOUT_SECONDS, command_bound_seconds
 
 from ..stack.compose_cli import COMPOSE_FILE, REPO, REQUIRED, compose, socket_gid
 
@@ -176,18 +176,19 @@ class Stack:
         return json.loads(docker("inspect", container).stdout)[0]
 
     def command(
-        self, name: str, body: dict[str, Any], timeout: float = 300
+        self, name: str, body: dict[str, Any], timeout: float = 300, margin: float = 30
     ) -> tuple[int, dict[str, Any]]:
         """A command to the agent, as the backend and the worker send it: over the control plane,
         with the shared secret. `timeout` is how long it may take; one that takes longer raises.
-        The agent gives some commands more than the default (orchestrator-agent-contract.md §1)."""
+        The agent gives some commands more than the default (orchestrator-agent-contract.md §1).
+        The process that runs the call may last `margin` longer, and no longer."""
         output = docker(
             "exec", self.client, "curl", "--silent", "--max-time", str(timeout),
             "--header", f"Authorization: Bearer {REQUIRED['GF_AGENT_SECRET']}",
             "--header", "Content-Type: application/json", "--data-binary", json.dumps(body),
             "--write-out", "\n%{http_code}",
             f"http://{self.agent_address}:8000/v1/commands/{name}",
-            timeout=timeout + 30,
+            timeout=timeout + margin,
         ).stdout  # fmt: skip
         text, _, status = output.rpartition("\n")
         return int(status), json.loads(text)
@@ -1163,7 +1164,7 @@ def start_through_route(stack: Stack, prepared: dict[str, Any]) -> dict[str, Any
 # --- Task 10 Step 4: watching a start from outside --------------------------------------------
 
 
-def sql(stack: Stack, statement: str, *, read_only: bool = False) -> str:
+def sql(stack: Stack, statement: str, *, read_only: bool = False, timeout: float = 600) -> str:
     """One statement against the stack's database, through psql in its own container: the rows as
     a test outside the stack sees them, with no application in between. With `read_only` the
     database itself refuses a statement that would write."""
@@ -1172,6 +1173,7 @@ def sql(stack: Stack, statement: str, *, read_only: bool = False) -> str:
         "exec", *session, f"{stack.project}-db-1",
         "psql", "--username", "gameframework", "--dbname", "gameframework",
         "--no-align", "--tuples-only", "--command", statement,
+        timeout=timeout,
     ).stdout.strip()  # fmt: skip
 
 
@@ -1212,9 +1214,10 @@ def remove_instances(
 
     Without `seconds` each is asked for once. With them, an answer that asking again can change —
     `5xx`, the agent's transient class (contract §7), or none at all — is asked for again; a deploy
-    still under way holds its instance and answers `instance_busy`. All of it together takes no
-    longer than `seconds`: a call gets what the worker would give it or what is left, and one cut
-    short is not confirmed, as the agent may still be at it."""
+    still under way holds its instance and answers `instance_busy`. No removal begins after
+    `seconds`. One that has begun gets the whole of what the worker would give it, so all of it is
+    over within `seconds` and one call's time; one cut short is not confirmed, as the agent may
+    still be at it."""
     deadline = None if seconds is None else time.monotonic() + seconds
     asked, unconfirmed = list(instances), dict[str, str]()
     while True:
@@ -1222,11 +1225,15 @@ def remove_instances(
         for instance_id in asked:
             limit: dict[str, float] = {}
             if deadline is not None:
-                left = deadline - time.monotonic()
-                if left < 1:
+                if time.monotonic() >= deadline:
                     unconfirmed.setdefault(instance_id, "not asked for, the time was up")
                     continue
-                limit = {"timeout": min(left, command_bound_seconds("remove_instance"))}
+                # The contract's caller waits for the connection and then for the answer, and the
+                # process that does both lasts as long as that together.
+                limit = {
+                    "timeout": command_bound_seconds("remove_instance") - CONNECT_TIMEOUT_SECONDS,
+                    "margin": CONNECT_TIMEOUT_SECONDS,
+                }
             body = {"instance_id": instance_id}
             try:
                 status, answer = stack.command("remove_instance", body, **limit)

@@ -27,20 +27,26 @@ SSH = [
 ]  # fmt: skip
 # Writes a key where `ssh` takes it from: in a directory and a file nobody else may read.
 KEEP = 'umask 077 && mkdir -p "$1" && cat > "$1/key"'
-# Goes to a port and tells what is there: the first words of whoever is behind it, or that the port
-# is shut, or that it opens and shuts again without a word.
+# Goes to a port, speaks first as `ssh` does, and tells what is there: the first words of whoever is
+# behind it, that the port is shut, that it shuts again without a word, or that the proxy answered
+# itself. A port it has no route for stays with it, and there it takes whoever speaks for a browser
+# and answers `400`; before that it hears nothing and says nothing.
 KNOCK = """\
 import socket, sys
 host, port, seconds = sys.argv[1:]
 try:
     with socket.create_connection((host, int(port)), timeout=float(seconds)) as door:
-        print(door.recv(255).decode("ascii", "replace").strip() or "closed")
+        door.sendall(b"SSH-2.0-knock\\r\\n")
+        said = door.recv(255).decode("ascii", "replace").strip()
+    print("proxy" if said.startswith("HTTP/1.1 400 ") else said or "closed")
 except ConnectionRefusedError:
     print("refused")
-except ConnectionResetError:
+except (ConnectionResetError, BrokenPipeError):
     print("closed")
 """
 POLL_SECONDS = 0.5
+# What the proxy answers for an address it has no route for.
+NO_ROUTE_BODY = b"404 page not found"
 
 
 class NoAnswer(Exception):
@@ -77,13 +83,31 @@ class Answer:
     body: bytes
 
     def json(self) -> Any:
-        return jsonlib.loads(self.body)
+        try:
+            return jsonlib.loads(self.body)
+        except ValueError:
+            # Not passed on: the parser's own trace shows the text it was given.
+            raise AssertionError(f"not JSON: {self!r}") from None
 
     def __repr__(self) -> str:
-        """An error in its own words. Of anything else the size: it may be the loot."""
-        if self.status >= 400:
-            return f"{self.status} {self.body[:500].decode(errors='replace')}"
+        """The status, and the framework's own word for an error. Of anything else the size: it may
+        be the loot, or echo what was sent."""
+        if self.body.strip() == NO_ROUTE_BODY:
+            return f"{self.status} {NO_ROUTE_BODY.decode()}"
+        if code := _code(self.body):
+            return f"{self.status} {code}"
         return f"{self.status} with {len(self.body)} bytes"
+
+
+def _code(body: bytes) -> str | None:
+    """The `code` of a problem answer, where it is a word of the framework's and nothing longer."""
+    try:
+        code = jsonlib.loads(body)["code"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code):
+        return code
+    return None
 
 
 def captain(story: str) -> str:
@@ -106,17 +130,23 @@ def until[T](
     seconds: float,
     not_yet: tuple[type[Exception], ...] = (),
 ) -> T:
-    """What `look` answers as soon as it answers something. It is asked again after an exception
-    only where that is one of `not_yet`."""
+    """What `look` answers as soon as it answers something, if that is within the time: an answer
+    that comes later does not count. It is asked again after an exception only where that is one of
+    `not_yet`."""
     deadline = time.monotonic() + seconds
     while True:
         try:
-            if found := look():
-                return found
+            found = look()
         except not_yet:
-            pass
-        assert time.monotonic() < deadline, f"waited {seconds:g} s in vain for {what}"
+            found = None
+        if time.monotonic() > deadline:
+            break
+        if found:
+            return found
         time.sleep(POLL_SECONDS)
+        if time.monotonic() > deadline:
+            break
+    raise AssertionError(f"waited {seconds:g} s in vain for {what}")
 
 
 class Person:
@@ -207,7 +237,7 @@ class Person:
 
     def _succeeded(self, method: str, path: str, answer: Answer) -> None:
         told = self._told(method, path, answer)
-        if answer.status == 404 and answer.body.strip() == b"404 page not found":
+        if answer.status == 404 and answer.body.strip() == NO_ROUTE_BODY:
             raise NoRoute(told)
         assert 200 <= answer.status < 300, told
 

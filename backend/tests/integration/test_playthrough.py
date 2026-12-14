@@ -23,8 +23,18 @@ import yaml
 from ..stack.compose_cli import REQUIRED
 from .h7.board import solve
 from .h7.clearing import clear, images_as_they_were, last_words, sweep
-from .h7.event import FINISH_SECONDS, TEARDOWN_SECONDS, Loot, Player, Staff
-from .h7.look import Files, Object, files_of, holding, objects, private_lines, volumes_of
+from .h7.event import DISPLAY_NAMES, FINISH_SECONDS, TEARDOWN_SECONDS, Loot, Player, Staff
+from .h7.look import (
+    Files,
+    Object,
+    files_of,
+    holding,
+    named_in,
+    objects,
+    private_lines,
+    reward_in,
+    volumes_of,
+)
 from .h7.person import Connection, Held, Machine, Person, until
 from .h7.released import (
     PLATFORMS,
@@ -105,7 +115,7 @@ def stack(end: End, tell: Tell) -> Iterator[Stack]:
                 assert running.up.returncode == 0, running.up.stderr[-4000:]
                 yield running
                 if not end.reached:
-                    tell("\n".join(last_words(running)))
+                    tell("\n".join(last_words(running, end.runs)))
                     tell("\n".join(clear(running, end.runs)))
         finally:
             if not end.reached:
@@ -281,11 +291,16 @@ class World:
         [container] = [o.id for o in self.deployed if (o.kind, o.game) == ("container", game)]
         return files_of(container)
 
-    def announced_to(self, team: Team) -> list[dict[str, Any]]:
+    def announced_to(self, team: Team) -> list[tuple[str, list[str], str | None]]:
+        """Each announcement as its type, the names of what its payload holds and the challenge it
+        is about: the whole of one that holds nothing else, and no value of one that does."""
         rows = "json_agg(json_build_object('type', event_type, 'payload', payload) order by id)"
         topic = f"team.{team.id}.status"
         listed = f"select coalesce({rows}, '[]') from outbox_event where topic = '{topic}'"
-        return json.loads(self.look(listed))
+        return [
+            (row["type"], sorted(row["payload"]), row["payload"].get("challenge_id"))
+            for row in json.loads(self.look(listed))
+        ]
 
     def solver(self, team: Team, challenge: str) -> str:
         return self.look(
@@ -364,7 +379,7 @@ def nothing_is_left(world: World, last: Player) -> None:
     assert world.staff.dead_jobs() == []
 
     # The run's port may stay open at the proxy until the next start, with nobody behind it.
-    nobody = ("refused", "closed")
+    nobody = ("refused", "closed", "proxy")
     until("the box to be gone", lambda: last.knock() in nobody, seconds=30)
     shut_out(last)
 
@@ -451,15 +466,15 @@ def test_the_key_exists_once_a_is_started_and_nobody_can_read_it(two: World) -> 
     two.cora.start(1, two.staff)
     for player in (two.anna, two.ben, two.cora):
         player.go_to_the_cabin()
-        assert player.board()["solved"] is False
+        solved = player.board()["solved"]  # a solved board holds the loot: not to be printed
+        assert solved is False
         assert player.loot() == []
 
     puzzle, box = two.files(PUZZLE), two.files(BOX)
     for team in (two.north, two.south):
-        pair = json.loads(puzzle[team.record])["rewards"][KEY]["value"]
-        halves = sorted(pair)
+        team.key_seen = reward_in(puzzle, team.record, KEY)
+        halves = sorted(team.key_seen.value)
         assert halves == ["private_key", "public_key"]
-        team.key_seen = Secret(pair)
         for line in private_lines(team.key_seen.part("private_key")):
             assert holding(puzzle, line) == [team.record]
             assert holding(box, line) == []
@@ -474,7 +489,8 @@ def test_the_player_who_wins_a_gets_the_key_and_every_member_reads_it(two: World
     board = two.cora.board()
     moves = solve(board["tiles"])
     two.half = two.cora.move(board["moves"], moves[: len(moves) // 2])
-    assert two.half["solved"] is False
+    solved = two.half["solved"]
+    assert solved is False
 
     won = two.ben.finish_the_puzzle()
 
@@ -485,8 +501,7 @@ def test_the_player_who_wins_a_gets_the_key_and_every_member_reads_it(two: World
         assert player.loot() == [Loot(KEY, "ssh_keypair", two.north.key_seen, two.a)]
     assert two.cora.loot() == []
 
-    announcement = {"type": "challenge.solved", "payload": {"challenge_id": two.a}}
-    assert two.announced_to(two.north) == [announcement]
+    assert two.announced_to(two.north) == [("challenge.solved", ["challenge_id"], two.a)]
     assert two.solver(two.north, two.a) == "nobody"  # the game reported it, and knows no person
 
 
@@ -501,7 +516,10 @@ def test_north_is_out_of_a_and_south_plays_on(two: World) -> None:
     assert two.south.record in puzzle
     assert through, two.staff.jobs("teardown", f"{PUZZLE}:{two.north.id}")
 
-    assert two.cora.board() == two.half
+    board = two.cora.board()
+    now = [board[member] for member in ("tiles", "moves", "solved")]
+    left = [two.half[member] for member in ("tiles", "moves", "solved")]
+    assert now == left
 
 
 def test_a_solved_a_alone_hands_nothing_to_b(two: World) -> None:
@@ -588,15 +606,23 @@ def test_a_flag_solves_b_and_the_announcement_names_nobody(two: World) -> None:
     two.anna.submit(2, two.north.flag)
 
     assert two.announced_to(two.north) == [
-        {"type": "challenge.solved", "payload": {"challenge_id": two.a}},
-        {"type": "challenge.solved", "payload": {"challenge_id": two.b}},
+        ("challenge.solved", ["challenge_id"], two.a),
+        ("challenge.solved", ["challenge_id"], two.b),
     ]
     who = two.anna.person.api("GET", "/auth/session")["user_id"]
     assert two.solver(two.north, two.b) == who  # the framework knows, and tells ben nothing
+    listed = two.staff.supervisor.api("GET", "/users?limit=200")["items"]
+    [anna] = [user for user in listed if user["id"] == who]
+    # Looked for is what the framework holds of anna, so that finding nothing says something.
+    assert anna["display_name"] == DISPLAY_NAMES["anna"]
+    names = {
+        "id": who,
+        "user name": anna["username"],
+        "handle": two.north.handles["anna"],
+        "display name": anna["display_name"],
+    }
     for path in ("/challenges", f"/challenges/{two.b}", "/event"):
-        read = json.dumps(two.ben.person.api("GET", path))
-        for name in (who, "anna", two.north.handles["anna"]):
-            assert name not in read
+        assert named_in(two.ben.person.api("GET", path), names) == [], path
     assert two.ben.challenge(2)["state"] == "solved"
 
 

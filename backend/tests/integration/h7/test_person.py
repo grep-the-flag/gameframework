@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from ...stack.compose_cli import REPO
+from . import person as persons
 from .person import Connection, Machine, NoAnswer, Person, captain, connection, until
 from .secret import Secret
 
@@ -185,6 +186,47 @@ def test_waiting_takes_for_not_yet_what_it_was_told_to_and_nothing_else(anna: Pe
     assert until("somebody to answer", look, seconds=10, not_yet=(NoAnswer,)) == "there"
 
 
+class Clock:
+    """The time `until` reads, moved by what is done in it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 0.0
+        monkeypatch.setattr(persons.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(persons.time, "sleep", self.pass_)
+
+    def pass_(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_an_answer_that_comes_after_the_time_does_not_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock(monkeypatch)
+
+    def slow() -> str:
+        clock.now += 45
+        return "through"
+
+    with pytest.raises(AssertionError, match="waited 30 s in vain for the job"):
+        until("the job", slow, seconds=30)
+
+
+def test_after_a_pause_that_crossed_the_deadline_nobody_is_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock(monkeypatch)
+    asked: list[float] = []
+
+    def not_yet() -> str | None:
+        asked.append(clock.now)
+        clock.now += 29.8
+        return None if len(asked) == 1 else "through"
+
+    with pytest.raises(AssertionError, match="in vain"):
+        until("the job", not_yet, seconds=30)
+    assert asked == [0.0]
+
+
 def test_waiting_in_vain_says_for_what(anna: Person) -> None:
     with pytest.raises(NoAnswer, match="Connection refused"):
         anna.api("GET", "/nobody")
@@ -258,8 +300,21 @@ def behind(door: Callable[[socket.socket], None]) -> Connection:
 
 
 def greets(caller: socket.socket) -> None:
+    """As a server does: says who it is, and hears out the one who came."""
     caller.sendall(b"SSH-2.0-OpenSSH_10.2\r\n")
+    caller.recv(255)
     caller.close()
+
+
+def answers_words(status: bytes) -> Callable[[socket.socket], None]:
+    """As the proxy does on a port it has no route for: it takes whoever speaks for a browser."""
+
+    def door(caller: socket.socket) -> None:
+        caller.recv(255)
+        caller.sendall(b"HTTP/1.1 " + status + b"\r\nConnection: close\r\n\r\n" + status)
+        caller.close()
+
+    return door
 
 
 def resets(caller: socket.socket) -> None:
@@ -276,6 +331,13 @@ def test_knocking_tells_a_game_from_a_door_with_nobody_behind_it(knocker: Person
     nobody = Connection("p-1", "127.0.0.1", str(free.getsockname()[1]))
     free.close()
     assert knocker.knock(nobody) == "refused"
+
+
+def test_the_proxys_own_answer_is_nobody_behind_the_door_and_no_other_is(knocker: Person) -> None:
+    """Once the route is gone it says nothing until it is spoken to."""
+    assert knocker.knock(behind(answers_words(b"400 Bad Request")), seconds=2) == "proxy"
+    other = knocker.knock(behind(answers_words(b"200 OK")), seconds=2)
+    assert other.startswith("HTTP/1.1 200")
 
 
 def test_not_getting_to_the_door_is_not_finding_nobody_there(knocker: Person) -> None:

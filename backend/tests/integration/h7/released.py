@@ -5,6 +5,7 @@ file itself says which release that is: its `version` is the tag. What can diffe
 who know, GitHub for the manifest and the registry for the digest, and each failure names who."""
 
 import difflib
+import http.client
 import re
 import subprocess
 import time
@@ -27,8 +28,12 @@ PAUSE_SECONDS = 5
 # How long pulls are tried again, all of them together. One that has begun gets the agent's own
 # time, ten minutes, and each image gets one try: that is what the job's limit leaves room for.
 PULLING_SECONDS = 300
-# The registry's tool where the registry has answered: there is no such thing, or not for us.
-REFUSED = re.compile(r": not found$|: 4\d\d [A-Z]", re.M)
+# The registry's tool where asking again may help: the registry was not reached, is broken, or has
+# had enough of us. Anything else it says is an answer, ours or theirs, and will not change.
+PASSING = re.compile(
+    r"failed to do request|dial tcp|i/o timeout|connection (reset|refused)|TLS handshake"
+    r"|unexpected EOF|context deadline exceeded|: (5\d\d|429) [A-Z]"
+)
 
 
 @dataclass(frozen=True)
@@ -91,6 +96,11 @@ def three_times[T](who: str, ask: Callable[[], T]) -> T:
             return ask()
         except Refused as answer:
             raise AssertionError(f"{who} answered: {answer}") from None
+        except (FileNotFoundError, PermissionError) as error:
+            # Ours to repair: nobody outside has been asked.
+            raise AssertionError(f"{who} could not be asked: {error}") from None
+        except http.client.IncompleteRead as error:
+            said = f"the answer broke off after {len(error.partial)} bytes"
         except subprocess.CalledProcessError as error:
             said = str(error.stderr).strip()
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -106,6 +116,8 @@ def manifest_at_the_tag(game: Game) -> bytes:
         try:
             with urllib.request.urlopen(url, timeout=30) as answer:
                 return answer.read()
+        except http.client.InvalidURL as error:
+            raise Refused(str(error)) from None
         except urllib.error.HTTPError as error:
             if error.code < 500:
                 raise Refused(str(error)) from None
@@ -128,7 +140,7 @@ def image_at_the_tag(game: Game) -> tuple[str, set[str]]:
                 "buildx", "imagetools", "inspect", name, "--format", wanted, timeout=60
             ).stdout
         except subprocess.CalledProcessError as error:
-            if REFUSED.search(error.stderr):
+            if not PASSING.search(error.stderr):
                 raise Refused(error.stderr.strip()) from None
             raise
 
@@ -147,12 +159,15 @@ def pull(stack: Stack, reference: str, last_start: float) -> dict[str, Any]:
                 {"image_ref": reference},
                 timeout=command_bound_seconds("preload_image"),
             )
-        except subprocess.SubprocessError as error:
+        except (subprocess.SubprocessError, ValueError) as error:
+            # Nothing, or a document that broke off: asked again, as that may pass.
             status, answer = 0, {"code": "no answer", "detail": str(error)}
         if status == 200:
             return answer
         may_pass = status == 0 or status >= 500
-        if not may_pass or time.monotonic() + PAUSE_SECONDS > last_start:
-            said = f"{answer.get('code')}: {answer.get('detail')}"
-            raise AssertionError(f"{reference} was not pulled: {said}")
-        time.sleep(PAUSE_SECONDS)
+        if may_pass and time.monotonic() + PAUSE_SECONDS <= last_start:
+            time.sleep(PAUSE_SECONDS)
+            if time.monotonic() <= last_start:  # a pause may last longer than it was asked to
+                continue
+        said = f"{answer.get('code')}: {answer.get('detail')}"
+        raise AssertionError(f"{reference} was not pulled: {said}")

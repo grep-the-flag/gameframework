@@ -3,6 +3,7 @@ while the worker runs it can still deploy, while the agent runs it can still be 
 somebody else has on the same daemon is theirs. Everything that would touch the daemon is a
 stand-in here; the play-through's mutations are where it is seen to work."""
 
+import json
 import subprocess
 from typing import Any
 
@@ -33,6 +34,11 @@ class Daemon:
         self.rows: dict[str, str] | None = {"minigame_instance": "i1\ni2", "event_run": OURS}
         self.stack_left = ""
         self.fails: dict[str, Exception | int] = {}  # by the first word of the command
+        self.timeouts: list[float] = []
+        self.logs: dict[str, str] = {}  # by the container asked for
+        self.takes: dict[str, float] = {}  # seconds each command adds to the clock
+        self.now = 1000.0  # the clock the clearing up reads
+        monkeypatch.setattr(clearing.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(Stack, "container", lambda _, service: f"the-{service}")  # pyright: ignore
         for name in ("docker", "sql", "remove_instances", "objects"):
             monkeypatch.setattr(clearing, name, getattr(self, name))
@@ -49,7 +55,11 @@ class Daemon:
         if args[0] == "ps":
             assert "label=com.docker.compose.project=p" in args
             return subprocess.CompletedProcess(args, 0, self.stack_left, "")
+        if args[0] == "logs":
+            return subprocess.CompletedProcess(args, 0, self.logs.get(args[-1], ""), "")
+        self.timeouts.append(timeout)
         self.did.append(args)
+        self.now += self.takes.get(args[0], 0)
         if fault and check:
             raise subprocess.CalledProcessError(fault, args, stderr="permission denied")
         if fault:
@@ -57,8 +67,11 @@ class Daemon:
         self.held = [left for left in self.held if left.id != args[-1]]
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    def sql(self, stack: Stack, statement: str, *, read_only: bool = False) -> str:
+    def sql(
+        self, stack: Stack, statement: str, *, read_only: bool = False, timeout: float = 600
+    ) -> str:
         assert read_only, "clearing up writes no row"
+        self.timeouts.append(timeout)
         if self.rows is None:
             raise subprocess.CalledProcessError(1, "psql")
         [table] = [table for table in self.rows if table in statement]
@@ -83,6 +96,7 @@ def test_the_worker_is_stopped_before_anything_is_removed(daemon: Daemon) -> Non
     said = clear(STACK, set())
 
     assert daemon.did == [("stop", "the-worker"), ("remove", ("i1", "i2"), 150)]
+    assert max(daemon.timeouts) <= 30  # nothing before the removals can use their time up
     assert said[0] == "the worker was stopped"
     assert any("i1" in line and "removed" in line for line in said)
     assert any("i2" in line and "removed" in line for line in said)
@@ -101,6 +115,14 @@ def test_a_worker_that_was_not_stopped_is_not_said_to_be(daemon: Daemon, fault: 
     assert "the worker was stopped" not in said
     assert "not stopped" in said[0]
     assert daemon.did[-1] == ("remove", ("i1", "i2"), 150)  # the rest is done all the same
+
+
+def test_what_stopping_the_worker_took_comes_off_the_time_for_the_removals(
+    daemon: Daemon,
+) -> None:
+    daemon.takes = {"stop": 20.0}
+    clear(STACK, set())
+    assert daemon.did[-1] == ("remove", ("i1", "i2"), 130)
 
 
 def test_what_the_agent_did_not_confirm_is_said_to_be_just_that(daemon: Daemon) -> None:
@@ -130,10 +152,60 @@ def test_a_database_that_is_gone_stops_nothing_and_takes_no_run_away(daemon: Dae
     assert runs == {OURS}
 
 
+def test_the_last_words_are_those_of_the_tests_own_games_and_the_stacks_services(
+    daemon: Daemon,
+) -> None:
+    daemon.held = [BOX, THEIR_BOX, NAMELESS, NETWORK]
+    daemon.logs = {"c1": "ours spoke", "c2": "theirs spoke", "c3": "whose is this"}
+    daemon.logs |= {"the-worker": "worker spoke", "the-backend": "backend spoke"}
+
+    said = "\n".join(last_words(STACK, {OURS}))
+
+    for expected in ("ours spoke", "worker spoke", "backend spoke"):
+        assert expected in said
+    assert "theirs spoke" not in said and "whose is this" not in said
+
+
+def test_before_a_run_is_known_only_the_services_have_last_words(daemon: Daemon) -> None:
+    daemon.held, daemon.rows = [BOX, THEIR_BOX], None
+    daemon.logs = {"c1": "ours spoke", "c2": "theirs spoke"}
+
+    said = last_words(STACK, set())
+
+    assert [line.split("\n")[0] for line in said] == ["--- worker", "--- backend"]
+
+
+def test_a_run_the_database_names_has_last_words_too(daemon: Daemon) -> None:
+    daemon.logs = {"c1": "ours spoke"}
+    assert "ours spoke" in "\n".join(last_words(STACK, set()))
+
+
+KEY = (
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEsynthetic\n"
+    + "Ab" * 35
+    + "\n-----END OPENSSH PRIVATE KEY-----"
+)
+FLAG = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+
+
+def test_a_log_that_holds_a_key_or_a_flag_is_shown_without_them(daemon: Daemon) -> None:
+    daemon.logs = {
+        "c1": f"job said {FLAG}\nrecord {json.dumps({'private_key': KEY})}\n"
+        f"{KEY}\none line {'Ab' * 35}",
+        "the-worker": "image sha256:" + "0f" * 32 + " is here",
+    }
+
+    said = "\n".join(last_words(STACK, {OURS}))
+
+    for part in (FLAG, "b3BlbnNzaC1rZXktdjEsynthetic", "Ab" * 35):
+        assert part not in said
+    assert "job said" in said and "0f" * 32 in said  # what is no secret stays
+
+
 def test_logs_that_cannot_be_read_do_not_keep_anybody_from_clearing_up(daemon: Daemon) -> None:
     broken = subprocess.CalledProcessError(1, "docker")
     daemon.fails = {"objects": broken, "logs": broken}
-    said = last_words(STACK)
+    said = last_words(STACK, {OURS})
     assert [line.split(":")[0] for line in said] == ["--- the games", "--- worker", "--- backend"]
 
 
@@ -173,16 +245,34 @@ def test_without_a_run_to_call_its_own_the_test_removes_nothing(daemon: Daemon) 
     assert len(said) == 3
 
 
-def test_a_stack_that_is_not_down_is_not_said_to_be(daemon: Daemon) -> None:
+def test_beside_a_stack_that_is_not_down_nothing_is_removed_and_everything_named(
+    daemon: Daemon,
+) -> None:
+    """Whoever is still there may still be creating (plan, "On the review's last round")."""
     daemon.stack_left = "p-agent-1\np-db-1\n"
+    daemon.held = [NETWORK, BOX, THEIR_BOX]
+
     said = sweep("p", {OURS})
+
     assert "not down" in said[0] and "p-agent-1" in said[0] and "p-db-1" in said[0]
-    assert daemon.did == REMOVED
+    assert daemon.did == []
+    for found in (NETWORK, BOX, THEIR_BOX):
+        [line] = [line for line in said if f" {found.id} " in line]
+        assert "removed with docker" not in line
 
 
 def test_a_daemon_that_does_not_say_is_not_taken_for_a_stack_that_is_down(daemon: Daemon) -> None:
     daemon.fails["ps"] = subprocess.CalledProcessError(1, "docker")
-    assert "not known" in sweep("p", {OURS})[0]
+    said = sweep("p", {OURS})
+    assert "not known" in said[0]
+    assert daemon.did == []
+
+
+def test_a_daemon_that_lists_nothing_is_said_so_and_nothing_is_removed(daemon: Daemon) -> None:
+    daemon.fails["objects"] = subprocess.CalledProcessError(1, "docker")
+    said = sweep("p", {OURS})
+    assert "not known" in said[-1]
+    assert daemon.did == []
 
 
 def test_something_of_ours_that_will_not_go_is_a_failure_of_its_own(daemon: Daemon) -> None:
@@ -207,10 +297,39 @@ def test_images_the_test_brought_go_again_even_if_clearing_up_failed(
 
     def docker(*args: str, check: bool = True, timeout: float = 600) -> Any:
         did.append(args)
-        return subprocess.CompletedProcess(args, 0 if args[-1] == "here-before" else 1, "", "")
+        if args[-1] == "here-before":
+            return subprocess.CompletedProcess(args, 0, "[{}]", "")
+        return subprocess.CompletedProcess(args, 1, "[]", "Error response: No such image: x")
 
     monkeypatch.setattr(clearing, "docker", docker)
     with pytest.raises(RuntimeError), images_as_they_were(["here-before", "pulled"]):
         did.clear()
         raise RuntimeError("the last look failed")
     assert did == [("image", "rm", "pulled")]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        subprocess.CompletedProcess(("x",), 1, "", "Cannot connect to the Docker daemon"),
+        subprocess.TimeoutExpired("docker", 600),
+    ],
+    ids=["no daemon", "no answer"],
+)
+def test_an_image_whose_presence_is_not_known_stays(
+    monkeypatch: pytest.MonkeyPatch, answer: Any
+) -> None:
+    did: list[tuple[str, ...]] = []
+
+    def docker(*args: str, check: bool = True, timeout: float = 600) -> Any:
+        did.append(args)
+        if args[:2] == ("image", "inspect"):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(clearing, "docker", docker)
+    with images_as_they_were(["perhaps-here"]):
+        pass
+    assert [args for args in did if args[:2] == ("image", "rm")] == []

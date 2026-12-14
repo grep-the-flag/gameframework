@@ -842,7 +842,8 @@ def test_no_secret_reaches_a_log_line_or_the_job_error(
             job = world.retry(job)
 
     secrets = world.secrets()
-    assert len(secrets) > 10  # the management token and every member of every stored value
+    count = len(secrets)
+    assert count > 10  # the management token and every member of every stored value
     log = "\n".join(lines)
     in_the_log = [label for label, value in secrets.items() if logged(log, value)]
     in_the_job = [label for label, value in secrets.items() if logged(job.last_error or "", value)]

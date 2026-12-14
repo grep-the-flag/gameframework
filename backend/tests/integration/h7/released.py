@@ -7,6 +7,7 @@ who know, GitHub for the manifest and the registry for the digest, and each fail
 import difflib
 import http.client
 import re
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -28,11 +29,13 @@ PAUSE_SECONDS = 5
 # How long pulls are tried again, all of them together. One that has begun gets the agent's own
 # time, ten minutes, and each image gets one try: that is what the job's limit leaves room for.
 PULLING_SECONDS = 300
+# What asking again cannot change, whatever else is said with it.
+LASTING = re.compile(r"x509|certificate|permission denied", re.I)
 # The registry's tool where asking again may help: the registry was not reached, is broken, or has
 # had enough of us. Anything else it says is an answer, ours or theirs, and will not change.
 PASSING = re.compile(
     r"failed to do request|dial tcp|i/o timeout|connection (reset|refused)|TLS handshake"
-    r"|unexpected EOF|context deadline exceeded|: (5\d\d|429) [A-Z]"
+    r"|unexpected EOF|context deadline exceeded|: (5\d\d|429)\b"
 )
 
 
@@ -122,6 +125,10 @@ def manifest_at_the_tag(game: Game) -> bytes:
             if error.code < 500:
                 raise Refused(str(error)) from None
             raise
+        except urllib.error.URLError as error:
+            if isinstance(error.reason, ssl.SSLCertVerificationError | PermissionError):
+                raise Refused(str(error)) from None
+            raise
 
     return three_times(f"GitHub, for {url},", ask)
 
@@ -140,7 +147,7 @@ def image_at_the_tag(game: Game) -> tuple[str, set[str]]:
                 "buildx", "imagetools", "inspect", name, "--format", wanted, timeout=60
             ).stdout
         except subprocess.CalledProcessError as error:
-            if not PASSING.search(error.stderr):
+            if LASTING.search(error.stderr) or not PASSING.search(error.stderr):
                 raise Refused(error.stderr.strip()) from None
             raise
 

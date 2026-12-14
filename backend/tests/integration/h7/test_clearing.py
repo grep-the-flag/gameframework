@@ -9,10 +9,16 @@ from typing import Any
 
 import pytest
 
+from gameframework.services.rewards import (
+    _generate_ssh_keypair,  # pyright: ignore[reportPrivateUsage]
+)
+
+from .. import harness
 from ..harness import Stack
 from . import clearing
-from .clearing import clear, images_as_they_were, last_words, sweep
-from .look import Object
+from .clearing import Images, clear, images_as_they_were, last_words, sweep
+from .look import Object, private_lines
+from .secret import Secret
 
 STACK = Stack("p", {}, subprocess.CompletedProcess[str]([], 0, "", ""), "10.0.0.10", "c", {})
 OURS, THEIRS = "our-run", "their-run"
@@ -39,7 +45,7 @@ class Daemon:
         self.takes: dict[str, float] = {}  # seconds each command adds to the clock
         self.now = 1000.0  # the clock the clearing up reads
         monkeypatch.setattr(clearing.time, "monotonic", lambda: self.now)
-        monkeypatch.setattr(Stack, "container", lambda _, service: f"the-{service}")  # pyright: ignore
+        monkeypatch.setattr(Stack, "container", lambda _, service, timeout=1800: f"the-{service}")  # pyright: ignore
         for name in ("docker", "sql", "remove_instances", "objects"):
             monkeypatch.setattr(clearing, name, getattr(self, name))
 
@@ -58,6 +64,8 @@ class Daemon:
         if args[0] == "logs":
             return subprocess.CompletedProcess(args, 0, self.logs.get(args[-1], ""), "")
         self.timeouts.append(timeout)
+        if args[:2] == ("image", "inspect"):
+            return subprocess.CompletedProcess(args, 1, "", "Error response: No such image: x")
         self.did.append(args)
         self.now += self.takes.get(args[0], 0)
         if fault and check:
@@ -214,7 +222,7 @@ def test_logs_that_cannot_be_read_do_not_keep_anybody_from_clearing_up(daemon: D
 
 def test_what_is_left_of_the_tests_runs_goes_containers_first(daemon: Daemon) -> None:
     """A network with a container on it is not removed."""
-    said = sweep("p", {OURS})
+    said = sweep("p", {OURS}, Images([]))
 
     assert daemon.did == REMOVED
     assert said[0] == "the stack is down"
@@ -225,7 +233,7 @@ def test_what_somebody_else_has_on_the_daemon_is_named_and_left(daemon: Daemon) 
     """Their stack came up, or their event began, after the test had looked for others."""
     daemon.held = [THEIR_NETWORK, NETWORK, NAMELESS, THEIR_BOX, BOX]
 
-    said = sweep("p", {OURS})
+    said = sweep("p", {OURS}, Images([]))
 
     assert daemon.did == REMOVED
     assert daemon.held == [THEIR_NETWORK, NAMELESS, THEIR_BOX]
@@ -238,7 +246,7 @@ def test_without_a_run_to_call_its_own_the_test_removes_nothing(daemon: Daemon) 
     """A stack that never came up has made none, whatever is on the daemon."""
     daemon.held = [THEIR_NETWORK, THEIR_BOX]
 
-    said = sweep(None, set())
+    said = sweep(None, set(), Images([]))
 
     assert daemon.did == []
     assert "never came up" in said[0]
@@ -252,7 +260,7 @@ def test_beside_a_stack_that_is_not_down_nothing_is_removed_and_everything_named
     daemon.stack_left = "p-agent-1\np-db-1\n"
     daemon.held = [NETWORK, BOX, THEIR_BOX]
 
-    said = sweep("p", {OURS})
+    said = sweep("p", {OURS}, Images([]))
 
     assert "not down" in said[0] and "p-agent-1" in said[0] and "p-db-1" in said[0]
     assert daemon.did == []
@@ -263,14 +271,14 @@ def test_beside_a_stack_that_is_not_down_nothing_is_removed_and_everything_named
 
 def test_a_daemon_that_does_not_say_is_not_taken_for_a_stack_that_is_down(daemon: Daemon) -> None:
     daemon.fails["ps"] = subprocess.CalledProcessError(1, "docker")
-    said = sweep("p", {OURS})
+    said = sweep("p", {OURS}, Images([]))
     assert "not known" in said[0]
     assert daemon.did == []
 
 
 def test_a_daemon_that_lists_nothing_is_said_so_and_nothing_is_removed(daemon: Daemon) -> None:
     daemon.fails["objects"] = subprocess.CalledProcessError(1, "docker")
-    said = sweep("p", {OURS})
+    said = sweep("p", {OURS}, Images([]))
     assert "not known" in said[-1]
     assert daemon.did == []
 
@@ -278,12 +286,12 @@ def test_a_daemon_that_lists_nothing_is_said_so_and_nothing_is_removed(daemon: D
 def test_something_of_ours_that_will_not_go_is_a_failure_of_its_own(daemon: Daemon) -> None:
     daemon.fails["rm"] = 1
     with pytest.raises(AssertionError, match="c1"):
-        sweep("p", {OURS})
+        sweep("p", {OURS}, Images([]))
 
 
 def test_nothing_left_is_nothing_to_say(daemon: Daemon) -> None:
     daemon.held = []
-    assert sweep("p", {OURS}) == ["the stack is down"]
+    assert sweep("p", {OURS}, Images([])) == ["the stack is down"]
     assert daemon.did == []
 
 
@@ -333,3 +341,59 @@ def test_an_image_whose_presence_is_not_known_stays(
     with images_as_they_were(["perhaps-here"]):
         pass
     assert [args for args in did if args[:2] == ("image", "rm")] == []
+
+
+# ---------------------------------------------------------------- the last round's review
+
+
+def test_beside_a_stack_that_is_not_down_no_image_is_removed_either(daemon: Daemon) -> None:
+    daemon.stack_left = "p-agent-1\n"
+
+    with images_as_they_were(["pulled"]) as images:
+        said = sweep("p", {OURS}, images)
+
+    assert daemon.did == []
+    assert any("pulled" in line and "left" in line for line in said)
+
+
+def test_nothing_is_said_to_be_removed_that_the_test_did_not_remove(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Somebody else took it between the two looks, while removing was not allowed."""
+    daemon.stack_left = "p-agent-1\n"
+    looks = iter([[BOX], []])
+    monkeypatch.setattr(clearing, "objects", lambda: next(looks))
+
+    said = sweep("p", {OURS}, Images([]))
+
+    assert [line for line in said if "removed" in line] == []
+
+
+def test_the_lookup_of_the_worker_is_given_no_more_than_the_other_questions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = Stack.container
+    Daemon(monkeypatch)
+    monkeypatch.setattr(Stack, "container", real)
+    asked: list[float] = []
+
+    def compose(*args: str, timeout: float, **kwargs: Any) -> Any:
+        asked.append(timeout)
+        raise subprocess.TimeoutExpired("compose", timeout)
+
+    monkeypatch.setattr(harness, "compose", compose)
+
+    said = clear(STACK, set())
+
+    assert asked and max(asked) <= 30
+    assert "not stopped" in said[0]
+
+
+def test_no_line_of_a_key_as_the_framework_makes_it_survives_in_a_log(daemon: Daemon) -> None:
+    lines = private_lines(Secret(_generate_ssh_keypair()["private_key"]))
+    daemon.logs = {"c1": "".join(f"said {line.value} and more\n" for line in lines)}
+
+    said = "\n".join(last_words(STACK, {OURS}))
+
+    survived = [number for number, line in enumerate(lines) if line.value in said]
+    assert survived == []

@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from .leaks import holds, logged
+from .leaks import closed, holds, logged
 
 KEY = "-----BEGIN KEY-----\nc2VjcmV0\nbGluZXM=\n-----END KEY-----\n"
 
@@ -63,3 +63,17 @@ def test_a_log_without_the_key_is_not_taken_for_one_with_it() -> None:
 def test_a_secret_of_one_line_is_found_in_a_log_whole_and_however_short() -> None:
     assert logged("INFO password hunter2 set", "hunter2")
     assert not logged("INFO password set", "hunter2")
+
+
+# ---------------------------------------------------------------- a document closed
+
+
+def test_two_texts_that_differ_stay_two_when_closed() -> None:
+    """A mark cut short would make some of them one: these two share eight first characters."""
+    assert closed("fixture-text-76410") != closed("fixture-text-68836")
+
+
+def test_a_name_that_is_not_a_field_name_is_closed_as_a_value_is() -> None:
+    """Somebody may put a key where a name belongs."""
+    shown = str(closed({"private_key": "x", "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U": 1}))
+    assert "private_key" in shown and "MFRGG" not in shown

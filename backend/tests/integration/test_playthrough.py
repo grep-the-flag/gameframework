@@ -108,7 +108,7 @@ def stack(end: End, tell: Tell) -> Iterator[Stack]:
     left = objects()
     assert left == [], f"the daemon still has another run's instances: {left}"
     project: str | None = None
-    with images_as_they_were([game.reference for game in GAMES]):
+    with images_as_they_were([game.reference for game in GAMES]) as images:
         try:
             with production_stack(fixtures=False) as running:
                 project = running.project
@@ -119,7 +119,7 @@ def stack(end: End, tell: Tell) -> Iterator[Stack]:
                     tell("\n".join(clear(running, end.runs)))
         finally:
             if not end.reached:
-                tell("\n".join(sweep(project, end.runs)))
+                tell("\n".join(sweep(project, end.runs, images)))
 
 
 @pytest.fixture(scope="module")
@@ -208,8 +208,10 @@ def test_staff_log_in_at_the_edge_each_with_a_session_of_their_own(
 
     second = supervisor.api("GET", "/auth/session")
     assert (second["user_id"], second["role"]) == (made["id"], "gameadmin")
-    assert supervisor.api("GET", "/users")["items"]
-    assert admin.api("GET", "/auth/session") == first  # nobody else's login touched it
+    listed = supervisor.api("GET", "/users")["items"]
+    assert listed
+    after = admin.api("GET", "/auth/session")
+    assert after == first  # nobody else's login touched it
     stranger.refused("GET", "/auth/session", 401, "session_required")
 
 
@@ -353,7 +355,8 @@ PORTS = (
 
 def nothing_is_left(world: World, last: Player) -> None:
     """After the last solve: the run over without anybody's word, and nothing of it there."""
-    assert last.person.api("GET", "/event")["run"]["status"] == "finished"
+    status = last.person.api("GET", "/event")["run"]["status"]
+    assert status == "finished"
     finished_by = world.look(
         "select coalesce(actor_user_id::text, 'nobody') from audit_log "
         f"where action = 'event_run_finished' and event_run_id = '{world.run}'"
@@ -388,7 +391,8 @@ def shut_out(player: Player) -> None:
     """The framework's own denial. The game answers strangers with a 403 as well, without a body, so
     the status alone would not say who refused."""
     answer = player.ask_for_the_board()
-    assert (answer.status, answer.json()["code"]) == DENIED
+    told = (answer.status, answer.json().get("code"))  # a board holds the loot
+    assert told == DENIED
 
 
 def test_the_operator_prepares_and_starts_the_event(
@@ -580,7 +584,8 @@ def test_another_teams_flag_is_refused(two: World, tell: Tell) -> None:
 
     path = f"/challenges/{two.b}/flag"
     two.cora.person.refused("POST", path, 422, "flag_incorrect", json={"flag": two.north.flag})
-    assert two.cora.challenge(2)["state"] == "active"
+    state = two.cora.challenge(2)["state"]
+    assert state == "active"
     scored = f"team_id = '{two.south.id}' and challenge_id = '{two.b}'"
     assert two.look(f"select count(*) from score_entry where {scored}") == "0"
 
@@ -622,8 +627,11 @@ def test_a_flag_solves_b_and_the_announcement_names_nobody(two: World) -> None:
         "display name": anna["display_name"],
     }
     for path in ("/challenges", f"/challenges/{two.b}", "/event"):
-        assert named_in(two.ben.person.api("GET", path), names) == [], path
-    assert two.ben.challenge(2)["state"] == "solved"
+        read = two.ben.person.api("GET", path)
+        named = named_in(read, names)
+        assert named == [], path
+    state = two.ben.challenge(2)["state"]
+    assert state == "solved"
 
 
 def test_north_is_out_of_b_and_souths_open_session_goes_on(two: World) -> None:
@@ -643,7 +651,8 @@ def test_north_is_out_of_b_and_souths_open_session_goes_on(two: World) -> None:
 
     assert two.held["cora"].says("cora plays on") == "cora plays on"
     assert two.cora.log_in() == two.south.handles["cora"]
-    assert two.cora.person.api("GET", "/event")["run"]["status"] == "running"
+    status = two.cora.person.api("GET", "/event")["run"]["status"]
+    assert status == "running"
 
 
 def test_the_last_solve_ends_the_run_and_nothing_is_left(two: World, tell: Tell) -> None:

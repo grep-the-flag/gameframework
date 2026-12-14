@@ -23,6 +23,7 @@ import subprocess
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from ..harness import Stack, docker, remove_instances, sql
 from .look import objects
@@ -36,7 +37,7 @@ ASKING_SECONDS = 30
 # A private key, whole or one line of it, and a flag (SDK contract §5.2: 32 characters of base32).
 SECRETS = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
-    r"|(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[A-Z])[A-Za-z0-9+/]{60,}={0,2}"
+    r"|(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[A-Z])[A-Za-z0-9+/]{40,}={0,2}"
     r"|(?<![A-Z2-7])[A-Z2-7]{32}(?![A-Z2-7])",
     re.DOTALL,
 )
@@ -63,7 +64,7 @@ def last_words(stack: Stack, runs: set[str]) -> list[str]:
         said.append(f"--- the games: not known, {error}")
     for name, container in containers.items():
         try:
-            target = container or stack.container(name)
+            target = container or stack.container(name, timeout=ASKING_SECONDS)
             log = docker("logs", "--tail", LOG_LINES, target, timeout=30)
             said.append(f"--- {name}\n{SECRETS.sub('<removed>', log.stdout + log.stderr)}")
         except FAILED:
@@ -104,7 +105,7 @@ def _runs_named_by(stack: Stack, runs: set[str]) -> None:
 
 def _stop_the_worker(stack: Stack) -> str:
     try:
-        docker("stop", stack.container("worker"), timeout=ASKING_SECONDS)
+        docker("stop", stack.container("worker", timeout=ASKING_SECONDS), timeout=ASKING_SECONDS)
     except subprocess.CalledProcessError as error:
         return f"the worker was not stopped and may still deploy: {error.stderr}"
     except FAILED as error:
@@ -112,11 +113,23 @@ def _stop_the_worker(stack: Stack) -> str:
     return "the worker was stopped"
 
 
-def sweep(project: str | None, runs: set[str]) -> list[str]:
+@dataclass
+class Images:
+    """The images that were not here before the run, and whether they are to stay after it."""
+
+    brought: list[str]
+    kept: bool = False
+
+
+def sweep(project: str | None, runs: set[str], images: Images) -> list[str]:
     """What is left of these runs once the stack is down, removed with plain `docker`. Answers what
     it was, and what else is there and was left. `project` is the stack's, if it ever came up.
-    Beside a stack that is not confirmed down nothing is removed."""
+    Beside a stack that is not confirmed down nothing is removed, its images included."""
     down, how = _whether_it_is_down(project)
+    said = [how]
+    if not down:
+        images.kept = True
+        said += [f"image {r}: left as the stack is not confirmed down" for r in images.brought]
     try:
         ours = [found for found in objects() if found.run in runs]
         if down:
@@ -128,12 +141,11 @@ def sweep(project: str | None, runs: set[str]) -> list[str]:
                     docker("network", "rm", found.id, check=False)
         left = objects()
     except FAILED as error:
-        return [how, f"what is on the daemon is not known: {error}"]
-    said = [how]
+        return [*said, f"what is on the daemon is not known: {error}"]
     said += [
         f"{found.kind} {found.id} of {found.game}: removed with docker"
         for found in ours
-        if found not in left
+        if down and found not in left
     ]
     for found in left:
         whose = f"{found.kind} {found.id} of {found.game or 'no game'}"
@@ -162,15 +174,17 @@ def _whether_it_is_down(project: str | None) -> tuple[bool, str]:
 
 
 @contextmanager
-def images_as_they_were(references: list[str]) -> Generator[None]:
-    """Those that were not here before are taken away again, however it ends in between. Only where
-    the daemon has said so: an image it could not be asked about may have been here."""
-    absent = [reference for reference in references if _surely_absent(reference)]
+def images_as_they_were(references: list[str]) -> Generator[Images]:
+    """Those that were not here before are taken away again, however it ends in between, unless
+    they are marked to stay. Only where the daemon has said so: an image it could not be asked about
+    may have been here."""
+    images = Images([reference for reference in references if _surely_absent(reference)])
     try:
-        yield
+        yield images
     finally:
-        for reference in absent:
-            docker("image", "rm", reference, check=False)
+        if not images.kept:
+            for reference in images.brought:
+                docker("image", "rm", reference, check=False)
 
 
 def _surely_absent(reference: str) -> bool:

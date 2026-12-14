@@ -58,6 +58,7 @@ class Agent:
         self.calls: list[str] = []
         self.times: list[tuple[float, float]] = []
         self.now, self.takes = 1000.0, 0.0  # the clock, and what a call adds to it
+        self.turns: list[float] = []  # or what each call adds, one after the other
         self.answers = answers
         monkeypatch.setattr(harness.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(Stack, "command", self.command)
@@ -75,8 +76,9 @@ class Agent:
         instance = body["instance_id"]
         self.calls.append(instance)
         self.times.append((timeout, margin))
-        self.now += min(self.takes, timeout + margin)
-        if self.takes > timeout + margin:
+        takes = self.turns.pop(0) if self.turns else self.takes
+        self.now += min(takes, timeout + margin)
+        if takes > timeout + margin:
             raise subprocess.TimeoutExpired("curl", timeout + margin)
         script = self.answers[instance]
         return script.pop(0) if len(script) > 1 else script[0]
@@ -168,3 +170,16 @@ def test_an_instance_that_stays_busy_is_asked_for_until_the_time_is_up_and_not_a
     agent.takes = 9
     assert remove_instances(stack(), ["a"], seconds=30) == {"a": "503 instance_busy"}
     assert len(agent.calls) == 3
+
+
+def test_a_last_removal_that_is_not_answered_is_not_followed_by_a_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one that began just before 150 s ends at 224.8: a pause behind it would pass 225."""
+    agent = Agent(monkeypatch, a=[GONE], b=[GONE], c=[GONE])
+    agent.turns, began = [74.9, 74.9, 1000.0], agent.now
+
+    unconfirmed = remove_instances(stack(), ["a", "b", "c"], seconds=150)
+
+    assert agent.now - began <= 225
+    assert unconfirmed == {"c": "no answer"}

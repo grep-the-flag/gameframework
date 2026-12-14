@@ -3,6 +3,7 @@ given, and the arguments of the function it failed in: none of that may be a key
 a run's output is read by more people than its games are. So the failures here are real ones, in a
 pytest of their own, and its report is what is looked at."""
 
+import ast
 import json
 import os
 import re
@@ -131,6 +132,27 @@ def test_no_failure_prints_a_key_or_a_flag(tmp_path: Path) -> None:
         block.split(" ", 1)[0] for block in blocks if any(part in block for part in (LINE, FLAG))
     ]
     assert told == []
+
+
+def test_no_assertion_of_the_play_through_reads_a_route_inside_itself() -> None:
+    """pytest shows what the calls in a failed assertion were given, and an answer of the framework
+    or a game is not for printing: it is read first, and what is compared is taken out of it."""
+    source = (REPO / "backend/tests/integration/test_playthrough.py").read_text()
+    reading = {"api", "challenge", "board", "move", "json", "ask_for_the_board"}
+
+    lines = sorted(
+        {
+            node.lineno
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Assert)
+            for inner in ast.walk(node.test)
+            if isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr in reading
+        }
+    )
+
+    assert lines == []
 
 
 def test_a_secret_goes_out_as_what_it_is() -> None:

@@ -215,7 +215,8 @@ def test_no_secret_reaches_a_log_line_or_the_job_error(make_world: MakeWorld) ->
     with kept_log() as lines:
         job = _teardown(world)
 
-    assert secrets and lines  # something was logged to look through
+    given, written = bool(secrets), bool(lines)  # something to look for, and lines to look in
+    assert (given, written) == (True, True)
     log = "\n".join(lines)
     in_the_log = [label for label, value in secrets.items() if logged(log, value)]
     in_the_job = [label for label, value in secrets.items() if logged(job.last_error or "", value)]

@@ -160,17 +160,17 @@ class Stack:
     client: str
     images: dict[str, str]
 
-    def compose(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return compose(*args, env=self.env, project=self.project, timeout=1800)
+    def compose(self, *args: str, timeout: float = 1800) -> subprocess.CompletedProcess[str]:
+        return compose(*args, env=self.env, project=self.project, timeout=timeout)
 
-    def services(self) -> dict[str, dict[str, Any]]:
+    def services(self, timeout: float = 1800) -> dict[str, dict[str, Any]]:
         """Every container of the project, running or not, by service."""
-        listed = self.compose("ps", "--all", "--format", "json").stdout
+        listed = self.compose("ps", "--all", "--format", "json", timeout=timeout).stdout
         rows = [json.loads(line) for line in listed.splitlines() if line.strip()]
         return {row["Service"]: row for row in rows}
 
-    def container(self, service: str) -> str:
-        return self.services()[service]["Name"]
+    def container(self, service: str, timeout: float = 1800) -> str:
+        return self.services(timeout)[service]["Name"]
 
     def inspect(self, container: str) -> dict[str, Any]:
         return json.loads(docker("inspect", container).stdout)[0]
@@ -1246,7 +1246,7 @@ def remove_instances(
             elif status == 0 or status >= 500:
                 again.append(instance_id)
         asked = again
-        if not asked or deadline is None:
+        if not asked or deadline is None or time.monotonic() >= deadline:
             return unconfirmed
         time.sleep(1)
 

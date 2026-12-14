@@ -2,6 +2,7 @@
 GitHub, the registry and the agent, are asked by the play-through."""
 
 import http.client
+import ssl
 import subprocess
 import urllib.error
 from email.message import Message
@@ -201,8 +202,15 @@ def test_github_is_asked_again_only_when_it_could_not_answer(
          "429 Too Many Requests\n", 3),
         ("ERROR: failed to copy: httpReadSeeker: unexpected EOF\n", 3),
         ('ERROR: template: :1: function "x" not defined\n', 1),
+        ("ERROR: failed to do request: Head \"https://ghcr.io/v2\": tls: failed to verify "
+         "certificate: x509: certificate signed by unknown authority\n", 1),
+        ("ERROR: failed to do request: dial tcp: connect: permission denied\n", 1),
+        ("ERROR: unexpected status from HEAD request to https://ghcr.io/v2: 503\n", 3),
     ],
-    ids=["no such tag", "no such game", "broken", "not there", "too often", "cut off", "our fault"],
+    ids=[
+        "no such tag", "no such game", "broken", "not there", "too often", "cut off", "our fault",
+        "bad certificate", "no permission", "broken, no reason",
+    ],
 )  # fmt: skip
 def test_the_registry_is_asked_again_only_when_it_could_not_answer(
     monkeypatch: pytest.MonkeyPatch, words: str, asked: int
@@ -318,3 +326,27 @@ def test_a_pull_whose_answer_broke_off_is_tried_again(monkeypatch: pytest.Monkey
 
 def test_a_game_knows_its_tag_and_its_reference() -> None:
     assert (GAME.tag, GAME.reference) == ("v1.2.3", REFERENCE)
+
+
+@pytest.mark.parametrize(
+    ("reason", "asked"),
+    [
+        (ssl.SSLCertVerificationError(1, "certificate verify failed"), 1),
+        (PermissionError(13, "Permission denied"), 1),
+        (TimeoutError("timed out"), 3),
+    ],
+    ids=["a certificate that is none", "no permission", "no answer"],
+)
+def test_why_github_was_not_reached_decides_whether_it_is_asked_again(
+    monkeypatch: pytest.MonkeyPatch, reason: OSError, asked: int
+) -> None:
+    asks: list[int] = []
+
+    def urlopen(url: str, timeout: float) -> Any:
+        asks.append(1)
+        raise urllib.error.URLError(reason)
+
+    monkeypatch.setattr(released.urllib.request, "urlopen", urlopen)
+    with pytest.raises(AssertionError):
+        manifest_at_the_tag(GAME)
+    assert len(asks) == asked

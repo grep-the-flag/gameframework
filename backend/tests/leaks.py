@@ -6,9 +6,13 @@ found: JSON writes its line breaks as `\\n`. So every text of the document is lo
 
 import hashlib
 import logging
+import re
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from typing import Any, cast
+
+# A name the framework or a manifest gives: no key and no flag looks like it.
+_FIELD = re.compile(r"[a-z0-9_]{1,40}")
 
 
 def holds(document: object, secret: str) -> bool:
@@ -36,12 +40,16 @@ def logged(log: str, secret: str) -> bool:
 
 
 def closed(document: object) -> object:
-    """The document with every text in it replaced by a mark of it, names of members kept. Compared
-    with another closed document it differs where the first did, and prints no text."""
+    """The document with every text in it replaced by a mark of it, names of members kept where they
+    are names of fields. Compared with another closed document it differs where the first did, and
+    prints no text."""
     if isinstance(document, str):
-        return f"<{hashlib.sha256(document.encode()).hexdigest()[:8]}>"
+        return f"<{hashlib.sha256(document.encode()).hexdigest()}>"
     if isinstance(document, dict):
-        return {name: closed(value) for name, value in cast(dict[str, Any], document).items()}
+        return {
+            name if _FIELD.fullmatch(name) else str(closed(name)): closed(value)
+            for name, value in cast(dict[str, Any], document).items()
+        }
     if isinstance(document, list):
         return [closed(item) for item in cast(list[Any], document)]
     return document

@@ -2,8 +2,11 @@
 what becomes of an instance the agent is still busy with. Without Docker: the agent's answers are
 scripted, and what is looked at is what the harness makes of them."""
 
+import fnmatch
 import json
+import socket
 import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -183,3 +186,91 @@ def test_a_last_removal_that_is_not_answered_is_not_followed_by_a_pause(
 
     assert agent.now - began <= 225
     assert unconfirmed == {"c": "no answer"}
+
+
+# ---------------------------------------------------------------- the fixtures' images
+
+
+def test_a_push_that_fails_leaves_nothing_of_this_stacks_images_and_all_of_anothers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second fixture's push is cut off: what the first left and what the second had built go,
+    without anybody having written them down."""
+    mine, other = f"{harness.REGISTRY}/p", f"{harness.REGISTRY}/another/pair-web-main"
+    held = {(other, "fixture", "<none>"), (other, "<none>", "sha256:" + "a" * 64)}
+    before = set(held)
+
+    def docker(
+        *args: str, check: bool = True, timeout: float = 600
+    ) -> subprocess.CompletedProcess[str]:
+        out = ""
+        if args[0] == "build":
+            held.add((args[3].removesuffix(":fixture"), "fixture", "<none>"))
+        elif args[0] == "push" and "companion" in args[2]:
+            raise subprocess.CalledProcessError(1, args)
+        elif args[:2] == ("image", "ls"):
+            wanted = args[4].removeprefix("reference=")
+            found = [image for image in held if fnmatch.fnmatch(image[0], wanted)]
+            out = "\n".join(" ".join(image) for image in found)
+        elif args[:2] == ("image", "rm"):
+            held.difference_update(
+                {(r, t, d) for r, t, d in held if args[2] in (f"{r}:{t}", f"{r}@{d}")}
+            )
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(harness, "docker", docker)
+    monkeypatch.setattr(harness, "wait_for_registry", lambda: None)
+    monkeypatch.setattr(harness, "registry_digest", lambda name, tag: "sha256:" + "b" * 64)  # pyright: ignore
+    with pytest.raises(subprocess.CalledProcessError):
+        harness._fixture_images("p", "p-registry")  # pyright: ignore[reportPrivateUsage]
+    held.add((f"{mine}/pair-web-main", "<none>", "sha256:" + "b" * 64))  # and one was preloaded
+    assert held > before
+
+    harness.forget_images("p")
+
+    assert held == before
+
+
+# ---------------------------------------------------------------- the port scan
+
+# Stands in front of the scanner's program: a few ports instead of all, and the first `swallowed`
+# tries at one of them get no answer, as when a packet is lost. Every try at it is told.
+LOSSY = """\
+import asyncio, sys
+
+PORT, SWALLOWED = int(sys.argv.pop()), int(sys.argv.pop())
+_open, _tries = asyncio.open_connection, 0
+
+
+async def open_connection(host, port):
+    global _tries
+    if port == PORT:
+        _tries += 1
+        print("try", file=sys.stderr, flush=True)
+        if _tries <= SWALLOWED:
+            await asyncio.sleep(60)
+    return await _open(host, port)
+
+
+asyncio.open_connection = open_connection
+"""
+
+
+@pytest.mark.parametrize(
+    ("swallowed", "found", "tries"),
+    [(0, True, 1), (1, True, 2), (9, False, 2)],
+    ids=["answers at once", "first try lost", "never answers"],
+)
+def test_a_port_that_does_not_answer_is_asked_once_more(
+    swallowed: int, found: bool, tries: int
+) -> None:
+    """One lost packet is not a shut port: it would hide one that must not be open."""
+    with socket.create_server(("127.0.0.1", 0)) as listening:
+        port = listening.getsockname()[1]
+        program = harness.SCAN.replace("range(1, 65536)", f"range({port - 1}, {port + 1})")
+        done = subprocess.run(
+            [sys.executable, "-c", LOSSY + program, '["127.0.0.1"]', str(swallowed), str(port)],
+            capture_output=True, text=True, check=True, timeout=60,
+        )  # fmt: skip
+    assert json.loads(done.stdout) == ([["127.0.0.1", port]] if found else [])
+    assert done.stderr.split() == ["try"] * tries

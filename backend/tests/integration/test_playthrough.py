@@ -47,9 +47,9 @@ from .h7.released import (
     pull,
     with_digest,
 )
+from .h7.seat import players_machine
 from .h7.secret import Secret
 from .harness import (
-    EDGE_ADDRESS,
     REPO,
     Stack,
     docker,
@@ -57,14 +57,12 @@ from .harness import (
     player_network,
     production_stack,
     sql,
-    ssh_client,
 )
 
 pytestmark = pytest.mark.playthrough
 
 DEMO = REPO / "fixtures/events/demo-heist"
 GAMES = pinned(DEMO / "minigames")
-PLAYERS_MACHINE = REPO / "backend/tests/integration/h7"
 FIRST_PASSWORD = "handed-over-by-the-admin"
 OWN_PASSWORD = "chosen-by-supervisor"
 PUZZLE, BOX = "slide-puzzle", "writable-cron-job"
@@ -125,17 +123,8 @@ def stack(end: End, tell: Tell) -> Iterator[Stack]:
 @pytest.fixture(scope="module")
 def machine(stack: Stack) -> Iterator[Machine]:
     """The players' machine, on the players' network."""
-    image = name = f"{stack.project}-h7"
-    docker("build", "--quiet", "--tag", image, str(PLAYERS_MACHINE))
-    try:
-        with player_network(stack) as players:
-            hosts = {REQUIRED["GF_PLAYER_TCP_HOST"]: EDGE_ADDRESS}
-            with ssh_client(name, players.network, image, hosts):
-                there = ("docker", "exec", "--interactive", name)
-                browser = ("python", "-u", "/machine.py", REQUIRED["GF_EVENT_DOMAIN"], EDGE_ADDRESS)
-                yield Machine(there, (*there, *browser), "/home", REQUIRED["GF_FRONTEND_ORIGIN"])
-    finally:
-        docker("image", "rm", "--force", image, check=False)
+    with player_network(stack) as players, players_machine(stack, players) as there:
+        yield there
 
 
 @pytest.fixture(scope="module")

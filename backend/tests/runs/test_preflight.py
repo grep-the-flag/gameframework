@@ -784,14 +784,12 @@ def test_config_hash_stales_on_pin_identity_change(client: TestClient, db_sessio
 # ---------------------------------------------------------------------------
 
 
-def test_failing_preflight_after_a_pass_leaves_the_recorded_pass_and_hash_stale(
+def test_a_failing_preflight_after_a_pass_clears_the_pass_and_leaves_the_hash(
     client: TestClient, db_session: Session
 ) -> None:
-    """`preflight_passed_at` is written by the last SUCCESSFUL preflight and
-    by nothing else (data-model.md §3.9): a later preflight that fails for
-    an unrelated reason must not clear it. What refuses `start` in that
-    state is the stale hash, not a cleared timestamp — each mechanism
-    tested alone would let a bug in their interaction through.
+    """`preflight_passed_at` is set by a successful preflight and cleared by
+    a failing one (data-model.md §3.9). The hash is the last successful
+    one's and stays: without the timestamp it opens nothing.
     """
     _login_as_admin(client, db_session)
     _install_minigame(db_session, minigame_id="mini-2a")
@@ -804,9 +802,8 @@ def test_failing_preflight_after_a_pass_leaves_the_recorded_pass_and_hash_stale(
     assert first.json()["passed"] is True, first.json()["errors"]
 
     db_session.refresh(run_row)
-    passed_at_after_first = run_row.preflight_passed_at
     hash_after_first = run_row.preflight_config_hash
-    assert passed_at_after_first is not None
+    assert run_row.preflight_passed_at is not None
     assert hash_after_first is not None
 
     ghost = make_user(db_session, username="ghost-2a")
@@ -818,12 +815,8 @@ def test_failing_preflight_after_a_pass_leaves_the_recorded_pass_and_hash_stale(
     assert any("ghost-2a" in error for error in second.json()["errors"])
 
     db_session.refresh(run_row)
-    assert run_row.preflight_passed_at == passed_at_after_first
+    assert run_row.preflight_passed_at is None
     assert run_row.preflight_config_hash == hash_after_first
-
-    settings = get_settings()
-    current_hash = compute_config_hash(db_session, run_row, settings)
-    assert current_hash != run_row.preflight_config_hash
 
 
 # ---------------------------------------------------------------------------

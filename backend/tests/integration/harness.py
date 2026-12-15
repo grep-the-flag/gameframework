@@ -126,17 +126,33 @@ def registry_digest(name: str, tag: str) -> str:
         return response.headers["Docker-Content-Digest"]
 
 
-def pushed(name: str, context: Path) -> str:
-    """Build a fixture, push it to the registry, and leave the daemon holding nothing of it under
-    the registry's name: neither the tag it was pushed from nor a digest an earlier run pulled.
-    Returns the digest-pinned reference a deploy names."""
-    repository = f"{REGISTRY}/{name}"
+def pushed(project: str, name: str, context: Path) -> str:
+    """Build a fixture, push it to the registry, and leave the daemon holding nothing of it.
+    Returns the digest-pinned reference a deploy names.
+
+    It lives under the stack's own name, which no run before this one had: whatever the daemon holds
+    there is this run's, and `forget_images` takes it when the stack goes."""
+    repository = f"{REGISTRY}/{project}/{name}"
     docker("build", "--quiet", "--tag", f"{repository}:fixture", str(context))
     docker("push", "--quiet", f"{repository}:fixture")
-    reference = f"{repository}@{registry_digest(name, 'fixture')}"
-    docker("image", "rm", f"{repository}:fixture")
-    docker("image", "rm", reference, check=False)
+    reference = f"{repository}@{registry_digest(f'{project}/{name}', 'fixture')}"
+    forget_images(project, name)
     return reference
+
+
+def forget_images(project: str, name: str = "*") -> None:
+    """Every image the daemon holds under a stack's own name, or one fixture's, by every tag and
+    digest it has there. Asked of the daemon and not remembered: a build or a push that was cut
+    short left something that nobody wrote down."""
+    listed = docker(
+        "image", "ls", "--digests", "--filter", f"reference={REGISTRY}/{project}/{name}",
+        "--format", "{{.Repository}} {{.Tag}} {{.Digest}}", check=False,
+    ).stdout  # fmt: skip
+    for repository, tag, digest in (line.split() for line in listed.splitlines()):
+        if tag != "<none>":
+            docker("image", "rm", f"{repository}:{tag}", check=False)
+        if digest != "<none>":
+            docker("image", "rm", f"{repository}@{digest}", check=False)
 
 
 def wait_for_registry() -> None:
@@ -194,7 +210,7 @@ class Stack:
         return int(status), json.loads(text)
 
 
-def _fixture_images(registry: str) -> dict[str, str]:
+def _fixture_images(project: str, registry: str) -> dict[str, str]:
     """The suites' minigame images, built and pushed to a registry of that name."""
     ensure_present(REGISTRY_IMAGE)
     docker(
@@ -202,10 +218,11 @@ def _fixture_images(registry: str) -> dict[str, str]:
         REGISTRY_IMAGE,
     )  # fmt: skip
     wait_for_registry()
-    images = {role: pushed(f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()}
-    images[STREAMING_WEB] = pushed(STREAMING_WEB, FIXTURES / STREAMING_WEB)
-    images[LIFECYCLE_WEB] = pushed(LIFECYCLE_WEB, FIXTURES / LIFECYCLE_WEB)
-    images[CALLBACK_WEB] = pushed(CALLBACK_WEB, FIXTURES / CALLBACK_WEB)
+    images = {
+        role: pushed(project, f"pair-web-{role}", FIXTURES / at) for role, at in PAIR_WEB.items()
+    }
+    for name in (STREAMING_WEB, LIFECYCLE_WEB, CALLBACK_WEB):
+        images[name] = pushed(project, name, FIXTURES / name)
     return images
 
 
@@ -226,7 +243,7 @@ def production_stack(*, fixtures: bool = True) -> Generator[Stack]:
     try:
         ensure_present(PYTHON_IMAGE)
         if fixtures:
-            images.update(_fixture_images(registry))
+            images.update(_fixture_images(project, registry))
         # Not checked: a stack that does not come up whole is what the ledger test asserts, and
         # the outcome is kept for its message.
         up = compose(
@@ -245,9 +262,8 @@ def production_stack(*, fixtures: bool = True) -> Generator[Stack]:
             env=env, files=(COMPOSE_FILE,), project=project, check=False, timeout=600,
         )  # fmt: skip
         docker("rm", "--force", "--volumes", registry, check=False)
-        # What the agent's preload pulled, so that nothing of a run stays on the daemon.
-        for reference in images.values():
-            docker("image", "rm", reference, check=False)
+        # What was built and what the agent's preload pulled, so that nothing of a run stays.
+        forget_images(project)
 
 
 def pair_web_body(images: dict[str, str]) -> dict[str, Any]:
@@ -286,19 +302,30 @@ import asyncio, json, sys
 TARGETS = [(host, port) for host in json.loads(sys.argv[1]) for port in range(1, 65536)]
 
 
-async def worker(queue, found):
+async def worker(queue, found, unanswered):
     for host, port in queue:
         try:
             _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 1.0)
-        except (OSError, asyncio.TimeoutError):
+        except (TimeoutError, asyncio.TimeoutError):
+            unanswered.append((host, port))
+            continue
+        except OSError:
             continue
         writer.close()
         found.append([host, port])
 
 
+async def pass_over(targets, found):
+    queue, unanswered = iter(targets), []
+    await asyncio.gather(*(worker(queue, found, unanswered) for _ in range(1024)))
+    return unanswered
+
+
 async def main():
-    found, queue = [], iter(TARGETS)
-    await asyncio.gather(*(worker(queue, found) for _ in range(1024)))
+    found = []
+    # A first packet lost among so many is sent again after a second, which is when a try gives up:
+    # what stayed unanswered is asked once more. A port that refused has answered.
+    await pass_over(await pass_over(TARGETS, found), found)
     print(json.dumps(sorted(found)))
 
 
@@ -471,11 +498,13 @@ with Session(get_engine()) as db:
 """
 
 
-def in_backend(stack: Stack, script: str, *args: str) -> str:
-    """Run `script` with the backend image's Python inside the stack's backend container."""
+def in_backend(stack: Stack, script: str, *args: str, timeout: float = 120) -> str:
+    """Run `script` with the backend image's Python inside the stack's backend container. `timeout`
+    bounds each of the two calls it takes: finding the container, and running the script."""
+    backend = stack.container("backend", timeout=timeout)
     done = subprocess.run(
-        ["docker", "exec", "--interactive", stack.container("backend"), "python", "-", *args],
-        input=script, capture_output=True, text=True, check=False, timeout=120,
+        ["docker", "exec", "--interactive", backend, "python", "-", *args],
+        input=script, capture_output=True, text=True, check=False, timeout=timeout,
     )  # fmt: skip
     assert done.returncode == 0, f"the script failed ({done.returncode}):\n{done.stderr[-4000:]}"
     return done.stdout
@@ -993,6 +1022,7 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
     assert preflight["passed"], preflight["errors"]
     print(json.dumps({
         "run_id": run["id"], "username": username, "password": PASSWORD, "players": players,
+        "warnings": preflight["warnings"],
     }))
 """
 
@@ -1019,6 +1049,28 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
         f"/runs/{config['run_id']}/transition", json={"action": config.get("action", "start")}
     )
     print(json.dumps({"status": answer.status_code, "body": answer.json()}))
+"""
+
+
+# Run inside the backend container as `python - <config>`: the player logs in through the real
+# route, and the session cookie is printed — to the harness, never to a log.
+LOGIN = """\
+import json, sys
+
+from fastapi.testclient import TestClient
+
+from gameframework.main import app
+
+config = json.loads(sys.argv[1])
+with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as client:
+    token = client.get("/api/v1/auth/csrf").json()["csrf_token"]
+    login = client.post(
+        "/api/v1/auth/login", headers={"X-CSRF-Token": token},
+        json={"username": config["username"], "password": config["password"]},
+    )
+    assert login.status_code == 200, login.text
+    cookie = next(c.value for c in client.cookies.jar if c.name == "__Secure-gf_session")
+    print(json.dumps({"cookie": cookie}))
 """
 
 
@@ -1143,17 +1195,19 @@ def prepare_run(
     stack: Stack, games: list[dict[str, Any]], teams: list[str] | None = None
 ) -> dict[str, Any]:
     """A published definition of `games`, a run of it with one team — or the teams `teams` names,
-    each of one player — and a passed preflight."""
+    each of one player — and a passed preflight, with what it warned of."""
     config = json.dumps(
         {"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "games": games, "teams": teams or ["team"]}
     )
     return json.loads(in_backend(stack, SETUP_RUN, config))
 
 
-def transition_through_route(stack: Stack, prepared: dict[str, Any], action: str) -> dict[str, Any]:
+def transition_through_route(
+    stack: Stack, prepared: dict[str, Any], action: str, timeout: float = 120
+) -> dict[str, Any]:
     """`POST /runs/{id}/transition` `action` through the real route: the status and the body."""
     config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "action": action, **prepared})
-    return json.loads(in_backend(stack, START_RUN, config))
+    return json.loads(in_backend(stack, START_RUN, config, timeout=timeout))
 
 
 def start_through_route(stack: Stack, prepared: dict[str, Any]) -> dict[str, Any]:

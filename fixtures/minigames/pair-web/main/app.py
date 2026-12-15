@@ -8,6 +8,10 @@ credential; status answers `ready` only for a team whose marker the companion st
 as a recreated main container (SDK contract §4.1); teardown removes the marker. Both credentials are the
 files the agent writes (orchestrator agent contract §4), never an environment variable. The
 companion is reached under the alias `companion`, the manifest default.
+
+`/whoami` answers the team in `X-Team-Id` and the address the request came from. It believes the
+header although it comes over the game network and not from the proxy: this game declares no
+`tcp_ports`, so no player runs anything in the companion that relays it (SDK contract §4.1).
 """
 
 import hmac
@@ -54,6 +58,9 @@ class Main(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path == "/internal/health":
             return self.reply(200, {"status": "ok"})
+        if url.path == "/whoami":
+            team = self.headers.get("X-Team-Id")
+            return self.reply(200, {"team": team, "source": self.client_address[0]})
         if url.path != "/internal/status":
             return self.reply(404, None)
         if not self.authorized():

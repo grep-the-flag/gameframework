@@ -25,6 +25,7 @@ from gameframework.db.models.runs import EventParticipation, EventRun, ExportSta
 from gameframework.db.models.runtime import MinigameInstance, MinigamePort
 from gameframework.services import jobs
 from gameframework.services.audit import write_audit
+from gameframework.services.invariants import lock_run
 from gameframework.services.preflight import RunNotCreatedError, compute_config_hash
 
 # ADR-0019's maximum retention window: 30 days past the grace deadline,
@@ -220,7 +221,11 @@ def start_run(db: Session, run: EventRun, settings: Settings, actor_user_id: UUI
     job's own outcome under the runner's lease fence, so a run is never `running` behind a job
     that says otherwise. The caller flushes, so a constraint violation surfaces where it can be
     handled.
+
+    The run's row is locked first and read anew, so the pass it checks is the last preflight's and
+    stays so until the commit (data-model.md §6, "The last preflight decides the start").
     """
+    run = lock_run(db, run.id)
     check_start_preconditions(db, run, settings)
 
     teams = db.execute(select(Team).where(Team.event_run_id == run.id)).scalars().all()

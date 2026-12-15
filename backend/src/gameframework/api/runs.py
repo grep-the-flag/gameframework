@@ -82,6 +82,7 @@ class StartedRunOut(RunOut):
 class PreflightResponse(BaseModel):
     passed: bool
     errors: list[str]
+    warnings: list[str]
 
 
 def _run_out(run: EventRun) -> RunOut:
@@ -131,16 +132,18 @@ def preflight_route(
     orchestrator: Orchestrator = Depends(get_orchestrator),
 ) -> PreflightResponse:
     """api-surface.md §2.6: the run-scoped half of Phase 0 — `created`-
-    only, repeatable. Reports `{"passed", "errors"}` at `200` regardless of
+    only, repeatable, and the last one counts: a failure clears an earlier
+    pass. Reports `{"passed", "errors", "warnings"}` at `200` regardless of
     outcome, mirroring `POST /event-definitions/{id}/dry-run`'s own
-    report-don't-refuse shape for a static-check result; only a run-status
-    mismatch (not `created`) is a `409` before any check runs."""
+    report-don't-refuse shape for a static-check result; a warning fails
+    nothing. Only a run-status mismatch (not `created`) is a `409`, before
+    any check runs."""
     run = _get_run(db, run_id)
     try:
         result = run_preflight(db, run, settings, orchestrator)
     except RunNotCreatedError as exc:
         raise ProblemError(409, "invalid_status_transition") from exc
-    return PreflightResponse(passed=result.passed, errors=result.errors)
+    return PreflightResponse(passed=result.passed, errors=result.errors, warnings=result.warnings)
 
 
 class TransitionRequest(BaseModel):

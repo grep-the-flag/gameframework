@@ -133,6 +133,15 @@ updates:
       prefix: chore
       include: scope
     groups:
+      # The coverage provider peers on the exact vitest version, so the two only move together.
+      vitest:
+        patterns:
+          - "vitest"
+          - "@vitest/*"
+        update-types:
+          - major
+          - minor
+          - patch
       npm-minor-patch:
         patterns:
           - "*"

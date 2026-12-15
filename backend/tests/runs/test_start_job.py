@@ -1380,11 +1380,12 @@ class TestBesideAnotherSession:
         scenario = _scenario(client, db_session, env, Game("mini-web"))
         looks = Preflight(db_session, scenario, env.settings, fails=True)
         ends: list[Future[None]] = []
+        answers: list[Future[bool]] = []
 
         def look_and_wait(url: str) -> None:
             ends.append(others.submit(looks.run))
-            looks.asks.wait(WAIT_SECONDS)
-            others.submit(looks.answer_once_somebody_waits)
+            assert looks.asks.wait(WAIT_SECONDS)
+            answers.append(others.submit(looks.answer_once_somebody_waits))
 
         env.probe.on_call = look_and_wait
 
@@ -1398,6 +1399,7 @@ class TestBesideAnotherSession:
         assert "is not current" in (job.last_error or "")
         assert env.held() == []
         _assert_instances_reset(db_session, scenario)
+        assert answers[0].result(WAIT_SECONDS), "step 3 was never seen waiting for the preflight"
 
     def test_a_preflight_that_comes_after_the_transition_writes_nothing(
         self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor,
@@ -1409,6 +1411,7 @@ class TestBesideAnotherSession:
         looks = Preflight(db_session, scenario, env.settings, fails=True)
         looks.may_answer.set()
         ends: list[Future[None]] = []
+        waited: list[bool] = []
         real = start_job.start_run
 
         def start_and_be_waited_for(
@@ -1417,7 +1420,7 @@ class TestBesideAnotherSession:
             real(db, run, settings, actor)
             db.flush()
             ends.append(others.submit(looks.run))
-            await_waiting(db, backend_of(db))
+            waited.append(await_waiting(db, backend_of(db)))
 
         monkeypatch.setattr(start_job, "start_run", start_and_be_waited_for)
 
@@ -1429,6 +1432,7 @@ class TestBesideAnotherSession:
         assert job.state is JobState.succeeded
         assert scenario.run.status is RunStatus.running
         assert scenario.run.preflight_passed_at == passed_at is not None
+        assert waited == [True], "the preflight was never seen waiting for the transition"
 
     def test_of_two_preflights_the_last_to_look_is_the_last_to_write(
         self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor
@@ -1443,6 +1447,7 @@ class TestBesideAnotherSession:
         assert first.asks.wait(WAIT_SECONDS)
         fails = others.submit(second.run)
         eventually(lambda: fails.done() or is_waited_for(db_session, first.backend))
+        waited = is_waited_for(db_session, first.backend)
         first.may_answer.set()
         passes.result(WAIT_SECONDS)
         fails.result(WAIT_SECONDS)
@@ -1451,6 +1456,7 @@ class TestBesideAnotherSession:
         assert isinstance(second.outcome, PreflightResult) and not second.outcome.passed
         db_session.refresh(scenario.run)
         assert scenario.run.preflight_passed_at is None
+        assert waited, "the second preflight was never seen waiting for the first"
 
     def test_step_3_holds_no_instance_while_it_waits_for_the_run(
         self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor
@@ -1468,7 +1474,7 @@ class TestBesideAnotherSession:
                 db.execute(text("set lock_timeout = '500ms'"))
                 db.execute(select(EventRun.id).where(EventRun.id == run).with_for_update())
                 holds.set()
-                await_waiting(db, backend_of(db))
+                assert await_waiting(db, backend_of(db)), "step 3 was never seen waiting"
                 db.execute(
                     update(MinigameInstance)
                     .where(MinigameInstance.id == instance)
@@ -1528,14 +1534,16 @@ class TestBesideAnotherSession:
 
 
 # How long one waits for the other, and how long is looked for somebody who waits: shorter, so that
-# where nobody does the test goes on and fails on what came of it.
+# where nobody does the test goes on, and fails first on what came of it.
 WAIT_SECONDS, LOOK_SECONDS = 10.0, 3.0
 
 
-def eventually(done: Callable[[], bool]) -> None:
+def eventually(done: Callable[[], bool]) -> bool:
+    """Whether it came to that within the time."""
     deadline = time.monotonic() + LOOK_SECONDS
-    while not done() and time.monotonic() < deadline:
+    while not (came := done()) and time.monotonic() < deadline:
         time.sleep(0.01)
+    return came
 
 
 def backend_of(db: Session) -> int:
@@ -1550,10 +1558,10 @@ def is_waited_for(db: Session, backend: int) -> bool:
         return asks.execute(waits, {"held": backend}).scalar_one() > 0
 
 
-def await_waiting(db: Session, backend: int) -> None:
-    """Until somebody does. Where nobody ever does it goes on all the same: what came of it is
-    what the test looks at."""
-    eventually(lambda: is_waited_for(db, backend))
+def await_waiting(db: Session, backend: int) -> bool:
+    """Until somebody does, and whether anybody did. Where nobody ever does it goes on all the
+    same: the test looks at what came of it first, and then fails for this."""
+    return eventually(lambda: is_waited_for(db, backend))
 
 
 class Preflight:
@@ -1574,9 +1582,10 @@ class Preflight:
         self.asks.set()
         assert self.may_answer.wait(WAIT_SECONDS)
 
-    def answer_once_somebody_waits(self) -> None:
-        await_waiting(self._db, self.backend)
+    def answer_once_somebody_waits(self) -> bool:
+        waited = await_waiting(self._db, self.backend)
         self.may_answer.set()
+        return waited
 
     def run(self) -> None:
         with Session(self._db.get_bind()) as db:

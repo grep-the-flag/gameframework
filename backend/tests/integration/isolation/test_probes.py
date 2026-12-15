@@ -1,7 +1,6 @@
 """The probes against ends on this computer: each class of an answer from a socket that gives it,
 the observer against questions written out by hand, and how often anything is sent outside."""
 
-import asyncio
 import contextlib
 import errno
 import os
@@ -9,6 +8,7 @@ import socket
 import struct
 import threading
 import time
+from asyncio.selector_events import BaseSelectorEventLoop
 from collections.abc import Callable, Generator
 from pathlib import Path
 
@@ -93,7 +93,7 @@ def test_a_reset_that_is_already_there_when_the_connecting_is_looked_at_was_acce
     async def reset(*_: object) -> None:
         raise OSError(error, os.strerror(error))  # the subclass the number stands for
 
-    monkeypatch.setattr(asyncio.selector_events.BaseSelectorEventLoop, "sock_connect", reset)
+    monkeypatch.setattr(BaseSelectorEventLoop, "sock_connect", reset)
 
     assert probes.connect([[LOCAL, 9]]) == [["closed", None]]
 

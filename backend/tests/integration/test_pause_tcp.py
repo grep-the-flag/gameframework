@@ -48,7 +48,7 @@ from .harness import (
     transition_through_route,
 )
 from .isolation import compose
-from .isolation.ending import end_run
+from .isolation.ending import ends_run
 from .isolation.games import HOSTILE, hostile_pair
 from .isolation.severance import (
     Measured,
@@ -57,10 +57,11 @@ from .isolation.severance import (
     is_refused,
     measure,
     sshd_answers,
+    taken_up,
     transition_on_word,
 )
 from .isolation.topology import PROXY, WORKER
-from .isolation.world import World, no_entrypoints, until
+from .isolation.world import World, ends_with, no_entrypoints, until
 from .test_provisioning_lifecycle import ENQUEUE, LIFECYCLE_CALL
 from .test_proxy_hygiene import body, request
 from .test_ssh_game import FIXTURE, GAME, SSH_PORT, ssh_manifest
@@ -114,7 +115,7 @@ print(json.dumps({{
 
 
 @pytest.fixture(scope="module")
-def world(stack: Stack) -> Iterator[World]:
+def world(stack: Stack, request: pytest.FixtureRequest) -> Iterator[World]:
     assert objects() == [], "somebody else's instances are on this daemon"
     assert stack.up.returncode == 0, stack.up.stderr[-4000:]
     with ExitStack() as release:
@@ -129,7 +130,7 @@ def world(stack: Stack) -> Iterator[World]:
         release.callback(no_entrypoints, stack)
         player = release.enter_context(player_network(stack))
         prepared = prepare_run(stack, games, list(TEAMS))
-        release.callback(end_run, stack, prepared)
+        release.push(ends_run(stack, prepared, request.session))
         yield World(stack, player, games, prepared, TEAMS)
 
 
@@ -143,7 +144,7 @@ def people(world: World) -> Iterator[dict[Person, Connection]]:
             person = Person(machine, team)
             release.callback(person.leave)
             person.keep_key(
-                Secret(docker("exec", game, "cat", f"/run/ssh-game/svc-{team}.key").stdout)
+                Secret(compose.run_in(game, "cat", f"/run/ssh-game/svc-{team}.key").stdout)
             )
             found[person] = Connection(f"svc-{team}", REQUIRED["GF_PLAYER_TCP_HOST"], port)
         yield found
@@ -198,8 +199,8 @@ def test_a_players_shell_does_not_reach_the_management_token(
     game = world.containers[f"{SSH}/main"]
     token = stored_credentials(world.stack, world.run)[world.instance[SSH]]["management"]
     assert token
-    assert docker("exec", game, "cat", TOKEN_FILE).stdout.strip() == token, "control: the file"
-    as_root = docker("exec", game, "python", "-c", LIFECYCLE_CALL, "/internal/status", "GET")
+    assert compose.run_in(game, "cat", TOKEN_FILE).stdout.strip() == token, "control: the file"
+    as_root = compose.run_in(game, "python", "-c", LIFECYCLE_CALL, "/internal/status", "GET")
     assert as_root.stdout.strip() == "200", "control: with the token the game answers"
     person, to = next(iter(people.items()))
     shell = person.ssh(to, "/usr/local/bin/python -", A_PLAYERS_LOOK)
@@ -331,12 +332,15 @@ def test_a_stream_ends_with_its_teams_teardown_and_the_other_teams_goes_on(
         f"where team_id = '{team}' and state = 'active' returning challenge_id",
     ).splitlines()[0]
     payload = {"event_run_id": world.run, "team_id": team, "challenge_id": challenge}
-    in_backend(world.stack, ENQUEUE, "teardown", f"{WEB}:{team}", json.dumps(payload))
     job = f"select state from job where job_type = 'teardown' and payload->>'team_id' = '{team}'"
-    until(lambda: "succeeded" in sql(world.stack, job), "the teardown", TEARDOWN_SECONDS)
+
+    def torn_down() -> None:
+        in_backend(world.stack, ENQUEUE, "teardown", f"{WEB}:{team}", json.dumps(payload))
+        until(lambda: "succeeded" in sql(world.stack, job), "the teardown", TEARDOWN_SECONDS)
+
+    ends_with(ends, torn_down, TEARDOWN_SECONDS)
     so_far = len(stays.said)
     until(lambda: len(stays.said) > so_far + 8, "control: the other team's stream to go on", 10)
-    assert ends.said[-1] == "ended", ends.said[-3:]
     assert "ended" not in stays.said
 
 
@@ -369,16 +373,16 @@ def finished(
     stack, worker = world.stack, world.containers[WORKER]
     job = f"select state from job where job_type = 'finish' and business_key = '{world.run}'"
     with ExitStack() as release:
-        release.callback(docker, "start", worker, check=False)
-        docker("stop", worker)
+        release.callback(compose.start, worker, check=False)
+        compose.stop(worker)
         asking = release.enter_context(transition_on_word(stack, world.prepared, "finish"))
         sessions = release.enter_context(held(people))
         measured = measure(stack, asking, "finish", sessions, people, there(world))
         assert sql(stack, job) == "pending", "the job was done while the worker was stopped"
         began, events = time.monotonic(), Creations()
         release.callback(events.stop)
-        docker("start", worker)
-        until(lambda: sql(stack, job) != "pending", "the worker to take the job up", 60)
+        compose.start(worker)
+        until(lambda: taken_up(sql(stack, job)), "the worker to take the job up", 60)
         taken = time.monotonic()
         until(lambda: sql(stack, job) == "succeeded", "the finish job", FINISH_SECONDS)
         succeeded = time.monotonic() - taken

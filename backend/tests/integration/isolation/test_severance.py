@@ -2,11 +2,22 @@
 a transition is asked for is taken after everything that has to happen before."""
 
 import sys
+import threading
 import time
 
 import pytest
 
-from .severance import AGAIN, Measured, OnWord, Record, as_recorded, kind_of
+from . import severance
+from .severance import (
+    AGAIN,
+    Measured,
+    OnWord,
+    Record,
+    Watch,
+    as_recorded,
+    kind_of,
+    taken_up,
+)
 
 # A measurement: asked for at 100, the router surely gone at 110, watched until 170.
 T0, T1, OVER = 100.0, 110.0, 170.0
@@ -83,7 +94,8 @@ def test_where_every_session_went_on_the_record_stands() -> None:
 )
 def test_one_session_that_did_not_go_on_is_red_and_says_what_to_do(other: Record) -> None:
     with pytest.raises(AssertionError, match=AGAIN):
-        as_recorded(measured(WENT_ON, other))
+        # Whichever comes last does not stand for both.
+        as_recorded(measured(other, WENT_ON))
 
 
 @pytest.mark.parametrize(
@@ -104,6 +116,61 @@ def test_a_void_measurement_is_red_with_its_reason_and_is_no_answer(
     with pytest.raises(AssertionError, match=reason) as red:
         as_recorded(found)
     assert "void" in str(red.value) and AGAIN not in str(red.value)
+
+
+def test_every_record_of_every_repetition_is_in_its_report() -> None:
+    """Plan section 6: one that ended early and two that went on, all of them told."""
+    early = record(ended=105.0)
+    for found in (measured(early, WENT_ON), measured(WENT_ON, WENT_ON), measured(WENT_ON, WENT_ON)):
+        lines = [line for line in found.told().splitlines() if "anybody" in line]
+        assert len(lines) == len(found.records)
+    assert "ended with the router" in measured(early, WENT_ON).told()
+
+
+def test_a_watcher_that_breaks_makes_the_measurement_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unexpected error ends the thread. The answers before and after it would look complete."""
+    monkeypatch.setattr(severance, "BEAT_SECONDS", 0.01)
+    answers = iter([True, ValueError("no JSON")])
+
+    def there() -> bool:
+        answer = next(answers, True)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    watch = Watch([], there)
+    time.sleep(0.2)
+    with pytest.raises(AssertionError, match="the watcher of the measurement failed"):
+        watch.stop()
+
+
+def test_a_watcher_that_does_not_stop_makes_the_measurement_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(severance, "STOP_SECONDS", 0.1, raising=False)
+    release = threading.Event()
+
+    def there() -> bool:
+        release.wait(5)
+        return True
+
+    watch = Watch([], there)
+    try:
+        with pytest.raises(AssertionError, match="did not stop"):
+            watch.stop()
+    finally:
+        release.set()
+
+
+def test_the_removal_is_timed_from_the_job_seen_as_taken_up() -> None:
+    assert not taken_up("pending")
+    assert taken_up("leased")
+
+
+@pytest.mark.parametrize("state", ["succeeded", "dead"])
+def test_a_job_first_seen_past_being_taken_up_cannot_be_timed(state: str) -> None:
+    with pytest.raises(AssertionError, match="cannot be timed"):
+        taken_up(state)
 
 
 SLOW = """\

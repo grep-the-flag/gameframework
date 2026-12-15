@@ -29,6 +29,7 @@ from . import compose
 # meanwhile.
 WATCHED_SECONDS = 60.0
 BEAT_SECONDS = 5.0
+STOP_SECONDS = 60.0  # how long the watcher may take to stop
 LEAVING_SECONDS = 30.0
 
 WENT_ON, WITH_THE_ROUTER, LATER = "went on", "ended with the router", "ended later"
@@ -203,7 +204,7 @@ def held(people: dict[Person, Connection]) -> Generator[list[Session]]:
             session.close()
 
 
-class _Watch:
+class Watch:
     """Asks the talking sessions and the game, every few seconds, until it is stopped."""
 
     def __init__(self, sessions: list[Session], there: Callable[[], bool]) -> None:
@@ -211,15 +212,19 @@ class _Watch:
         self._there = there
         self._stop = threading.Event()
         self.answers: list[bool] = []
+        self._broke: Exception | None = None
         self._thread = threading.Thread(target=self._beat, daemon=True)
         self._thread.start()
 
     def _beat(self) -> None:
-        while not self._stop.is_set():
-            for session in self._sessions:
-                session.speak()
-            self._ask()
-            self._stop.wait(BEAT_SECONDS)
+        try:
+            while not self._stop.is_set():
+                for session in self._sessions:
+                    session.speak()
+                self._ask()
+                self._stop.wait(BEAT_SECONDS)
+        except Exception as error:
+            self._broke = error  # said by `stop`: nobody else would hear of it
 
     def _ask(self) -> None:
         try:
@@ -229,7 +234,10 @@ class _Watch:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=60)
+        self._thread.join(timeout=STOP_SECONDS)
+        assert not self._thread.is_alive(), "the watcher of the measurement did not stop"
+        if self._broke:
+            raise AssertionError("the watcher of the measurement failed") from self._broke
         self._ask()
 
 
@@ -251,14 +259,12 @@ class Measured:
     def game_was_there(self) -> bool:
         return bool(self.there) and all(self.there)
 
-    def kinds(self) -> dict[str, str]:
+    def kinds(self) -> list[str]:
+        """One class for each record, in the records' order."""
         if self.gone is None or self.over is None:
-            return {record.who: VOID for record in self.records}
+            return [VOID for _ in self.records]
         there = self.game_was_there()
-        return {
-            record.who: kind_of(record, self.asked, self.gone, self.over, there)
-            for record in self.records
-        }
+        return [kind_of(record, self.asked, self.gone, self.over, there) for record in self.records]
 
     def voided(self) -> list[str]:
         """Why this is no measurement, where it is none."""
@@ -289,14 +295,23 @@ class Measured:
             f"{len(self.refusals)} times, the port spoke as "
             f"{sorted({knock for _, _, knock in self.refusals})}",
         ]
-        for record in self.records:
+        for record, kind in zip(self.records, self.kinds(), strict=True):
             since = "-" if self.gone is None else self.after(record.last, self.gone)
             lines.append(
-                f"  {record.who:20} {self.kinds()[record.who]:22} last answer after t0 "
+                f"  {record.who:20} {kind:22} last answer after t0 "
                 f"{self.after(record.last)} s, after t1 {since} s; ended after t0 "
                 f"{self.after(record.ended)} s, unanswered after t0 {self.after(record.failed)} s"
             )
         return "\n".join(lines)
+
+
+def taken_up(state: str) -> bool:
+    """Whether the worker has just taken the finish job up. One first seen past that was taken up at
+    a moment nobody noted, and the removal cannot be timed from it."""
+    if state == "pending":
+        return False
+    assert state == "leased", f"the finish job was first seen {state}: the removal cannot be timed"
+    return True
 
 
 def as_recorded(found: Measured) -> None:
@@ -304,7 +319,8 @@ def as_recorded(found: Measured) -> None:
     neither for that nor against it."""
     voided = found.voided()
     assert not voided, f"void, and no answer either way: {voided}\n{found.told()}"
-    other = {who: kind for who, kind in found.kinds().items() if kind != WENT_ON}
+    pairs = zip(found.records, found.kinds(), strict=True)
+    other = [f"{record.who}: {kind}" for record, kind in pairs if kind != WENT_ON]
     assert not other, f"not every session went on: {other}; {AGAIN}\n{found.told()}"
 
 
@@ -317,7 +333,7 @@ def transition_on_word(stack: Stack, prepared: dict[str, Any], action: str) -> O
     """The administrator, logged in, about to send this transition."""
     config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "action": action, **prepared})
     backend = stack.container("backend")
-    return OnWord(["docker", "exec", "--interactive", backend, "python", "-c", ASK, config])
+    return OnWord(compose.command_in(backend, "python", "-c", ASK, config))
 
 
 def refused(person: Person, to: Connection) -> tuple[str, int, str]:
@@ -344,7 +360,7 @@ def measure(
     people: dict[Person, Connection], there: Callable[[], bool],
 ) -> Measured:  # fmt: skip
     """One transition, with these sessions open across it. `asking` is ready to send it."""
-    watch = _Watch(sessions, there)
+    watch = Watch(sessions, there)
     try:
         asked, answer, answered = asking.go()
         found = Measured(transition, asked, answered, answer["status"])

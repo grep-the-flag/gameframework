@@ -13,6 +13,7 @@ clearing up behind it went well."""
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 from ...stack.compose_cli import REQUIRED
@@ -26,12 +27,28 @@ ORDER_SECONDS = 60
 POLL_SECONDS = 0.5
 
 
-def end_run(stack: Stack, prepared: dict[str, Any]) -> None:
+def ends_run(stack: Stack, prepared: dict[str, Any], session: Any) -> Callable[..., None]:
+    """The release of a run, for `ExitStack.push`, made when the run is. It knows whether something
+    has failed since: a test of this pytest `session`, or what was still being set up."""
+    before: int = session.testsfailed
+
+    def release(kind: type[BaseException] | None, *_: object) -> None:
+        end_run(stack, prepared, failed=kind is not None or session.testsfailed > before)
+
+    return release
+
+
+def end_run(stack: Stack, prepared: dict[str, Any], failed: bool = False) -> None:
+    """`failed`: a test of the run has failed. What the run's containers said is then collected
+    before anything is taken away, however well the end goes."""
     run: str = prepared["run_id"]
+    if failed:
+        print("\n".join(last_words(stack, {run})))
     problem = _ordinary_end(stack, prepared)
     if problem is None:
         return
-    print("\n".join(last_words(stack, {run})))
+    if not failed:
+        print("\n".join(last_words(stack, {run})))
     unconfirmed: dict[str, str] = {}
     said = [f"run {run}: {problem}", *clear(stack, {run}, unconfirmed)]
     said += _put_in_order(stack, prepared)
@@ -68,8 +85,17 @@ def _ordinary_end(stack: Stack, prepared: dict[str, Any]) -> str | None:
 
 def _put_in_order(stack: Stack, prepared: dict[str, Any]) -> list[str]:
     """The worker at work again, and the framework given the time to find the instances gone: the
-    finish job, or the sweep for a run that never started, clears the credentials it holds."""
+    finish job, or the sweep for a run that never started, clears the credentials it holds. All of
+    it within `ORDER_SECONDS` (Q14): each call gets what is left, and no more."""
     run: str = prepared["run_id"]
+    deadline = time.monotonic() + ORDER_SECONDS
+
+    def left() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError(f"the {ORDER_SECONDS} s to put the stack in order are over")
+        return seconds
+
     try:
         # As `prepare_run` does with a start an earlier test left: no worker shall resume it.
         sql(
@@ -77,49 +103,56 @@ def _put_in_order(stack: Stack, prepared: dict[str, Any]) -> list[str]:
             "update job set state = 'dead', lease_owner = null, lease_expires_at = null "
             f"where job_type = 'start' and business_key = '{run}' "
             "and state in ('pending', 'leased')",
+            timeout=left(),
         )
-        if _status(stack, run) in ("running", "paused"):
-            transition_through_route(stack, prepared, "finish")
+        if _status(stack, run, left()) in ("running", "paused"):
+            transition_through_route(stack, prepared, "finish", timeout=left())
         # Made anew and not started again: the networks it stood on when it was stopped are gone
         # with the instances, and Docker does not start a container that still names one.
-        stack.compose("up", "--detach", "--no-deps", "--no-build", "--force-recreate", "worker")
-        if _job(stack, "finish", run) == "dead":
+        stack.compose(
+            "up", "--detach", "--no-deps", "--no-build", "--force-recreate", "worker",
+            timeout=left(),
+        )  # fmt: skip
+        if _job(stack, "finish", run, timeout=left()) == "dead":
             # The sweep leaves a dead job to the operator, so this is the operator's way.
-            _retry(stack, prepared, _job(stack, "finish", run, column="id"))
-        if not _wait(lambda: not _holding(stack, run), ORDER_SECONDS):
+            job = _job(stack, "finish", run, column="id", timeout=left())
+            _retry(stack, prepared, job, left())
+        if not _wait(lambda: not _holding(stack, run, left()), left()):
             return [f"the framework still holds credentials: {_holding(stack, run)}"]
     except (*FAILED, AssertionError) as error:
         return [f"the stack was not put in order: {error}"]
     return ["the stack is in order again"]
 
 
-def _retry(stack: Stack, prepared: dict[str, Any], job: str) -> None:
+def _retry(stack: Stack, prepared: dict[str, Any], job: str, within: float) -> None:
     config = {
         "origin": REQUIRED["GF_FRONTEND_ORIGIN"], "method": "POST", "path": f"/jobs/{job}/retry",
         "username": prepared["username"], "password": prepared["password"],
     }  # fmt: skip
-    answer = json.loads(in_backend(stack, CALL, json.dumps(config)))
+    answer = json.loads(in_backend(stack, CALL, json.dumps(config), timeout=within))
     assert answer["status"] < 300, answer
 
 
-def _status(stack: Stack, run: str) -> str:
-    return sql(stack, f"select status from event_run where id = '{run}'")
+def _status(stack: Stack, run: str, within: float = 600) -> str:
+    return sql(stack, f"select status from event_run where id = '{run}'", timeout=within)
 
 
-def _job(stack: Stack, kind: str, run: str, column: str = "state") -> str:
+def _job(stack: Stack, kind: str, run: str, column: str = "state", timeout: float = 600) -> str:
     """The run's latest job of this kind, or nothing where it never had one."""
     return sql(
         stack,
         f"select {column} from job where job_type = '{kind}' and business_key = '{run}' "
         "order by created_at desc limit 1",
+        timeout=timeout,
     )
 
 
-def _holding(stack: Stack, run: str) -> list[str]:
+def _holding(stack: Stack, run: str, within: float = 600) -> list[str]:
     return sql(
         stack,
         f"select id from minigame_instance where event_run_id = '{run}' "
         "and management_token_encrypted is not null",
+        timeout=within,
     ).split()
 
 

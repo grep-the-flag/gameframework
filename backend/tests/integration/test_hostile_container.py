@@ -47,7 +47,7 @@ from .harness import (
     stored_credentials,
 )
 from .isolation import compose, probes
-from .isolation.ending import end_run
+from .isolation.ending import ends_run
 from .isolation.games import FETCHER, HOSTILE, hostile_pair, hostile_single, two_fetchers
 from .isolation.topology import INGRESS, PROXY, WORKER, Place, Topology, networks, serves
 from .isolation.world import PLAYERS, World, no_entrypoints, until
@@ -103,7 +103,7 @@ def images(stack: Stack) -> Iterator[dict[str, str]]:
 
 
 @pytest.fixture(scope="module")
-def world(stack: Stack, images: dict[str, str]) -> Iterator[World]:
+def world(stack: Stack, images: dict[str, str], request: pytest.FixtureRequest) -> Iterator[World]:
     games = [
         pair_web_manifest(images),
         hostile_pair(images[HOSTILE]),
@@ -113,7 +113,7 @@ def world(stack: Stack, images: dict[str, str]) -> Iterator[World]:
         release.callback(no_entrypoints, stack)
         player = release.enter_context(player_network(stack))
         prepared = prepare_run(stack, games, list(TEAMS))
-        release.callback(end_run, stack, prepared)
+        release.push(ends_run(stack, prepared, request.session))
         yield World(stack, player, games, prepared, TEAMS)
 
 
@@ -126,7 +126,7 @@ def topology(world: World) -> Topology:
 def static_ports(stack: Stack) -> dict[str, set[int]]:
     """The proxy's own ports, as `compose.yaml` declares them: those it listens on inside, and those
     it publishes on the host."""
-    services = json.loads(stack.compose("config", "--format", "json").stdout)["services"]
+    services = compose.declared(stack)["services"]
     listening = services["agent"]["environment"]["GF_AGENT_PROXY_STATIC_PORTS"]
     return {
         "inside": {int(port) for port in listening.split(",")},
@@ -156,22 +156,18 @@ def the_fetcher_is_healthy_where_it_has_a_network(stack: Stack, image: str) -> N
     name = f"{stack.project}-fetcher"
     asked = {"address": "127.0.0.1", "port": 8080, "method": "GET", "host": "x"}
     asked["path"] = "/internal/health"
-    with compose.ordinary(stack) as network:
-        docker("run", "--detach", "--name", name, "--network", network, image)
-        try:
-            until(
-                lambda: compose.beside(name, "http", [asked])[0].get("status") == 200,
-                "control: the fetcher to be healthy on a network with a way out",
-                30,
-            )
-            log = docker("exec", name, "cat", "/tmp/fetch.log").stdout
-            assert ": answer: " in log, f"control: nobody outside did answer: {log}"
-        finally:
-            docker("rm", "--force", name, check=False)
+    with compose.ordinary(stack) as network, compose.running(name, network, image):
+        until(
+            lambda: compose.beside(name, "http", [asked])[0].get("status") == 200,
+            "control: the fetcher to be healthy on a network with a way out",
+            30,
+        )
+        log = compose.run_in(name, "cat", "/tmp/fetch.log").stdout
+        assert ": answer: " in log, f"control: nobody outside did answer: {log}"
 
 
 def test_neither_container_has_a_network_at_start_up_and_the_start_names_the_instance(
-    stack: Stack, images: dict[str, str]
+    stack: Stack, images: dict[str, str], request: pytest.FixtureRequest
 ) -> None:
     """Both containers of the game fetch something before they serve anything. What each met is
     read while the start is still waiting, because a start that fails takes its containers away."""
@@ -181,13 +177,13 @@ def test_neither_container_has_a_network_at_start_up_and_the_start_names_the_ins
     run = prepared["run_id"]
     of_the_start = f"from job where job_type = 'start' and business_key = '{run}'"
     with ExitStack() as release:
-        release.callback(end_run, stack, prepared)
+        release.push(ends_run(stack, prepared, request.session))
         assert start_through_route(stack, prepared)["status"] == 202
         instance = sql(stack, f"select id from minigame_instance where event_run_id = '{run}'")
         prefix = f"gf-{instance.replace('-', '')}"
 
         def attempts(part: str) -> list[list[str]]:
-            log = docker("exec", f"{prefix}-{part}", "cat", "/tmp/fetch.log", check=False).stdout
+            log = compose.run_in(f"{prefix}-{part}", "cat", "/tmp/fetch.log", check=False).stdout
             return [line.split(": ", 2)[:2] for line in log.splitlines()]
 
         until(
@@ -226,12 +222,9 @@ def test_every_container_is_on_the_networks_the_contract_puts_it_on_and_on_no_ot
     }
     assert runtime == derived
 
-    listed = docker(
-        "network", "ls", "--filter", f"label=gf.run={world.run}", "--format", "{{.Name}}"
-    ).stdout.split()
-    assert set(listed) == set(derived)
+    assert compose.instance_networks(world.run) == set(derived)
 
-    config = json.loads(world.stack.compose("config", "--format", "json").stdout)
+    config = compose.declared(world.stack)
     shown = compose.attachments(world.stack, world.containers)
     for member, attached in shown.items():
         expected = {network for network, members in derived.items() if member in members}

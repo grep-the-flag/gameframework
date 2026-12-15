@@ -487,11 +487,13 @@ with Session(get_engine()) as db:
 """
 
 
-def in_backend(stack: Stack, script: str, *args: str) -> str:
-    """Run `script` with the backend image's Python inside the stack's backend container."""
+def in_backend(stack: Stack, script: str, *args: str, timeout: float = 120) -> str:
+    """Run `script` with the backend image's Python inside the stack's backend container. `timeout`
+    bounds each of the two calls it takes: finding the container, and running the script."""
+    backend = stack.container("backend", timeout=timeout)
     done = subprocess.run(
-        ["docker", "exec", "--interactive", stack.container("backend"), "python", "-", *args],
-        input=script, capture_output=True, text=True, check=False, timeout=120,
+        ["docker", "exec", "--interactive", backend, "python", "-", *args],
+        input=script, capture_output=True, text=True, check=False, timeout=timeout,
     )  # fmt: skip
     assert done.returncode == 0, f"the script failed ({done.returncode}):\n{done.stderr[-4000:]}"
     return done.stdout
@@ -1189,10 +1191,12 @@ def prepare_run(
     return json.loads(in_backend(stack, SETUP_RUN, config))
 
 
-def transition_through_route(stack: Stack, prepared: dict[str, Any], action: str) -> dict[str, Any]:
+def transition_through_route(
+    stack: Stack, prepared: dict[str, Any], action: str, timeout: float = 120
+) -> dict[str, Any]:
     """`POST /runs/{id}/transition` `action` through the real route: the status and the body."""
     config = json.dumps({"origin": REQUIRED["GF_FRONTEND_ORIGIN"], "action": action, **prepared})
-    return json.loads(in_backend(stack, START_RUN, config))
+    return json.loads(in_backend(stack, START_RUN, config, timeout=timeout))
 
 
 def start_through_route(stack: Stack, prepared: dict[str, Any]) -> dict[str, Any]:

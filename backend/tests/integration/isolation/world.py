@@ -13,7 +13,6 @@ from ..harness import (
     Player,
     Stack,
     await_poll,
-    docker,
     in_backend,
     polls,
     sql,
@@ -36,9 +35,23 @@ def until(done: Callable[[], bool], what: str, seconds: float) -> None:
         time.sleep(0.25)
 
 
+def ends_with(stream: Any, act: Callable[[], None], seconds: float) -> None:
+    """The stream is going on, `act` is done, and only then does it end: what ended before says
+    nothing of what was done."""
+    so_far = len(stream.said)
+    until(lambda: len(stream.said) > so_far + 2, "the stream to be going on before", seconds)
+    asked = time.monotonic()
+    act()
+    until(lambda: stream.said[-1] == "ended", "the stream to end", seconds)
+    assert stream.times[-1] > asked, "the stream had ended before anything was done to it"
+
+
 def no_entrypoints(stack: Stack) -> None:
     """The proxy as the next suite expects it: without a run's entrypoints, and healthy."""
-    stack.command("apply_proxy_entrypoints", {"run_id": str(uuid.uuid4()), "ports": []})
+    body = {"run_id": str(uuid.uuid4()), "ports": []}
+    status, report = stack.command("apply_proxy_entrypoints", body)
+    carried = (report.get("configured"), report.get("missing"))
+    assert status == 200 and carried == ([], []), f"the proxy was not put back: {status} {report}"
     proxy = stack.container("traefik")
     until(
         lambda: stack.inspect(proxy)["State"].get("Health", {}).get("Status") == "healthy",
@@ -139,5 +152,4 @@ class World:
         )
 
     def log(self, member: str) -> str:
-        done = docker("logs", "--tail", "60", self.containers[member], check=False)
-        return done.stdout + done.stderr
+        return compose.log_end(self.containers[member])

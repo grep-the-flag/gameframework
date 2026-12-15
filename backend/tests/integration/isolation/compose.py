@@ -175,6 +175,51 @@ def confinement(stack: Stack, container: str) -> dict[str, Any]:
     }
 
 
+def command_in(container: str, *argv: str) -> list[str]:
+    """What runs a program in a container, for one that is talked to as it goes."""
+    return ["docker", "exec", "--interactive", container, *argv]
+
+
+def run_in(container: str, *argv: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """A command in a container, as its root."""
+    return docker("exec", container, *argv, check=check)
+
+
+@contextmanager
+def running(name: str, network: str, image: str) -> Generator[str]:
+    """A game's image started on this network as anybody would start it, for a control."""
+    docker("run", "--detach", "--name", name, "--network", network, image)
+    try:
+        yield name
+    finally:
+        docker("rm", "--force", name, check=False)
+
+
+def stop(container: str) -> None:
+    docker("stop", container)
+
+
+def start(container: str, check: bool = True) -> None:
+    docker("start", container, check=check)
+
+
+def log_end(container: str) -> str:
+    done = docker("logs", "--tail", "60", container, check=False)
+    return done.stdout + done.stderr
+
+
+def instance_networks(run: str) -> set[str]:
+    """The networks the daemon holds for a run's instances."""
+    listed = docker("network", "ls", "--filter", f"label=gf.run={run}", "--format", "{{.Name}}")
+    return set(listed.stdout.split())
+
+
+def declared(stack: Stack) -> dict[str, Any]:
+    """The stack's services and networks as its own files declare them."""
+    config: dict[str, Any] = json.loads(stack.compose("config", "--format", "json").stdout)
+    return config
+
+
 @contextmanager
 def ordinary_container(stack: Stack) -> Generator[str]:
     """A container as anybody starts one, to compare with."""

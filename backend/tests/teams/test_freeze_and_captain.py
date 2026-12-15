@@ -186,6 +186,34 @@ def test_members_route_accepts_a_same_request_captain_replacement(
     assert len(_audit_rows(db_session, team.id, "team_captain_changed")) == 1
 
 
+def test_a_refused_member_change_leaves_its_captain_swap_unwritten(
+    client: TestClient, db_session: Session
+) -> None:
+    """The swap and the member set are one transaction: a commit between them would give up the
+    run's lock the freeze is read under, and would keep a swap whose request was refused."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+    alice = make_user(db_session)
+    bob = make_user(db_session)
+    team = make_team(db_session, run=run, captain=alice)
+    make_participation(db_session, user=alice, run=run, team_id=team.id)
+    make_participation(db_session, user=bob, run=run)
+
+    response = client.put(
+        f"/api/v1/teams/{team.id}/members",
+        json={
+            "member_user_ids": [str(bob.id), str(uuid.uuid4())],
+            "new_captain_user_id": str(bob.id),
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "participation_not_found"
+    db_session.refresh(team)
+    assert team.captain_user_id == alice.id
+    assert _audit_rows(db_session, team.id, "team_captain_changed") == []
+
+
 def test_members_route_refuses_a_same_request_captain_not_in_the_new_member_list(
     client: TestClient, db_session: Session
 ) -> None:
@@ -319,6 +347,44 @@ def test_members_route_refuses_to_move_in_someone_who_captains_another_team(
 
     db_session.refresh(bob_participation)
     assert bob_participation.team_id == team_b.id
+
+
+def test_team_creation_refuses_a_member_who_captains_another_team(
+    client: TestClient, db_session: Session
+) -> None:
+    """The member route refuses to take a sitting captain out of their team, and so does
+    creation: `bob` captains team B and would leave it with a captain who is no member."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+    alice, bob = make_user(db_session), make_user(db_session)
+    make_participation(db_session, user=alice, run=run)
+    bob_participation = make_participation(db_session, user=bob, run=run)
+    team_b = make_team(db_session, run=run, captain=bob)
+    bob_participation.team_id = team_b.id
+    db_session.commit()
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/teams",
+        json={
+            "name": "Late",
+            "member_user_ids": [str(alice.id), str(bob.id)],
+            "captain_user_id": str(alice.id),
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "captain_not_a_member"
+    db_session.refresh(bob_participation)
+    db_session.refresh(team_b)
+    assert bob_participation.team_id == team_b.id
+    assert team_b.captain_user_id == bob.id
+    assert db_session.execute(select(Team.id)).scalars().all() == [team_b.id]
+    assert (
+        db_session.execute(select(AuditLog.id).where(AuditLog.action == "team_created"))
+        .scalars()
+        .all()
+        == []
+    )
 
 
 def test_captain_swap_is_accepted_while_running(client: TestClient, db_session: Session) -> None:

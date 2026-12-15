@@ -12,6 +12,7 @@ from typing import NoReturn
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.orm import Session as DbSession
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from gameframework.api.deps import current_session
@@ -118,7 +119,11 @@ async def import_users(
         rows = _parse_json_rows(await request.json())
 
     try:
-        report = import_participants(db, run, rows, actor_user_id=auth.user.id)
+        # Off the event loop: the import waits for the run's row, and whoever holds that may need
+        # the loop to let go of it.
+        report = await run_in_threadpool(
+            import_participants, db, run, rows, actor_user_id=auth.user.id
+        )
     except (RosterFrozenError, DuplicateParticipationError) as exc:
         _raise_for(exc)
 

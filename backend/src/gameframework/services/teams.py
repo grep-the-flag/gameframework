@@ -6,12 +6,12 @@ Task 8; api-surface.md §2.5, §2.17; data-model.md §3.11, §6).
 two facts no sequence of separate writes can satisfy, which is why
 `create_team` writes the team row, every named member's `team_id` and the
 captain in one call, committing once, at the very end, through
-`write_audit`. Anything that fails before that point — a captain not named
-among the members, a member naming no participation in this run — rolls
-back everything this call has flushed so far, not only the field that
-failed: the `try`/`except`/`rollback` around the whole body is what makes
-"one transaction" true of a failure partway through, not only of the happy
-path.
+`write_audit`, or not at all where the caller owns the transaction. Anything
+that fails before that point — a captain not named among the members, a
+member naming no participation in this run — rolls back everything this
+transaction has flushed so far, not only the field that failed: the
+`try`/`except`/`rollback` around the whole body is what makes "one
+transaction" true of a failure partway through, not only of the happy path.
 
 `ensure_roster_open` and `RosterFrozenError` live here rather than in
 `services/participants.py`, and `mint_handle` moved here with them —
@@ -38,6 +38,7 @@ from gameframework.services.audit import write_audit
 from gameframework.services.invariants import (
     ensure_captain_is_team_member,
     ensure_captain_not_removed_by_participation_change,
+    lock_run,
 )
 
 # 3 bytes = 6 hex chars: "team-abcdef" is 11 characters, comfortably inside
@@ -92,8 +93,11 @@ def mint_handle(prefix: str, existing: set[str]) -> str:
             return candidate
 
 
-def ensure_roster_open(run: EventRun) -> None:
-    if run.status is not RunStatus.created:
+def ensure_roster_open(db: Session, run: EventRun) -> None:
+    """The roster freeze (data-model.md §6): every roster write comes here first. It locks the
+    run's row, before any other row, and reads the status under that lock, so the write commits
+    before a `start` or finds the run `running`. The lock lasts until the caller's commit."""
+    if lock_run(db, run.id).status is not RunStatus.created:
         raise RosterFrozenError()
 
 
@@ -123,6 +127,7 @@ def create_team(
     member_ids: list[uuid.UUID],
     captain_id: uuid.UUID,
     actor_user_id: uuid.UUID,
+    commit: bool = True,
 ) -> Team:
     """api-surface.md §2.5: "The body carries the name, the member list and
     the captain together, and the three land in one transaction." The
@@ -137,9 +142,11 @@ def create_team(
     `services/invariants.py`, Task 1a) rather than a second, parallel test
     of the same fact. `created`-only — the roster freeze that closes at
     `start` (api-surface.md §2.5), a different gate from the captain
-    swap's wider window.
+    swap's wider window. A member who captains another team is refused, as
+    the member route refuses it. It commits by default; a solo import owns
+    its transaction and passes `commit=False`.
     """
-    ensure_roster_open(run)
+    ensure_roster_open(db, run)
 
     team = Team(
         event_run_id=run.id,
@@ -155,6 +162,10 @@ def create_team(
             participation = _get_participation(db, run, member_id)
             if participation is None:
                 raise ParticipationNotFoundError(member_id)
+            try:
+                ensure_captain_not_removed_by_participation_change(db, participation, team.id)
+            except ValueError as exc:
+                raise CaptainNotAMemberError(member_id) from exc
             participation.team_id = team.id
             db.flush()
 
@@ -172,6 +183,7 @@ def create_team(
             target_type="team",
             target_id=team.id,
             details={"member_count": len(member_ids)},
+            commit=commit,
         )
     except Exception:
         db.rollback()
@@ -215,9 +227,11 @@ def set_members(
     participation — so `ensure_captain_not_removed_by_participation_change`
     reads the *new* captain and the drop is no longer a violation; it
     writes its own audit row beside the member-assignment one, because two
-    facts happened.
+    facts happened, in the one transaction.
     """
-    ensure_roster_open(run)
+    ensure_roster_open(db, run)
+    # Loaded before the lock: whoever was waited for may have moved the captaincy.
+    db.refresh(team)
 
     try:
         if new_captain_user_id is not None and new_captain_user_id != team.captain_user_id:
@@ -233,6 +247,7 @@ def set_members(
                 target_type="team",
                 target_id=team.id,
                 details={"new_captain_user_id": str(new_captain_user_id)},
+                commit=False,
             )
 
         run_participations = {
@@ -295,9 +310,16 @@ def set_captain(
     there is no member list in this request to check against. Moves no
     participation and revokes no session (captaincy is derived at
     authorization time, ADR-0007) — only `team.captain_user_id` changes,
-    and that write is audited.
+    and that write is audited. It takes the run's lock first and checks the
+    membership under it (data-model.md §6), so it cannot name a member whom a
+    waiting member change or team creation is taking away; the lock and not
+    the freeze, since the route stays open past `created`.
     """
-    ensure_run_not_destroyed(run)
+    # The run's lock, not the freeze: the check below reads a roster that a member change or a
+    # team creation may be taking the member from, and those hold this lock until they commit.
+    ensure_run_not_destroyed(lock_run(db, run.id))
+    # Loaded before the lock: whoever was waited for may have moved the member.
+    db.refresh(team)
 
     try:
         ensure_captain_is_team_member(db, team, captain_user_id)

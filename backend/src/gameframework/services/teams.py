@@ -225,6 +225,8 @@ def set_members(
     facts happened, in the one transaction.
     """
     ensure_roster_open(db, run)
+    # Loaded before the lock: whoever was waited for may have moved the captaincy.
+    db.refresh(team)
 
     try:
         if new_captain_user_id is not None and new_captain_user_id != team.captain_user_id:

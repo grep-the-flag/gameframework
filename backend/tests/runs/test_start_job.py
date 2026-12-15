@@ -1609,6 +1609,54 @@ class TestBesideAnotherSession:
         assert "is not current" in (job.last_error or "")
         assert waited == [True], "step 3 was never seen waiting for the roster write"
 
+    def test_a_member_edit_that_waited_for_another_sees_the_captain_it_left(
+        self, client: TestClient, db_session: Session, others: ThreadPoolExecutor,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        """The second loaded the team while its first captain still was one. It waits for the run,
+        and then has to look again at whom it may not drop."""
+        _login_as_admin(client, db_session)
+        run = make_event_run(db_session)
+        first, second = make_user(db_session), make_user(db_session)
+        team = make_team(db_session, run=run, captain=first)
+        for user in (first, second):
+            make_participation(db_session, user=user, run=run, team_id=team.id)
+        url = f"/api/v1/teams/{team.id}/members"
+        swap = {
+            "member_user_ids": [str(first.id), str(second.id)],
+            "new_captain_user_id": str(second.id),
+        }
+        drop_the_new_captain = {"member_user_ids": [str(first.id)]}
+        _on_sessions_of_their_own(monkeypatch, db_session)
+        holds = Event()
+        waited: list[bool] = []
+        real = teams.write_audit
+
+        def write_and_stay(db: Session, **entry: object) -> object:
+            if entry["action"] == "team_members_changed" and not holds.is_set():
+                holds.set()
+                waited.append(await_waiting(db, backend_of(db)))
+            return real(db, **entry)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(teams, "write_audit", write_and_stay)
+
+        swaps = others.submit(client.put, url, json=swap)
+        assert holds.wait(WAIT_SECONDS)
+        drops = others.submit(client.put, url, json=drop_the_new_captain)
+
+        assert swaps.result(WAIT_SECONDS).status_code == 200
+        answer = drops.result(WAIT_SECONDS)
+        assert (answer.status_code, answer.json().get("code")) == (409, "captain_not_a_member")
+        db_session.refresh(team)
+        assert team.captain_user_id == second.id
+        assert (
+            db_session.execute(
+                select(EventParticipation.team_id).where(EventParticipation.user_id == second.id)
+            ).scalar_one()
+            == team.id
+        )
+        assert waited == [True], "the second edit was never seen waiting for the first"
+
     def test_an_import_waiting_for_the_run_leaves_the_api_answering(
         self, client: TestClient, db_session: Session, others: ThreadPoolExecutor,
         monkeypatch: pytest.MonkeyPatch,

@@ -1,8 +1,10 @@
 """The probes against ends on this computer: each class of an answer from a socket that gives it,
 the observer against questions written out by hand, and how often anything is sent outside."""
 
+import asyncio
 import contextlib
 import errno
+import os
 import socket
 import struct
 import threading
@@ -79,6 +81,21 @@ def test_a_connection_reset_at_once_was_accepted_all_the_same() -> None:
     """The reset may come while the caller is still setting the connection up."""
     with door(slams) as port:
         assert [probes.connect([[LOCAL, port]]) for _ in range(50)] == [[["closed", None]]] * 50
+
+
+@pytest.mark.parametrize("error", [errno.ECONNRESET, errno.EPIPE], ids=["reset", "pipe"])
+def test_a_reset_that_is_already_there_when_the_connecting_is_looked_at_was_accepted_too(
+    monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    """Linux may report it as the outcome of the connecting. Only a connection that stood can be
+    reset: one that was refused says so."""
+
+    async def reset(*_: object) -> None:
+        raise OSError(error, os.strerror(error))  # the subclass the number stands for
+
+    monkeypatch.setattr(asyncio.selector_events.BaseSelectorEventLoop, "sock_connect", reset)
+
+    assert probes.connect([[LOCAL, 9]]) == [["closed", None]]
 
 
 def test_what_is_to_be_said_is_said_first() -> None:

@@ -77,6 +77,9 @@ async def _attempt(host: str, port: int, says: str | None = None) -> Outcome:
         dialled.setblocking(False)
         try:
             await asyncio.wait_for(loop.sock_connect(dialled, address), CONNECT_SECONDS)
+        except (ConnectionResetError, BrokenPipeError):
+            # Only a connection that stood can be reset: a refused one says that it was refused.
+            return ["closed", None]
         except OSError as error:
             return [class_of(error), None]
         # It was accepted. Whatever goes wrong from here on does not make it unreachable.

@@ -7,14 +7,19 @@ second team-writing path.
 """
 
 import re
+import uuid
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gameframework.db.models.authoring import ParticipationMode
+from gameframework.db.models.feedback import AuditLog
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.runs import EventParticipation, RunStatus, Team
+from gameframework.services import teams
+from gameframework.services.participants import ParticipantRow, import_participants
 from gameframework.services.passwords import hash_password
 
 from ..conftest import make_event_run, make_user
@@ -140,3 +145,30 @@ def test_non_solo_import_creates_no_teams(client: TestClient, db_session: Sessio
         select(EventParticipation).where(EventParticipation.event_run_id == run.id)
     ).scalar_one()
     assert participation.team_id is None
+
+
+def test_a_solo_import_that_fails_at_its_last_participant_leaves_nothing(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """api-surface.md §2.4: the import applies wholly or not at all, the teams of a solo run
+    included. No row of a solo import can be refused once validation has passed, so the last
+    participant's team is made to refuse its captain."""
+    admin = make_user(db_session, role=Role.admin)
+    run = make_event_run(db_session, participation_mode=ParticipationMode.solo)
+    real = teams.ensure_captain_is_team_member
+
+    def refuse_carol(db: Session, team: Team, captain_user_id: uuid.UUID) -> None:
+        if team.name == "Carol":
+            raise ValueError("refused")
+        real(db, team, captain_user_id)
+
+    monkeypatch.setattr(teams, "ensure_captain_is_team_member", refuse_carol)
+    rows = [ParticipantRow(username=n.lower(), name=n) for n in ("Alice", "Bob", "Carol")]
+
+    with pytest.raises(teams.CaptainNotAMemberError):
+        import_participants(db_session, run, rows, actor_user_id=admin.id)
+
+    assert db_session.execute(select(User.username)).scalars().all() == [admin.username]
+    assert db_session.execute(select(EventParticipation)).scalars().all() == []
+    assert _teams_for_run(db_session, run.id) == []
+    assert db_session.execute(select(AuditLog)).scalars().all() == []

@@ -26,7 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import delete, func, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import Challenge
@@ -34,9 +34,12 @@ from gameframework.db.models.feedback import AuditLog
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.infrastructure import InstalledArtifact, Job, JobState
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
-from gameframework.db.models.runs import EventRun, RunStatus, Team
+from gameframework.db.models.runs import EventParticipation, EventRun, RunStatus, Team
 from gameframework.db.models.runtime import InstanceHealth, MinigameInstance, MinigamePort
-from gameframework.services import jobs, start_job
+from gameframework.db.session import get_session
+from gameframework.main import app
+from gameframework.services import jobs, participants, start_job, teams
+from gameframework.services.invariants import lock_run
 from gameframework.services.orchestrator import AgentError
 from gameframework.services.orchestrator_models import (
     ApplyProxyEntrypointsRequest,
@@ -1356,6 +1359,9 @@ def test_a_constraint_violation_in_step_3_surfaces_inside_the_handler(
 # ---------------------------------------------------------------------------
 
 
+ROSTER_WRITES = ("import", "participant", "team", "members")
+
+
 class TestBesideAnotherSession:
     """A start job and a preflight, or two preflights, each on a connection of its own. What one
     has not committed the other does not see, and who waits for whom is read from PostgreSQL and
@@ -1531,6 +1537,145 @@ class TestBesideAnotherSession:
         instance = scenario.instances["mini-web"]
         db_session.refresh(instance)
         assert instance.health is InstanceHealth.healthy
+
+    @pytest.mark.parametrize("write", ROSTER_WRITES)
+    def test_a_roster_write_behind_the_last_step_is_refused_having_written_nothing(
+        self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor,
+        monkeypatch: pytest.MonkeyPatch, write: str,
+    ) -> None:  # fmt: skip
+        """It read a run that was `created`, waited for the start, and has to look again."""
+        scenario = _scenario(client, db_session, env, Game("mini-web"))
+        method, url, body = _roster_write(db_session, scenario, write)
+        before = _roster(db_session)
+        _on_sessions_of_their_own(monkeypatch, db_session)
+        answers: list[Future[httpx.Response]] = []
+        waited: list[bool] = []
+        real = start_job.start_run
+
+        def start_and_be_waited_for(
+            db: Session, run: EventRun, settings: Settings, actor: uuid.UUID
+        ) -> None:
+            real(db, run, settings, actor)
+            db.flush()
+            answers.append(others.submit(client.request, method, url, json=body))
+            waited.append(await_waiting(db, backend_of(db)))
+
+        monkeypatch.setattr(start_job, "start_run", start_and_be_waited_for)
+
+        job = env.run(scenario)
+
+        answer = answers[0].result(WAIT_SECONDS)
+        assert (answer.status_code, answer.json().get("code")) == (409, "roster_frozen")
+        assert _roster(db_session) == before
+        assert job.state is JobState.succeeded, job.last_error
+        assert waited == [True], "the roster write was never seen waiting for the transition"
+
+    @pytest.mark.parametrize("write", ROSTER_WRITES)
+    def test_a_roster_write_that_holds_the_run_first_makes_the_last_step_refuse(
+        self, client: TestClient, db_session: Session, env: Env, others: ThreadPoolExecutor,
+        monkeypatch: pytest.MonkeyPatch, write: str,
+    ) -> None:  # fmt: skip
+        """It has looked at the status and not yet written when step 3 arrives: step 3 waits for
+        it and then finds a roster the preflight did not see."""
+        scenario = _scenario(client, db_session, env, Game("mini-web"))
+        method, url, body = _roster_write(db_session, scenario, write)
+        _on_sessions_of_their_own(monkeypatch, db_session)
+        looked = Event()
+        answers: list[Future[httpx.Response]] = []
+        waited: list[bool] = []
+        real = teams.ensure_roster_open
+
+        def look_and_stay(*args: object) -> None:
+            real(*args)  # type: ignore[arg-type]
+            db = object_session(args[-1])
+            assert db is not None
+            looked.set()
+            waited.append(await_waiting(db, backend_of(db)))
+
+        monkeypatch.setattr(teams, "ensure_roster_open", look_and_stay)
+        monkeypatch.setattr(participants, "ensure_roster_open", look_and_stay)
+
+        def write_while_step_2_goes_on(url_asked: str) -> None:
+            answers.append(others.submit(client.request, method, url, json=body))
+            assert looked.wait(WAIT_SECONDS)
+
+        env.probe.on_call = write_while_step_2_goes_on
+
+        job = env.run(scenario)
+
+        assert answers[0].result(WAIT_SECONDS).status_code == 200
+        _assert_left_created(db_session, scenario)
+        assert job.state is JobState.dead
+        assert "is not current" in (job.last_error or "")
+        assert waited == [True], "step 3 was never seen waiting for the roster write"
+
+    def test_an_import_waiting_for_the_run_leaves_the_api_answering(
+        self, client: TestClient, db_session: Session, others: ThreadPoolExecutor,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        """The import route runs on the event loop, and whoever holds the run may need that loop to
+        let go of it: what waits for the lock must not wait there."""
+        _login_as_admin(client, db_session)
+        run = make_event_run(db_session)
+        url = f"/api/v1/runs/{run.id}/users/import"
+        _on_sessions_of_their_own(monkeypatch, db_session)
+
+        with Session(db_session.get_bind()) as holder:
+            lock_run(holder, run.id)
+            imports = others.submit(client.post, url, json=[{"username": "late", "name": "Late"}])
+            waited = await_waiting(db_session, backend_of(holder))
+            health = others.submit(client.get, "/api/v1/health")
+            answered = eventually(health.done)
+            holder.rollback()
+
+        assert imports.result(WAIT_SECONDS).status_code == 200
+        assert health.result(WAIT_SECONDS).status_code == 200
+        assert waited, "the import was never seen waiting for the run"
+        assert answered, "no other request was answered while the import waited"
+
+
+def _roster_write(db: Session, scenario: Scenario, write: str) -> tuple[str, str, object]:
+    """One of the four roster writes against the scenario's run, each of which changes the roster
+    its preflight passed on: method, path and body."""
+    run = scenario.run.id
+    member, team = db.execute(
+        select(EventParticipation.user_id, EventParticipation.team_id).where(
+            EventParticipation.event_run_id == run
+        )
+    ).one()
+    newcomer = {"username": "late", "name": "Late"}
+    new_team = {"name": "Late", "member_user_ids": [str(member)], "captain_user_id": str(member)}
+    return {
+        "import": ("POST", f"/api/v1/runs/{run}/users/import", [newcomer]),
+        "participant": ("POST", f"/api/v1/runs/{run}/users", newcomer),
+        "team": ("POST", f"/api/v1/runs/{run}/teams", new_team),
+        "members": ("PUT", f"/api/v1/teams/{team}/members", {"member_user_ids": []}),
+    }[write]
+
+
+def _roster(db: Session) -> list[list[str]]:
+    """Everything a roster write writes: accounts, participations, teams and audit rows, but the
+    one the start writes for itself."""
+    return [
+        sorted(str(tuple(row)) for row in db.execute(query).all())
+        for query in (
+            select(User.id),
+            select(EventParticipation.user_id, EventParticipation.team_id),
+            select(Team.id, Team.captain_user_id),
+            select(AuditLog.id).where(AuditLog.action != "event_run_started"),
+        )
+    ]
+
+
+def _on_sessions_of_their_own(monkeypatch: pytest.MonkeyPatch, db: Session) -> None:
+    """From here on every request has a session of its own on the test's database, as in
+    production, so that it can wait for the job and for the test."""
+
+    def own_session() -> Iterator[Session]:
+        with Session(db.get_bind()) as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, own_session)
 
 
 # How long one waits for the other, and how long is looked for somebody who waits: shorter, so that

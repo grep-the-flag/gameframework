@@ -186,6 +186,34 @@ def test_members_route_accepts_a_same_request_captain_replacement(
     assert len(_audit_rows(db_session, team.id, "team_captain_changed")) == 1
 
 
+def test_a_refused_member_change_leaves_its_captain_swap_unwritten(
+    client: TestClient, db_session: Session
+) -> None:
+    """The swap and the member set are one transaction: a commit between them would give up the
+    run's lock the freeze is read under, and would keep a swap whose request was refused."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+    alice = make_user(db_session)
+    bob = make_user(db_session)
+    team = make_team(db_session, run=run, captain=alice)
+    make_participation(db_session, user=alice, run=run, team_id=team.id)
+    make_participation(db_session, user=bob, run=run)
+
+    response = client.put(
+        f"/api/v1/teams/{team.id}/members",
+        json={
+            "member_user_ids": [str(bob.id), str(uuid.uuid4())],
+            "new_captain_user_id": str(bob.id),
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "participation_not_found"
+    db_session.refresh(team)
+    assert team.captain_user_id == alice.id
+    assert _audit_rows(db_session, team.id, "team_captain_changed") == []
+
+
 def test_members_route_refuses_a_same_request_captain_not_in_the_new_member_list(
     client: TestClient, db_session: Session
 ) -> None:

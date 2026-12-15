@@ -98,24 +98,17 @@ def import_participants(
     team.
 
     The `audit_log` row is written by `write_audit`'s own `commit` — after
-    every user and participation this call creates is only `add`ed, never
-    committed on its own — so one transaction carries the whole set, and
-    describes it as one coherent set rather than whichever prefix survived.
+    every user, participation and team this call creates is only `add`ed or
+    flushed, never committed on its own — so one transaction carries the
+    whole set, and describes it as one coherent set rather than whichever
+    prefix survived.
 
     In a `solo` run, each participant's own team is formed immediately
     after their participation is written, via `create_team` — "the one
-    place a team is formed without §2.5" (api-surface.md §2.4). Each call
-    commits on its own (`create_team`'s own `write_audit`), so a solo
-    import's atomicity is per-participant from that point on rather than
-    whole-batch: every row was already validated above, before any user,
-    participation or team was written, so the only way a later
-    participant's `create_team` call could fail is a condition this
-    function's own construction rules out — the captain is always that
-    same participant, already a member of the one-person team by
-    construction, and their own participation was just written in this
-    same call.
+    place a team is formed without §2.5" (api-surface.md §2.4) — which
+    leaves the commit to this function.
     """
-    ensure_roster_open(run)
+    ensure_roster_open(db, run)
 
     existing_participations = (
         db.execute(select(EventParticipation).where(EventParticipation.event_run_id == run.id))
@@ -168,6 +161,7 @@ def import_participants(
                 member_ids=[user.id],
                 captain_id=user.id,
                 actor_user_id=actor_user_id,
+                commit=False,
             )
 
         results.append(

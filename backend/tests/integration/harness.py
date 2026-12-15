@@ -302,19 +302,30 @@ import asyncio, json, sys
 TARGETS = [(host, port) for host in json.loads(sys.argv[1]) for port in range(1, 65536)]
 
 
-async def worker(queue, found):
+async def worker(queue, found, unanswered):
     for host, port in queue:
         try:
             _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 1.0)
-        except (OSError, asyncio.TimeoutError):
+        except (TimeoutError, asyncio.TimeoutError):
+            unanswered.append((host, port))
+            continue
+        except OSError:
             continue
         writer.close()
         found.append([host, port])
 
 
+async def pass_over(targets, found):
+    queue, unanswered = iter(targets), []
+    await asyncio.gather(*(worker(queue, found, unanswered) for _ in range(1024)))
+    return unanswered
+
+
 async def main():
-    found, queue = [], iter(TARGETS)
-    await asyncio.gather(*(worker(queue, found) for _ in range(1024)))
+    found = []
+    # A first packet lost among so many is sent again after a second, which is when a try gives up:
+    # what stayed unanswered is asked once more. A port that refused has answered.
+    await pass_over(await pass_over(TARGETS, found), found)
     print(json.dumps(sorted(found)))
 
 

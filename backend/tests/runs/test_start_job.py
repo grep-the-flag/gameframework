@@ -1657,6 +1657,64 @@ class TestBesideAnotherSession:
         )
         assert waited == [True], "the second edit was never seen waiting for the first"
 
+    @pytest.mark.parametrize("holder", ("member_change", "team_creation"))
+    def test_a_captain_change_waits_for_the_write_that_takes_its_member_away(
+        self, client: TestClient, db_session: Session, others: ThreadPoolExecutor,
+        monkeypatch: pytest.MonkeyPatch, holder: str,
+    ) -> None:  # fmt: skip
+        """It checked the member against a team the other write was changing, and has to check
+        again what that write left."""
+        _login_as_admin(client, db_session)
+        run = make_event_run(db_session)
+        first, chosen, other = make_user(db_session), make_user(db_session), make_user(db_session)
+        team = make_team(db_session, run=run, captain=first)
+        for user in (first, chosen):
+            make_participation(db_session, user=user, run=run, team_id=team.id)
+        make_participation(db_session, user=other, run=run)
+        method, url, body, action = {
+            "member_change": (
+                "PUT",
+                f"/api/v1/teams/{team.id}/members",
+                {"member_user_ids": [str(first.id)]},
+                "team_members_changed",
+            ),
+            "team_creation": (
+                "POST",
+                f"/api/v1/runs/{run.id}/teams",
+                {
+                    "name": "Late",
+                    "member_user_ids": [str(chosen.id), str(other.id)],
+                    "captain_user_id": str(other.id),
+                },
+                "team_created",
+            ),
+        }[holder]
+        _on_sessions_of_their_own(monkeypatch, db_session)
+        holds = Event()
+        waited: list[bool] = []
+        real = teams.write_audit
+
+        def write_and_stay(db: Session, **entry: object) -> object:
+            if entry["action"] == action and not holds.is_set():
+                holds.set()
+                waited.append(await_waiting(db, backend_of(db)))
+            return real(db, **entry)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(teams, "write_audit", write_and_stay)
+
+        takes_away = others.submit(client.request, method, url, json=body)
+        assert holds.wait(WAIT_SECONDS)
+        names = others.submit(
+            client.put, f"/api/v1/teams/{team.id}/captain", json={"captain_user_id": str(chosen.id)}
+        )
+
+        assert takes_away.result(WAIT_SECONDS).status_code in (200, 201)
+        answer = names.result(WAIT_SECONDS)
+        assert (answer.status_code, answer.json().get("code")) == (409, "captain_not_a_member")
+        db_session.refresh(team)
+        assert team.captain_user_id == first.id
+        assert waited == [True], "the captain change was never seen waiting for the other write"
+
     def test_an_import_waiting_for_the_run_leaves_the_api_answering(
         self, client: TestClient, db_session: Session, others: ThreadPoolExecutor,
         monkeypatch: pytest.MonkeyPatch,

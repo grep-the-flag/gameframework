@@ -349,6 +349,44 @@ def test_members_route_refuses_to_move_in_someone_who_captains_another_team(
     assert bob_participation.team_id == team_b.id
 
 
+def test_team_creation_refuses_a_member_who_captains_another_team(
+    client: TestClient, db_session: Session
+) -> None:
+    """The member route refuses to take a sitting captain out of their team, and so does
+    creation: `bob` captains team B and would leave it with a captain who is no member."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+    alice, bob = make_user(db_session), make_user(db_session)
+    make_participation(db_session, user=alice, run=run)
+    bob_participation = make_participation(db_session, user=bob, run=run)
+    team_b = make_team(db_session, run=run, captain=bob)
+    bob_participation.team_id = team_b.id
+    db_session.commit()
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/teams",
+        json={
+            "name": "Late",
+            "member_user_ids": [str(alice.id), str(bob.id)],
+            "captain_user_id": str(alice.id),
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "captain_not_a_member"
+    db_session.refresh(bob_participation)
+    db_session.refresh(team_b)
+    assert bob_participation.team_id == team_b.id
+    assert team_b.captain_user_id == bob.id
+    assert db_session.execute(select(Team.id)).scalars().all() == [team_b.id]
+    assert (
+        db_session.execute(select(AuditLog.id).where(AuditLog.action == "team_created"))
+        .scalars()
+        .all()
+        == []
+    )
+
+
 def test_captain_swap_is_accepted_while_running(client: TestClient, db_session: Session) -> None:
     """api-surface.md §2.5: "Available from created through finished
     inclusive" — the running case, contrasted with the roster-freeze

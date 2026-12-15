@@ -142,8 +142,9 @@ def create_team(
     `services/invariants.py`, Task 1a) rather than a second, parallel test
     of the same fact. `created`-only — the roster freeze that closes at
     `start` (api-surface.md §2.5), a different gate from the captain
-    swap's wider window. It commits by default; a solo import owns its
-    transaction and passes `commit=False`.
+    swap's wider window. A member who captains another team is refused, as
+    the member route refuses it. It commits by default; a solo import owns
+    its transaction and passes `commit=False`.
     """
     ensure_roster_open(db, run)
 
@@ -161,6 +162,10 @@ def create_team(
             participation = _get_participation(db, run, member_id)
             if participation is None:
                 raise ParticipationNotFoundError(member_id)
+            try:
+                ensure_captain_not_removed_by_participation_change(db, participation, team.id)
+            except ValueError as exc:
+                raise CaptainNotAMemberError(member_id) from exc
             participation.team_id = team.id
             db.flush()
 
@@ -305,9 +310,16 @@ def set_captain(
     there is no member list in this request to check against. Moves no
     participation and revokes no session (captaincy is derived at
     authorization time, ADR-0007) — only `team.captain_user_id` changes,
-    and that write is audited.
+    and that write is audited. It takes the run's lock first and checks the
+    membership under it (data-model.md §6), so it cannot name a member whom a
+    waiting member change or team creation is taking away; the lock and not
+    the freeze, since the route stays open past `created`.
     """
-    ensure_run_not_destroyed(run)
+    # The run's lock, not the freeze: the check below reads a roster that a member change or a
+    # team creation may be taking the member from, and those hold this lock until they commit.
+    ensure_run_not_destroyed(lock_run(db, run.id))
+    # Loaded before the lock: whoever was waited for may have moved the member.
+    db.refresh(team)
 
     try:
         ensure_captain_is_team_member(db, team, captain_user_id)

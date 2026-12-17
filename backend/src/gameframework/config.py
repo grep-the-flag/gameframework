@@ -7,7 +7,14 @@ from pathlib import Path
 from typing import Annotated, Any, NamedTuple, cast
 from urllib.parse import urlsplit
 
-from pydantic import Field, IPvAnyNetwork, SecretStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    IPvAnyNetwork,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _TCP_PORT_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
@@ -23,6 +30,8 @@ _SHARED_SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
 # GF_EVENT_DOMAIN (Task 8) and GF_PLAYER_TCP_HOST (M3 Task 11): labels of [a-z0-9-], none empty,
 # so no leading or trailing dot.
 _LOWERCASE_DNS_NAME_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
+# M3 Task 20, item (n), ruled (Q13): every per-instance network is a /28 of the pool.
+_INSTANCE_NETWORK_PREFIX = 28
 
 
 class VaultKey(NamedTuple):
@@ -134,6 +143,13 @@ class Settings(BaseSettings):
     # silently coerced, and so is the blank form (`GF_TCP_PORT_RANGE=`),
     # which is a value and not an absence.
     tcp_port_range: Annotated[tuple[int, int], NoDecode]
+    # M3 Task 20, item (n), ruled (Q13, N3): the pool the agent carves every per-instance network
+    # from, a /28 each (orchestrator-agent-contract.md §3.3), read here only to refuse a player
+    # network that overlaps it (below). The composition passes the agent the same variable. Ruled
+    # default; strict like `player_network_cidr`, and IPv4 no narrower than a /28 (Daniel's ruling,
+    # PR 2): any other pool holds no network of the ruled size. Declared before
+    # `player_network_cidr`, whose validator reads it.
+    instance_network_pool: ipaddress.IPv4Network = ipaddress.IPv4Network("10.213.128.0/17")
     # M3-Task-Plan.md Task 6, ADR-0008 rule 7, data-model.md §3.16: the one network players
     # connect from, and the only source every route the edge proxy publishes accepts — the
     # framework's own routers, every minigame HTTP router and every TCP router. Its first consumer
@@ -143,7 +159,9 @@ class Settings(BaseSettings):
     # players are not on, or refuse the one they are. One CIDR, never a list ("one CIDR",
     # §3.16), and strict: an address with host bits set, a blank value and a name are refused at
     # startup rather than read as something else. Not part of the preflight config hash (§3.16):
-    # the configuration is re-rendered from it on every poll.
+    # the configuration is re-rendered from it on every poll. M3 Task 20, item (n): refused at
+    # startup when it overlaps `instance_network_pool`, `0.0.0.0/0` included — a player network
+    # holding an instance network's addresses would let rule 7's allowlist admit a game itself.
     player_network_cidr: IPvAnyNetwork
     # M2-Task-Plan.md Task 17, data-model.md §7 / ADR-0010: the vault's
     # installation key, from the deployment's secret mechanism. Deliberately
@@ -228,6 +246,26 @@ class Settings(BaseSettings):
         # is a malformed address, and a certificate would carry it as a dNSName nothing matches.
         if not _LOWERCASE_DNS_NAME_RE.fullmatch(value) or value.rsplit(".", 1)[-1].isdigit():
             raise ValueError("must be a lowercase DNS name or an IP address literal")
+        return value
+
+    @field_validator("instance_network_pool")
+    @classmethod
+    def _instance_network_pool_holds_a_28(
+        cls, value: ipaddress.IPv4Network
+    ) -> ipaddress.IPv4Network:
+        if value.prefixlen > _INSTANCE_NETWORK_PREFIX:
+            raise ValueError(f"must be no narrower than a /{_INSTANCE_NETWORK_PREFIX}")
+        return value
+
+    @field_validator("player_network_cidr")
+    @classmethod
+    def _player_network_lies_outside_the_instance_pool(
+        cls, value: ipaddress.IPv4Network | ipaddress.IPv6Network, info: ValidationInfo
+    ) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+        # Absent when the pool itself was refused, which then names its own error.
+        pool = info.data.get("instance_network_pool")
+        if pool is not None and value.overlaps(pool):
+            raise ValueError(f"must not overlap GF_INSTANCE_NETWORK_POOL ({pool})")
         return value
 
     @field_validator("proxy_secret")

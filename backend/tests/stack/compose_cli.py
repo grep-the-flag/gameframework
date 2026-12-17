@@ -5,6 +5,8 @@ and the subprocess inherits none of the `GF_*` values `conftest.py` sets, so a v
 present only because a test supplied it.
 """
 
+import ipaddress
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -56,6 +58,30 @@ def compose(
     return subprocess.run(
         command, env=clean, capture_output=True, text=True, check=check, timeout=timeout
     )
+
+
+def free_subnets(count: int) -> list[ipaddress.IPv4Network]:
+    """`count` /24s under 10.214.0.0/16 that no network on this daemon overlaps: for a Compose
+    project of a test's own beside the H4 stack, whose control plane and edge are compose.yaml's
+    fixed subnets."""
+    names = subprocess.run(
+        ["docker", "network", "ls", "--quiet"], capture_output=True, text=True, check=True
+    ).stdout.split()
+    inspected = subprocess.run(
+        ["docker", "network", "inspect", *names], capture_output=True, text=True, check=True
+    ).stdout
+    held: list[ipaddress.IPv4Network] = []
+    for network in json.loads(inspected):
+        for entry in (network.get("IPAM") or {}).get("Config") or []:
+            if "Subnet" in entry and ":" not in entry["Subnet"]:
+                held.append(ipaddress.IPv4Network(entry["Subnet"]))
+    free = [
+        candidate
+        for candidate in ipaddress.IPv4Network("10.214.0.0/16").subnets(new_prefix=24)
+        if not any(candidate.overlaps(other) for other in held)
+    ]
+    assert len(free) >= count, f"fewer than {count} free /24s under 10.214.0.0/16"
+    return free[:count]
 
 
 def socket_gid(image: str) -> str:

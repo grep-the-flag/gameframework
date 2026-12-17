@@ -17,12 +17,14 @@ status, the same body and every header but `Date`.
 """
 
 import base64
+import ipaddress
 import json
 import math
 import re
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -38,6 +40,7 @@ from gameframework.services.sessions import (
 from ..stack.compose_cli import REQUIRED
 from .harness import (
     DECODE_ERROR,
+    PYTHON_IMAGE,
     STREAMING_WEB,
     Player,
     Stack,
@@ -76,8 +79,11 @@ def request(
     cookie: str | None = None,
     headers: list[tuple[str, str]] | None = None,
     request_id: str = "hygiene",
+    method: str = "GET",
+    data: str | None = None,
 ) -> dict[str, Any]:
     # `binding` is host-only at the framework's host: a browser sends it there and to no game.
+    # `data` is the body, sent with its length (M3 Task 20, PLAN-037).
     sent = [(REQUEST_ID_HEADER, request_id), *(headers or [])]
     pairs = [(SESSION_COOKIE_NAME, token), (BINDING_COOKIE_NAME, binding)]
     cookies = [f"{name}={value}" for name, value in pairs if value is not None]
@@ -85,7 +91,10 @@ def request(
         cookies.append(cookie)
     if cookies:
         sent.append(("Cookie", "; ".join(cookies)))
-    return {"method": "GET", "host": host, "path": path, "headers": [list(h) for h in sent]}
+    built = {"method": method, "host": host, "path": path, "headers": [list(h) for h in sent]}
+    if data is not None:
+        built["body"] = data
+    return built
 
 
 def body(response: Response) -> bytes:
@@ -744,3 +753,131 @@ def test_forward_auth_p95_over_1000_sequential_calls_is_under_50_ms(
     )
     assert len(timings) == 1000
     assert p95 < 50
+
+
+# --- 11. M3 Task 20, item (e): the client's own address, behind the proxy ---------------------
+# Ruled (Q5, S8; Daniel's ruling, PR 2): the API trusts the proxy's fixed address on `edge` alone
+# and reads the one X-Forwarded-For entry the proxy wrote, the entrypoints having dropped the
+# client's own (they trust no forwarded header). Five failures then block the client that made them
+# (ADR-0007), and nobody else. Last in the module: a block lasts 15 minutes, and its clients'
+# addresses are taken by nothing else here.
+
+WRONG_PASSWORD = "not the password"
+# Two further clients on the player network, at addresses the daemon gives nobody else here.
+PLAYER_NETWORK = ipaddress.ip_network(REQUIRED["GF_PLAYER_NETWORK_CIDR"])
+FAILING = {"five-failures": str(PLAYER_NETWORK[200]), "forged": str(PLAYER_NETWORK[201])}
+
+
+@contextmanager
+def another_client(player: Player, address: str) -> Generator[Player]:
+    """A second client on the player network beside the module's own, at `address`, removed
+    afterwards."""
+    name = f"{player.container}-{address.rsplit('.', 1)[-1]}"
+    docker(
+        "run", "--detach", "--name", name, "--network", player.network, "--ip", address,
+        "--entrypoint", "sleep", PYTHON_IMAGE, "600",
+    )  # fmt: skip
+    try:
+        yield Player(name, player.proxy_address, player.network)
+    finally:
+        docker("rm", "--force", name, check=False)
+
+
+def address_of(stack: Stack, client: Player) -> str:
+    return stack.inspect(client.container)["NetworkSettings"]["Networks"][client.network][
+        "IPAddress"
+    ]
+
+
+def presession(client: Player) -> tuple[str, str]:
+    """The pre-session token and cookie the login route requires (api-surface.md §2.2)."""
+    [answer] = client.send([request(FRAMEWORK_HOST, "/api/v1/auth/csrf")])
+    assert answer["status"] == 200, answer
+    [cookie] = [
+        value.split(";", 1)[0]
+        for value in values(answer["headers"], "Set-Cookie")
+        if value.startswith(f"{PRESESSION_COOKIE_NAME}=")
+    ]
+    return json.loads(body(answer))["csrf_token"], cookie
+
+
+def login(
+    username: str,
+    password: str,
+    csrf: tuple[str, str],
+    forwarded_for: str | None = None,
+) -> dict[str, Any]:
+    token, cookie = csrf
+    sent = [("X-CSRF-Token", token), ("Content-Type", "application/json")]
+    if forwarded_for is not None:
+        sent.append(("X-Forwarded-For", forwarded_for))
+    return request(
+        FRAMEWORK_HOST,
+        "/api/v1/auth/login",
+        cookie=cookie,
+        headers=sent,
+        method="POST",
+        data=json.dumps({"username": username, "password": password}),
+    )
+
+
+def outcome(answer: Response) -> tuple[int, str | None]:
+    return answer["status"], problem_code({"body": body(answer).decode()})
+
+
+def test_five_failures_from_one_player_do_not_block_a_second(
+    player: Player, seeded: dict[str, Any]
+) -> None:
+    # Player A's account, the one the seed gives a password.
+    username, password = seeded["players"]["a"]["username"], seeded["password"]
+    with another_client(player, FAILING["five-failures"]) as first:
+        csrf = presession(first)
+        failures = first.send([login(username, WRONG_PASSWORD, csrf) for _ in range(5)])
+        assert [outcome(answer) for answer in failures] == [(401, "invalid_credentials")] * 5
+        second = player.send([login(username, password, presession(player))])[0]
+        assert outcome(second) == (200, None), body(second)
+        # The control: the five did block someone — the client that made them.
+        again = first.send([login(username, password, csrf)])[0]
+        assert outcome(again) == (429, "source_blocked")
+
+
+def test_a_client_sent_x_forwarded_for_neither_blocks_nor_frees_anyone(
+    stack: Stack, player: Player, seeded: dict[str, Any]
+) -> None:
+    username, password = seeded["players"]["a"]["username"], seeded["password"]
+    second_address = address_of(stack, player)
+    with another_client(player, FAILING["forged"]) as first:
+        csrf = presession(first)
+        failures = first.send(
+            [login(username, WRONG_PASSWORD, csrf, second_address) for _ in range(5)]
+        )
+        assert [outcome(answer) for answer in failures] == [(401, "invalid_credentials")] * 5
+        # The failures named the second; the second still logs in.
+        second = player.send([login(username, password, presession(player))])[0]
+        assert outcome(second) == (200, None), body(second)
+        # The first is blocked, whomever it names now.
+        again = first.send([login(username, password, csrf, "198.51.100.77")])[0]
+        assert outcome(again) == (429, "source_blocked")
+
+
+def test_the_edge_overwrites_a_client_sent_x_forwarded_for(
+    stack: Stack, player: Player, seeded: dict[str, Any]
+) -> None:
+    # What reaches a backend is one entry, the client's own address on the player network, however
+    # many the client sent: one value, two in one field, two fields. A game's echo shows it; the
+    # API reads the same header from the same entrypoint (the cases above).
+    own = address_of(stack, player)
+    host, cookie = seeded["hosts"]["ahab"], token(seeded, "a")
+    sent = {
+        "one": [("X-Forwarded-For", "192.0.2.7")],
+        "two-in-one-field": [("X-Forwarded-For", "192.0.2.7, 203.0.113.9")],
+        "two-fields": [("X-Forwarded-For", "192.0.2.7"), ("X-Forwarded-For", "203.0.113.9")],
+    }
+    answers = player.send(
+        [request(host, "/headers", token=cookie, headers=extra) for extra in sent.values()]
+    )
+    seen = {
+        name: values(game_saw(answer), "X-Forwarded-For")
+        for name, answer in zip(sent, answers, strict=True)
+    }
+    assert seen == dict.fromkeys(sent, [own])

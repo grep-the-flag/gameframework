@@ -44,7 +44,7 @@ from gameframework.services.proxy_config import (
     TRAEFIK_PLUGIN,
 )
 
-from .compose_cli import COMPOSE_FILE, REPO, REQUIRED, compose
+from .compose_cli import COMPOSE_FILE, REPO, REQUIRED, compose, free_subnets
 
 # Live against the daemon: run by CI's integration job, never by backend-test.
 pytestmark = pytest.mark.integration
@@ -209,6 +209,9 @@ def proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Proxy]:
         "    }\n"
         "}\n"
     )
+    # compose.yaml fixes edge's subnet and the proxy's address on it (M3 Task 20, item (e)), which
+    # the session's H4 stack holds: this project takes a free range, the address in the same place.
+    [edge_subnet] = free_subnets(1)
     override = workdir / "override.yaml"
     override.write_text(
         f"""\
@@ -217,7 +220,14 @@ services:
     container_name: {container}
     ports: !override
       - "{LOOPBACK}::443"
+    networks:
+      edge:
+        ipv4_address: "{edge_subnet.network_address + 10}"
 networks:
+  edge:
+    ipam:
+      config: !override
+        - subnet: "{edge_subnet}"
   proxy-probe:
     name: {project}-probe
 """

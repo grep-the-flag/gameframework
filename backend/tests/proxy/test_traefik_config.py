@@ -189,7 +189,7 @@ _TERM = re.compile(r"^(!?)(Host|HostRegexp|PathPrefix)\(`([^`]*)`\)$")
 
 
 def _canonical(host: str) -> str:
-    """The host Traefik v3.8.0 matches on: the port stripped (request_decorator.go:50-64), then
+    """The host Traefik matches on: the port stripped (request_decorator.go:50-64), then
     trimmed and lowercased (request_decorator.go:39, types.CanonicalDomain in domains.go:56-57).
     A trailing dot is kept."""
     name, colon, _ = host.rpartition(":")
@@ -268,6 +268,106 @@ def test_a_player_network_that_is_not_one_cidr_is_refused_at_startup(
     with pytest.raises(ValidationError) as excinfo:
         Settings()  # type: ignore[call-arg]
     assert [error["loc"] for error in excinfo.value.errors()] == [("player_network_cidr",)]
+
+
+# --- M3 Task 20, item (n): the instance networks' pool -------------------------------------------
+# Ruled (Q13, N3): every per-instance network is a /28 out of GF_INSTANCE_NETWORK_POOL, default
+# 10.213.128.0/17, and the backend refuses to start with a player network that overlaps the pool,
+# 0.0.0.0/0 included — with one, rule 7's allowlist would admit a game's own address.
+
+RULED_POOL = "10.213.128.0/17"
+
+
+def test_the_instance_network_pool_defaults_to_the_ruled_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GF_INSTANCE_NETWORK_POOL", raising=False)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.instance_network_pool == ipaddress.ip_network(RULED_POOL)
+
+
+@pytest.mark.parametrize("pool", ["10.99.0.0/16", "172.30.4.0/28"])
+def test_the_instance_network_pool_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, pool: str
+) -> None:
+    monkeypatch.setenv("GF_INSTANCE_NETWORK_POOL", pool)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.instance_network_pool == ipaddress.ip_network(pool)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "10.213.128.1/17", "10.213.128.0/29", "10.213.128.0/32", "fd00:213::/48", "instances"],
+    ids=["blank", "host-bits", "narrower-than-28", "one-address", "ipv6", "name"],
+)
+def test_an_instance_network_pool_that_holds_no_ipv4_28_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # Daniel's ruling (PR 2): a pool that is not IPv4, or is narrower than a /28, holds no network
+    # of the ruled size, and is refused like a malformed one.
+    monkeypatch.setenv("GF_INSTANCE_NETWORK_POOL", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("instance_network_pool",)]
+
+
+@pytest.mark.parametrize(
+    ("pool", "cidr"),
+    [
+        (None, "0.0.0.0/0"),
+        (None, "10.0.0.0/8"),
+        (None, RULED_POOL),
+        (None, "10.213.200.0/24"),
+        (None, "10.213.255.240/28"),
+        ("172.30.0.0/16", "172.30.4.0/24"),
+        ("172.30.0.0/16", "0.0.0.0/0"),
+    ],
+    ids=[
+        "everything",
+        "around-the-pool",
+        "the-pool",
+        "inside-the-pool",
+        "the-pools-last-28",
+        "inside-a-configured-pool",
+        "everything-with-a-configured-pool",
+    ],
+)
+def test_a_player_network_overlapping_the_instance_pool_is_refused(
+    monkeypatch: pytest.MonkeyPatch, pool: str | None, cidr: str
+) -> None:
+    if pool is None:
+        monkeypatch.delenv("GF_INSTANCE_NETWORK_POOL", raising=False)
+    else:
+        monkeypatch.setenv("GF_INSTANCE_NETWORK_POOL", pool)
+    monkeypatch.setenv("GF_PLAYER_NETWORK_CIDR", cidr)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("player_network_cidr",)]
+
+
+@pytest.mark.parametrize(
+    ("pool", "cidr"),
+    [
+        (None, "198.51.100.0/24"),
+        (None, "10.213.0.0/17"),
+        (None, "2001:db8:5::/48"),
+        (None, "::/0"),
+        ("172.30.0.0/16", "10.213.200.0/24"),
+    ],
+    ids=["elsewhere", "beside-the-pool", "ipv6", "every-ipv6", "the-default-pool-not-configured"],
+)
+def test_a_player_network_beside_the_instance_pool_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, pool: str | None, cidr: str
+) -> None:
+    # The comparison is with the configured pool, and only within one address family: the
+    # instance networks are IPv4.
+    if pool is None:
+        monkeypatch.delenv("GF_INSTANCE_NETWORK_POOL", raising=False)
+    else:
+        monkeypatch.setenv("GF_INSTANCE_NETWORK_POOL", pool)
+    monkeypatch.setenv("GF_PLAYER_NETWORK_CIDR", cidr)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.player_network_cidr == ipaddress.ip_network(cidr)
 
 
 # --- HTTP routers per instance -------------------------------------------------------------------
@@ -496,7 +596,7 @@ def _empty_maps(value: Any, at: str = "") -> list[str]:
 
 @pytest.mark.parametrize("scenario", list(_SCENARIOS))
 def test_no_rendered_document_contains_an_empty_map(db_session: Session, scenario: str) -> None:
-    # Traefik v3.8.0 refuses the whole document over one empty map — "routers cannot be a standalone
+    # Traefik refuses the whole document over one empty map — "routers cannot be a standalone
     # element (type map[string]*dynamic.TCPRouter)" — and then serves no route at all, the
     # catch-all's included (found live, Task 8 Step 3). An empty `tls: {}` is the one exception
     # Traefik reads as "TLS with the defaults", and it is a router's option, not a map of elements.
@@ -531,6 +631,36 @@ def test_every_router_carries_the_configured_player_network(db_session: Session,
     for name, router in config["tcp"]["routers"].items():
         assert router["middlewares"] == [ALLOWLIST], name
     assert config["tcp"]["middlewares"][ALLOWLIST] == {"ipAllowList": {"sourceRange": [cidr]}}
+
+
+# --- M3 Task 20, item (e): what reaches a backend as the client's address -------------------------
+
+
+def test_no_middleware_touches_x_forwarded_for(db_session: Session) -> None:
+    # Daniel's ruling (PR 2): a client's X-Forwarded-For is removed by the entrypoints, which trust
+    # no forwarded header (test_compose.py), and the proxy then writes the one entry the API reads:
+    # the client's socket address. A headers middleware that sets the header to "" — the form
+    # first ruled — makes the proxy write no entry at all, measured on H4, and every login then
+    # counts against the proxy's own address (ADR-0007).
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert set(config["http"]["routers"]) == {
+        "gf-api",
+        "gf-frontend",
+        "gf-catch-all",
+        _name(instance),
+    }
+    named = [
+        name
+        for section in ("http", "tcp")
+        for name, middleware in config[section]["middlewares"].items()
+        if "x-forwarded-for" in json.dumps(middleware).lower()
+    ]
+    assert named == []
 
 
 # --- entrypoints ----------------------------------------------------------------------------------
@@ -851,7 +981,7 @@ def test_the_proxy_secret_appears_in_the_document_once(db_session: Session, secr
 
 def test_forward_auth_is_told_explicitly_to_trust_no_forwarded_header(db_session: Session) -> None:
     # Daniel's ruling: authorization is decided for exactly the host Traefik routed on. With
-    # `false`, Traefik v3.8.0's forwardAuth deletes every inbound X-Forwarded-* from the auth
+    # `false`, Traefik's forwardAuth deletes every inbound X-Forwarded-* from the auth
     # request and sets X-Forwarded-Host from the request's Host (pkg/middlewares/auth/forward.go,
     # writeHeader); unset takes the deprecated legacy path and logs a warning at every start. `is`,
     # not `==`: 0 is not the documented value.

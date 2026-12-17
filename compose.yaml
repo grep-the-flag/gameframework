@@ -36,6 +36,15 @@ x-backend-environment: &backend-environment
   # The secret Traefik sends on every poll of /internal/traefik-config (ADR-0008), the one the
   # proxy's providers.http flag below carries; the backend compares the two (M3 Task 6).
   GF_PROXY_SECRET: ${GF_PROXY_SECRET:?set GF_PROXY_SECRET in .env}
+  # The one peer whose X-Forwarded-For the API reads (ADR-0007): the proxy, at its fixed address on
+  # edge (below), as one /32. The stack's own address, not an operator's choice, like GF_AGENT_URL;
+  # a JSON list, the form Settings reads. Every other peer — the development overlay's direct port
+  # included — is its own source.
+  GF_TRUSTED_PROXIES: '["10.213.1.10/32"]'
+  # The pool every per-instance network is a /28 of (contract §3.3), which the player network may
+  # not overlap (ADR-0008 rule 7): the backend refuses to start with one that does. The agent
+  # takes the same variable (below).
+  GF_INSTANCE_NETWORK_POOL: &instance-network-pool ${GF_INSTANCE_NETWORK_POOL:-10.213.128.0/17}
   # GF_DATA_DIR is deliberately absent: the image fixes the container path and the data volume is
   # mounted there (backend/Dockerfile).
 
@@ -111,6 +120,11 @@ services:
       - appdata:/var/lib/gameframework:ro
     networks:
       - control-plane
+    # A peer on every instance's management network (contract §3.3) routes for nobody. The IPv6
+    # key is not set: a host whose kernel has IPv6 off has none, and a container setting it does
+    # not start.
+    sysctls:
+      net.ipv4.ip_forward: 0
     # worker.py ends the process on an unexpected error and leaves the restart to the runtime.
     restart: unless-stopped
     depends_on:
@@ -129,6 +143,8 @@ services:
     # user may bind only with this. Stated here rather than left to a daemon default.
     sysctls:
       net.ipv4.ip_unprivileged_port_start: 0
+      # A peer on every instance's callback network routes for nobody (the worker's sysctl).
+      net.ipv4.ip_forward: 0
     # The agent reports the ingress's health from this, and the preflight's callback check reads
     # it (contract §6). It probes the loopback-only health listener, never the games' port.
     healthcheck:
@@ -158,6 +174,9 @@ services:
       target: proxy
     container_name: &peer-proxy gameframework-traefik
     command:
+      # No forwardedHeaders.trustedIPs and no forwardedHeaders.insecure on any entrypoint: trusting
+      # no source, Traefik drops every X-Forwarded-* a client sends, so the X-Forwarded-For the API
+      # reads is the one entry the proxy writes, the client's socket address (GF_TRUSTED_PROXIES).
       - --entrypoints.web.address=:80
       - --entrypoints.websecure.address=:443
       # ADR-0008 rule 1 on every entrypoint: forwardAuth's authResponseHeaders and the headers
@@ -192,9 +211,16 @@ services:
       interval: 5s
       timeout: 3s
       retries: 3
+    # A peer on every instance's proxy networks proxies through sockets and routes for nobody (the
+    # worker's sysctl). The agent's recreation carries it with the rest of the host configuration.
+    sysctls:
+      net.ipv4.ip_forward: 0
+    # A fixed address on edge, the one the API trusts (GF_TRUSTED_PROXIES above); the agent's
+    # recreation keeps it (contract §5.6).
     networks:
-      - edge
-      - proxy-probe
+      edge:
+        ipv4_address: 10.213.1.10
+      proxy-probe: {}
 
   # The React build served by its own nginx (ADR-0021), so a frontend release never restarts the
   # backend.
@@ -241,6 +267,9 @@ services:
       GF_AGENT_PEER_WORKER: *peer-worker
       GF_AGENT_PEER_INGRESS: *peer-ingress
       GF_AGENT_PEER_PROXY: *peer-proxy
+      # The pool every per-instance network it creates is a /28 of (contract §3.3, §11), the
+      # backend's variable; it refuses to start while a network it manages lies outside it.
+      GF_AGENT_INSTANCE_NETWORK_POOL: *instance-network-pool
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     # The agent's health route on the one address it listens on, read from its own setting inside
@@ -256,7 +285,12 @@ services:
       proxy-probe: {}
 
 networks:
-  edge: {}
+  # A fixed subnet, so that the proxy's address on it is fixed, beside the control plane's; neither
+  # lies in the instance networks' pool.
+  edge:
+    ipam:
+      config:
+        - subnet: 10.213.1.0/24
   # Internal: nothing on the control plane needs a route out — the agent pulls images through the
   # daemon, not the network — and nothing outside reaches PostgreSQL or the agent through it.
   control-plane:

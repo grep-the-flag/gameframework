@@ -2,9 +2,10 @@ import sys
 
 import docker
 import uvicorn
-from docker.errors import DockerException
+from docker.errors import APIError, DockerException
 from pydantic import ValidationError
 from requests.exceptions import ConnectionError as RuntimeConnectionError
+from requests.exceptions import ReadTimeout
 
 from gfagent.config import Settings
 from gfagent.driver_docker import DockerDriver, Peers, ProxySettings, networks_outside_the_pool
@@ -15,14 +16,25 @@ def _refuse_networks_outside_the_pool(settings: Settings) -> None:
     """M3 Task 20, S5: no start while a network the agent manages lies outside the pool, each
     named. A daemon that cannot be reached is no reason not to start (contract §7), and then the
     check has not run, which is said (Daniel's ruling, PR 2): only a misconfiguration keeps the
-    daemon away at start, and the restart that corrects it runs the check."""
+    daemon away at start, and the restart that corrects it runs the check. A listing that times
+    out is such a daemon. One that answers the listing with an error was reached: the check is
+    owed, so that error ends the start."""
     try:
         client = docker.from_env()
         try:
             outside = networks_outside_the_pool(client, settings.instance_network_pool)
         finally:
             client.close()
-    except (DockerException, RuntimeConnectionError):
+    except APIError as error:
+        # Before the clause below: an `APIError` is a `DockerException` too.
+        print(
+            "gfagent: refusing to start, the Docker daemon answered the check of its networks "
+            f"against GF_AGENT_INSTANCE_NETWORK_POOL with an error: {error.status_code} "
+            f"{error.explanation}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+    except (DockerException, RuntimeConnectionError, ReadTimeout):
         print(
             "gfagent: the Docker daemon cannot be reached; the networks it manages were not "
             "checked against GF_AGENT_INSTANCE_NETWORK_POOL",

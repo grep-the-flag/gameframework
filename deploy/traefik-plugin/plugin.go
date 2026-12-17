@@ -30,9 +30,10 @@ import (
 )
 
 // The framework's cookies, by the names api-surface.md §2.2 makes contract (ADR-0007's session
-// cookie and its pre-session cookie).
+// cookie, the binding beside it and its pre-session cookie).
 const (
 	sessionCookieName    = "__Secure-gf_session"
+	bindingCookieName    = "__Host-gf_binding"
 	presessionCookieName = "__Host-gf_presession"
 )
 
@@ -162,7 +163,7 @@ func unhex(c byte) byte {
 // --- Rule 2 ---
 
 func isFrameworkCookie(name string) bool {
-	return name == sessionCookieName || name == presessionCookieName
+	return name == sessionCookieName || name == bindingCookieName || name == presessionCookieName
 }
 
 // cookieName is the name of one name=value pair, trimmed; a pair without "=" has the empty name,

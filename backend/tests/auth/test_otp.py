@@ -73,9 +73,14 @@ from gameframework.db.models.runs import EventRun, RunStatus
 from gameframework.services.passwords import hash_password
 from gameframework.services.secrets import ensure_signing_key
 
-from ..conftest import make_event_run, make_participation, make_team, make_user
+from ..conftest import (
+    make_event_run,
+    make_participation,
+    make_team,
+    make_user,
+    present_session,
+)
 
-SESSION_COOKIE = "__Secure-gf_session"
 _ALGORITHM = "HS256"
 
 
@@ -109,7 +114,7 @@ def _authenticate(client: TestClient, db_session: Session, user: User) -> Sessio
         "exp": int(session_row.expires_at.timestamp()),
     }
     token = jwt.encode(claims, key, algorithm=_ALGORITHM)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
     return session_row
 
 

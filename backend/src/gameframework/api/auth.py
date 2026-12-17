@@ -165,7 +165,7 @@ def login(
         register_failure(db, source, settings.block_window_minutes)
         raise ProblemError(401, "invalid_credentials")
 
-    token, _session_row = issue_session(db, user, settings)
+    token, session_row = issue_session(db, user, settings)
 
     if user.username == INITIAL_ADMIN_USERNAME and user.role is Role.admin:
         # data-model.md §5 / ADR-0007: removed on this account's first
@@ -200,7 +200,7 @@ def login(
             details={},
         )
 
-    set_session_cookie(response, token, settings)
+    set_session_cookie(response, token, session_row.id, settings)
     response.delete_cookie(
         PRESESSION_COOKIE_NAME,
         path="/",
@@ -369,6 +369,6 @@ def change_password(
     # reset between them and block the machine on the fifth.
     register_full_success(db, source)
 
-    token, _new_session_row = issue_session(db, auth.user, settings)
-    set_session_cookie(response, token, settings)
+    token, new_session_row = issue_session(db, auth.user, settings)
+    set_session_cookie(response, token, new_session_row.id, settings)
     return PasswordChangeResponse()

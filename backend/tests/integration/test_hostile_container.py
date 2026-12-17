@@ -503,12 +503,18 @@ def through_the_edge(world: World) -> dict[str, dict[str, Any]]:
         "h-pair": (world.host["h-pair"], "/act", "team-a"),
         "a-pair": (world.host["a-pair"], "/whoami", "team-c"),
     }
-    plain = {n: request(h, p, token=world.session[t]) for n, (h, p, t) in asked.items()}
+
+    def as_a_browser(name: str, **more: Any) -> dict[str, Any]:
+        host, path, team = asked[name]
+        binding = world.binding[team] if host == FRAMEWORK_HOST else None
+        return request(host, path, token=world.session[team], binding=binding, **more)
+
+    plain = {name: as_a_browser(name) for name in asked}
     forged = {
-        f"{n}, forwarded for a player": request(
-            h, p, token=world.session[t], headers=[("X-Forwarded-For", A_PLAYERS_ADDRESS)]
+        f"{name}, forwarded for a player": as_a_browser(
+            name, headers=[("X-Forwarded-For", A_PLAYERS_ADDRESS)]
         )
-        for n, (h, p, t) in asked.items()
+        for name in asked
     }
     return plain | forged
 

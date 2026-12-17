@@ -33,6 +33,7 @@ from gameframework.services.passwords import hash_password
 from ..conftest import make_user
 
 SESSION_COOKIE = "__Secure-gf_session"
+BINDING_COOKIE = "__Host-gf_binding"
 
 
 def _login(client: TestClient, username: str, password: str) -> None:
@@ -150,7 +151,8 @@ def test_role_change_deletes_sid_rows_and_the_old_token_is_refused(
     target = _make_staff(db_session, Role.gameadmin, target_password)
     _login(client, target.username, target_password)
     old_token = client.cookies.get(SESSION_COOKIE)
-    assert old_token is not None
+    old_binding = client.cookies.get(BINDING_COOKIE)
+    assert old_token is not None and old_binding is not None
 
     sessions_before = (
         db_session.execute(select(SessionModel).where(SessionModel.user_id == target.id))
@@ -174,7 +176,9 @@ def test_role_change_deletes_sid_rows_and_the_old_token_is_refused(
     assert len(sessions_after) == 0
 
     client.cookies.clear()
+    # The old session's own pair, so that it is the revocation that refuses it.
     client.cookies.set(SESSION_COOKIE, old_token)
+    client.cookies.set(BINDING_COOKIE, old_binding)
     refused = client.get("/api/v1/auth/session")
 
     assert refused.status_code == 401

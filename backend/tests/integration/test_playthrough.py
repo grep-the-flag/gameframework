@@ -227,7 +227,7 @@ def test_the_players_machine_has_ssh_and_knows_where_the_games_are(machine: Mach
     early.leave()
 
     assert tried.returncode == 255
-    assert "tcp.event.test port 20000: Connection refused" in tried.stderr
+    assert f"{REQUIRED['GF_PLAYER_TCP_HOST']} port 20000: Connection refused" in tried.stderr
 
 
 # ==================================================================== two teams

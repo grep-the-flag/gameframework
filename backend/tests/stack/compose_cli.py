@@ -24,10 +24,12 @@ HEALTHCHECKED = LEDGER - {"worker"}
 
 # Every variable the stack refuses to start without, each with a value of its form.
 REQUIRED = {
-    "GF_FRONTEND_ORIGIN": "https://app.event.test",
-    "GF_COOKIE_DOMAIN": "event.test",
-    "GF_PLAYER_TCP_HOST": "tcp.event.test",
-    "GF_EVENT_DOMAIN": "event.test",
+    # An event domain of three labels, the corporate shape: it has a parent a page may set a cookie
+    # for, which a two-label domain has not (test_proxy_hygiene.py, the planted cookie).
+    "GF_FRONTEND_ORIGIN": "https://app.ctf.event.test",
+    "GF_COOKIE_DOMAIN": "ctf.event.test",
+    "GF_PLAYER_TCP_HOST": "tcp.ctf.event.test",
+    "GF_EVENT_DOMAIN": "ctf.event.test",
     "GF_TCP_PORT_RANGE": "20000-20099",
     "GF_PLAYER_NETWORK_CIDR": "198.51.100.0/24",
     "GF_AGENT_SECRET": "s" * 40,

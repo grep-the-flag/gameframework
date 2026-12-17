@@ -75,7 +75,7 @@ DENIAL_DETAIL = "This request is not authorized."
 
 
 def canonical_host(value: str) -> str:
-    """The host Traefik v3.8.0 routes on, from the Host it copies into X-Forwarded-Host: surrounding
+    """The host Traefik routes on, from the Host it copies into X-Forwarded-Host: surrounding
     whitespace and a port stripped, lowercased (request_decorator.go:39 and 50-64,
     domains.go:56-57), and one trailing dot dropped, which its Host matcher accepts (muxer.go:47,
     matcher.go:119-124).
@@ -96,7 +96,7 @@ class ForwardAuthGranted(BaseModel):
 def _authorize(request: Request, db: DbSession, settings: Settings) -> tuple[uuid.UUID, User] | str:
     """The caller's team and user when the request may reach its host; otherwise the reason it may
     not, for the log."""
-    values = named_cookie_values(request.headers.get("cookie", ""), SESSION_COOKIE_NAME)
+    values = named_cookie_values(request, SESSION_COOKIE_NAME)
     if not values:
         return "session_missing"
     if len(values) > 1:
@@ -105,7 +105,7 @@ def _authorize(request: Request, db: DbSession, settings: Settings) -> tuple[uui
         revoke_presented_sessions(db, values, settings)
         return "session_ambiguous"
     try:
-        claims = decode_token(request.cookies[SESSION_COOKIE_NAME], settings)
+        claims = decode_token(values[0], settings)
     except InvalidSessionToken:
         return "session_invalid"
     session_row = db.get(SessionModel, uuid.UUID(str(claims["sid"])))

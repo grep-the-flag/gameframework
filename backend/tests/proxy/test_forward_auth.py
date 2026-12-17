@@ -21,7 +21,7 @@ That half is Traefik's, bound in test_traefik_config.py and live in tests/stack/
 that the backend decides on that header and on no other a client can make Traefik copy through.
 Traefik copies the Host as the client spelled it and routes on its canonical form, so the backend
 compares that form too: whitespace and a port stripped, lowercased, one trailing dot dropped
-(Traefik v3.8.0, request_decorator.go:39 and 50-64, domains.go:56-57, muxer.go:47,
+(Traefik, request_decorator.go:39 and 50-64, domains.go:56-57, muxer.go:47,
 matcher.go:119-124).
 
 The fixture world runs two games. Game B's rows are created before game A's, so an implementation
@@ -429,6 +429,32 @@ def test_every_denial_is_the_one_answer_and_only_the_log_names_the_reason(
     assert _without_date(denied) == _without_date(reference)
     logged = [(r.name, r.levelno, r.getMessage()) for r in caplog.records if r.name == LOGGER]
     assert logged == [(LOGGER, logging.WARNING, f"forward-auth denied: {reason}")]
+
+
+@pytest.mark.parametrize("cookie", [SESSION, f"a=1; {SESSION}"], ids=["alone", "after-another"])
+def test_a_bare_session_cookie_name_gets_the_one_denial(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    caplog: pytest.LogCaptureFixture,
+    cookie: str,
+) -> None:
+    # A chunk without `=` is a cookie with the empty name (M3 Task 20, item (g)): no session
+    # cookie arrived, and the answer is the same one as for an unknown host.
+    reference = _ask(
+        raw_client, _session(_token(db_session, world.player_a)), UNKNOWN_HOST, request_id="deny"
+    )
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG):
+        denied = _ask(raw_client, cookie, HOST_A, request_id="deny")
+
+    assert denied.status_code == 403
+    assert denied.content == reference.content
+    assert _without_date(denied) == _without_date(reference)
+    logged = [r.getMessage() for r in caplog.records if r.name == LOGGER]
+    assert logged == ["forward-auth denied: session_missing"]
 
 
 def test_the_running_run_is_the_negative_case_of_the_pause_gate(

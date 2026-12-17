@@ -127,6 +127,11 @@ from gameframework.db.session import get_session
 from gameframework.main import app
 from gameframework.services import jobs, start_job
 from gameframework.services.preflight import pinned_reference
+from gameframework.services.sessions import (
+    BINDING_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    session_binding,
+)
 
 from .fake_agent import FakeAgent
 
@@ -482,6 +487,13 @@ def make_user(db_session: Session, **overrides: object) -> User:
     db_session.add(user)
     db_session.commit()
     return user
+
+
+def present_session(client: TestClient, token: str, sid: uuid.UUID) -> None:
+    """Puts in `client`'s jar the two cookies a login sets — the session cookie and the binding the
+    API requires beside it (ADR-0007, Session model) — for a test that mints the session itself."""
+    client.cookies.set(SESSION_COOKIE_NAME, token)
+    client.cookies.set(BINDING_COOKIE_NAME, session_binding(sid, get_settings()))
 
 
 def make_event_definition(db_session: Session, **overrides: object) -> EventDefinition:

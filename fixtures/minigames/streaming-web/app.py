@@ -10,10 +10,12 @@ through on each path:
 - GET /events: server-sent events, one every quarter second, until the client goes;
 - GET /headers: every request header that arrived, name and value in order, as JSON — what the
   proxy-hygiene suite (M3 Task 8 Step 3) reads to show what reached the game — with a forged
-  pre-session cookie planted beside the others;
-- GET /plant?value=<v>&path=<p>: a page whose script plants a cookie of the session's name,
-  `__Secure-gf_session=<v>`, for the parent domain at Path <p> through `document.cookie` — the
-  client-side half of cookie planting, which no proxy rule can see (ADR-0007; M3 Task 8 Step 3);
+  pre-session cookie and a forged session binding planted beside the others;
+- GET /plant?value=<v>&path=<p>&above=<n>[&later=1]: a page whose script plants a cookie of the
+  session's name, `__Secure-gf_session=<v>`, for the parent domain <n> labels above its own host,
+  at Path <p>, through `document.cookie` — at once, or with `later` when its `plant()` is called:
+  the client-side half of cookie planting, which no proxy rule can see (ADR-0007; M3 Task 8
+  Step 3);
 - every other path: the Cookie fields that arrived, as JSON.
 
 Every request is logged to stdout, so a test can show what never reached the game.
@@ -35,15 +37,24 @@ SET_COOKIES = [
     "__Secure-gf_session=forged; Path=/; Secure; HttpOnly",
     "game=1; Path=/",
 ]
-HEADERS_SET_COOKIES = [*SET_COOKIES, "__Host-gf_presession=forged; Path=/; Secure"]
-# The value and the Path come from the query string; the parent domain from the page's own host.
+HEADERS_SET_COOKIES = [
+    *SET_COOKIES,
+    "__Host-gf_presession=forged; Path=/; Secure",
+    "__Host-gf_binding=forged; Path=/; Secure",
+]
+# The value and the Path come from the query string; the parent domain is the page's own host with
+# `above` labels taken off its front. With `later` the page plants when told to: a page loaded
+# while the player held a session, and still open after they logged out.
 PLANT = b"""<!doctype html>
 <title>plant</title>
 <script>
 const query = new URLSearchParams(location.search);
-const parent = location.hostname.split(".").slice(1).join(".");
-document.cookie = "__Secure-gf_session=" + query.get("value") + "; Domain=" + parent
-  + "; Path=" + query.get("path") + "; Secure; SameSite=Lax";
+function plant() {
+  const parent = location.hostname.split(".").slice(Number(query.get("above"))).join(".");
+  document.cookie = "__Secure-gf_session=" + query.get("value") + "; Domain=" + parent
+    + "; Path=" + query.get("path") + "; Secure; SameSite=Lax";
+}
+if (!query.has("later")) plant();
 </script>
 """
 

@@ -389,7 +389,7 @@ from gameframework.db.models.runs import EventParticipation, EventRun, ExportSta
 from gameframework.db.models.runtime import InstanceHealth, MinigameInstance, SolveMode
 from gameframework.db.session import get_engine
 from gameframework.services.passwords import hash_password
-from gameframework.services.sessions import issue_session
+from gameframework.services.sessions import issue_session, session_binding
 from sqlalchemy.orm import Session
 
 domain = sys.argv[1]
@@ -443,6 +443,11 @@ with Session(get_engine()) as db:
         ))
     db.flush()
     active = {"a": "ahab", "b": "gone", "c": None, "d": "moby", "e": None}
+
+    def session_of(user):
+        token, row = issue_session(db, user, settings)
+        return {"token": token, "binding": session_binding(row.id, settings)}
+
     out = {
         "run_id": str(run.id),
         "instances": {game: str(row.id) for game, row in instances.items()},
@@ -473,11 +478,15 @@ with Session(get_engine()) as db:
                 team_id=team.id, challenge_id=challenge.id, state=state, provision_attempts=0,
             ))
         db.commit()
-        token, _ = issue_session(db, user, settings)
         out["players"][label] = {
-            "user": str(user.id), "team": str(team.id), "token": token,
-            "username": user.username,
+            "user": str(user.id), "team": str(team.id), "username": user.username,
         }
+        if label == "e":
+            # The other user of the planted cookie: its sessions are the ones a test plants in a
+            # browser, each its own, so that a case which revokes one leaves the others live.
+            out["plants"] = [session_of(user) for _ in range(4)]
+        else:
+            out["players"][label].update(session_of(user))
     out["password"] = PASSWORD
     print(json.dumps(out))
 """
@@ -612,7 +621,7 @@ def ssh_client(
 
 # --- Task 8 Step 3: what Traefik made of the backend's configuration ---------------------------
 
-# The line Traefik v3.8.0 logs when it refuses a polled document; it then keeps the last one it
+# The line Traefik logs when it refuses a polled document; it then keeps the last one it
 # accepted, so a refusal shows here and not in what the edge answers.
 DECODE_ERROR = "cannot decode configuration data"
 POLL = '"GET /internal/traefik-config HTTP/1.1" 200'
@@ -803,7 +812,7 @@ class DevTools:
         cookies = self.call("Network.getAllCookies")["cookies"]
         return [
             {key: c[key] for key in ("name", "value", "domain", "path", "httpOnly")}
-            for c in cookies if c["name"] == "__Secure-gf_session"
+            for c in cookies if c["name"] in ("__Secure-gf_session", "__Host-gf_binding")
         ]
 
 
@@ -815,9 +824,10 @@ try:
     tools.call("Network.enable")
     framework, game = f"https://{config['framework']}", f"https://{config['game']}"
     records = []
-    for case, path in config["cases"].items():
+    for case, plan in config["cases"].items():
         tools.call("Network.clearBrowserCookies")
         record = {"case": case, "browser": version.get("Browser")}
+        path = plan["path"]
         probe = path.rstrip("/") + "/probe"
         # Login through the real route, from a page of the framework's origin.
         tools.navigate(f"{framework}/")
@@ -832,10 +842,30 @@ try:
         record["control_api"] = tools.fetch("/api/v1/auth/session")
         tools.navigate(f"{game}/")
         record["control_game"] = tools.fetch(probe)
-        # The game's page plants the other user's session for the parent domain.
-        tools.navigate(f"{game}/plant?value={config['planted']}&path={path}")
+        # The game's page plants the other user's session for a parent domain of its host.
+        plant = f"{game}/plant?value={plan['planted']}&path={path}&above={plan.get('above', 1)}"
+        page = tools
+        if plan.get("logout"):
+            # Opened in a tab of its own while the player holds a session, and still there, to
+            # plant, after they logged out: the proxy serves a game to no one without a session.
+            target = http("PUT", "/json/new?about:blank")
+            page = DevTools(target["webSocketDebuggerUrl"])
+            page.call("Page.enable")
+            page.navigate(f"{plant}&later=1")
+            tools.navigate(f"{framework}/")
+            csrf = tools.fetch("/api/v1/auth/csrf")
+            record["logout"] = tools.fetch(
+                "/api/v1/auth/logout", "POST",
+                {"X-CSRF-Token": json.loads(csrf["body"])["csrf_token"]},
+            )
+            record["jar_after_logout"] = tools.jar()
+            planted = page.call("Runtime.evaluate", expression="plant()")
+            if "exceptionDetails" in planted:
+                raise RuntimeError(f"plant: {planted['exceptionDetails']}")
+        else:
+            page.navigate(plant)
         record["jar_after_plant"] = tools.jar()
-        record["game_after"] = tools.fetch(probe)
+        record["game_after"] = page.fetch(probe)
         tools.navigate(f"{framework}/")
         record["api_first"] = tools.fetch("/api/v1/auth/session")
         record["jar_after_first"] = tools.jar()
@@ -1053,7 +1083,7 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
 
 
 # Run inside the backend container as `python - <config>`: the player logs in through the real
-# route, and the session cookie is printed — to the harness, never to a log.
+# route, and the session cookie and its binding are printed — to the harness, never to a log.
 LOGIN = """\
 import json, sys
 
@@ -1069,8 +1099,9 @@ with TestClient(app, base_url=config["origin"], client=("127.0.0.1", 50000)) as 
         json={"username": config["username"], "password": config["password"]},
     )
     assert login.status_code == 200, login.text
-    cookie = next(c.value for c in client.cookies.jar if c.name == "__Secure-gf_session")
-    print(json.dumps({"cookie": cookie}))
+    jar = {c.name: c.value for c in client.cookies.jar}
+    cookies = {"cookie": jar["__Secure-gf_session"], "binding": jar.get("__Host-gf_binding", "")}
+    print(json.dumps(cookies))
 """
 
 

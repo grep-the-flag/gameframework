@@ -5,6 +5,8 @@ the task plan calls load-bearing — lives in `api/deps.py`, where FastAPI's
 not need them: minting, decoding, and sliding renewal.
 """
 
+import hashlib
+import hmac
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,10 +17,11 @@ from sqlalchemy.orm import Session as DbSession
 from gameframework.config import Settings
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.db.models.identity import User
-from gameframework.services.secrets import csrf_key, ensure_signing_key
+from gameframework.services.secrets import binding_key, csrf_key, ensure_signing_key
 
 SESSION_COOKIE_NAME = "__Secure-gf_session"
 PRESESSION_COOKIE_NAME = "__Host-gf_presession"
+BINDING_COOKIE_NAME = "__Host-gf_binding"
 _ALGORITHM = "HS256"
 SESSION_TTL = timedelta(hours=12)
 RENEWAL_THRESHOLD = timedelta(hours=2)
@@ -129,6 +132,14 @@ def decode_token(token: str, settings: Settings) -> dict[str, object]:
         )
     except jwt.InvalidTokenError as exc:
         raise InvalidSessionToken from exc
+
+
+def session_binding(sid: uuid.UUID | str, settings: Settings) -> str:
+    """The value of the `__Host-` cookie that goes with a session cookie (ADR-0007 "Session
+    model"): a keyed MAC over the session's `sid` under `binding_key()`. Nothing is stored — the
+    server recomputes it, and the session row says whether the session is live."""
+    key = binding_key(ensure_signing_key(settings))
+    return hmac.new(key, str(sid).encode(), hashlib.sha256).hexdigest()
 
 
 def mint_csrf_token(binding: str, expires_at: datetime, settings: Settings) -> str:

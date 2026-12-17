@@ -59,7 +59,13 @@ from gameframework.services.blocking import (
 from gameframework.services.passwords import hash_password
 from gameframework.services.secrets import ensure_signing_key
 
-from ..conftest import make_event_run, make_participation, make_team, make_user
+from ..conftest import (
+    make_event_run,
+    make_participation,
+    make_team,
+    make_user,
+    present_session,
+)
 
 SESSION_COOKIE = "__Secure-gf_session"
 _ALGORITHM = "HS256"
@@ -141,7 +147,7 @@ def _authenticate(client: TestClient, db_session: Session, user: User) -> Sessio
         "exp": int(session_row.expires_at.timestamp()),
     }
     token = jwt.encode(claims, key, algorithm=_ALGORITHM)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
     return session_row
 
 
@@ -317,17 +323,17 @@ def test_established_session_from_a_blocked_source_keeps_working(db_session: Ses
         # `GET /auth/csrf` binds to the live session once one exists
         # (Task 3 "session-optional resolver"), which is right for a
         # mutating call on that session but wrong for the public,
-        # pre-session `POST /auth/login` calls below — so the session
-        # cookie is set aside for the five failed attempts and restored
+        # pre-session `POST /auth/login` calls below — so the session's
+        # cookies are set aside for the five failed attempts and restored
         # only for the final read, exactly as an attacker's fresh guesses
         # would carry no session cookie of their own.
-        session_cookie = blocked_source.cookies.get(SESSION_COOKIE)
+        session_cookies = dict(blocked_source.cookies)
         blocked_source.cookies.clear()
 
         for _ in range(5):
             _fail_login(blocked_source, other_username)
 
-        blocked_source.cookies.set(SESSION_COOKIE, session_cookie)
+        blocked_source.cookies.update(session_cookies)
         response = blocked_source.get("/api/v1/auth/session")
         assert response.status_code == 200
         assert response.json()["user_id"] == str(admin.id)

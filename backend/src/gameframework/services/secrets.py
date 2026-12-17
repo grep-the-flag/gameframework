@@ -51,6 +51,8 @@ _KEY_FILENAME = "session-signing.key"
 _KEY_LENGTH = 32
 _CSRF_KEY_INFO = b"gameframework-csrf-v1"
 _CSRF_KEY_LENGTH = 32
+_BINDING_KEY_INFO = b"gameframework-binding-v1"
+_BINDING_KEY_LENGTH = 32
 _CALLBACK_KEY_INFO = b"gameframework-callback-v1"
 _CALLBACK_KEY_LENGTH = 32
 
@@ -139,6 +141,19 @@ def csrf_key(signing_key: bytes) -> bytes:
         length=_CSRF_KEY_LENGTH,
         salt=None,
         info=_CSRF_KEY_INFO,
+    )
+    return hkdf.derive(signing_key)
+
+
+def binding_key(signing_key: bytes) -> bytes:
+    """`csrf_key`'s construction under a label of its own: the key of the MAC that binds a
+    session's `__Host-` cookie to its `sid` (ADR-0007 "Session model"). A rotation of the signing
+    key ends every binding together with the session it belongs to."""
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=_BINDING_KEY_LENGTH,
+        salt=None,
+        info=_BINDING_KEY_INFO,
     )
     return hkdf.derive(signing_key)
 

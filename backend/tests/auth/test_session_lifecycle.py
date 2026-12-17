@@ -37,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import jwt
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
@@ -45,10 +46,12 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.services.passwords import hash_password
 from gameframework.services.secrets import ensure_signing_key
+from gameframework.services.sessions import issue_session, session_binding
 
-from ..conftest import make_user
+from ..conftest import make_user, present_session
 
 SESSION_COOKIE = "__Secure-gf_session"
+BINDING_COOKIE = "__Host-gf_binding"
 _ALGORITHM = "HS256"
 
 
@@ -129,7 +132,7 @@ def test_session_cookie_with_broken_signature_is_refused_with_session_invalid(
         "exp": int(session_row.expires_at.timestamp()),
     }
     token = jwt.encode(claims, wrong_key, algorithm=_ALGORITHM)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
 
     response = client.get("/api/v1/auth/session")
 
@@ -149,7 +152,7 @@ def test_revoked_sid_refused_on_next_read_request(client: TestClient, db_session
     db_session.add(session_row)
     db_session.commit()
     token = _mint_token(user, session_row)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
 
     db_session.delete(session_row)
     db_session.commit()
@@ -174,7 +177,7 @@ def test_expired_session_token_is_refused_with_session_invalid(
     db_session.add(session_row)
     db_session.commit()
     token = _mint_token(user, session_row)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
 
     response = client.get("/api/v1/auth/session")
 
@@ -195,7 +198,7 @@ def test_sliding_renewal_reissues_same_sid_under_two_hours_remaining(
     db_session.add(session_row)
     db_session.commit()
     token = _mint_token(user, session_row)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
 
     response = client.get("/api/v1/auth/session")
 
@@ -222,7 +225,7 @@ def test_no_renewal_when_more_than_two_hours_remain(
     db_session.add(session_row)
     db_session.commit()
     token = _mint_token(user, session_row)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
 
     response = client.get("/api/v1/auth/session")
 
@@ -248,7 +251,7 @@ def test_password_change_deletes_session_row(client: TestClient, db_session: Ses
     db_session.commit()
     assert db_session.get(SessionModel, session_row.id) is not None
     token = _mint_token(user, session_row)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
 
     response = client.post(
         "/api/v1/auth/password",
@@ -289,7 +292,7 @@ def test_password_change_deletes_every_session_the_user_holds(
     db_session.commit()
 
     token = _mint_token(user, caller_session)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, caller_session.id)
 
     response = client.post(
         "/api/v1/auth/password",
@@ -314,6 +317,47 @@ def test_duplicate_session_cookie_answered_401_and_stays_401(client: TestClient)
     assert second.json()["code"] == "session_cookie_ambiguous"
 
 
+@pytest.mark.parametrize(
+    "header", [SESSION_COOKIE, f"a=1; {SESSION_COOKIE}"], ids=["alone", "after-another"]
+)
+def test_a_session_cookie_name_without_a_value_is_no_session(
+    client: TestClient, header: str
+) -> None:
+    """A chunk without `=` is a cookie with the empty name, as the proxy plugin and Starlette read
+    it, so no session cookie arrived (M3 Task 20, item (g))."""
+    response = client.get("/api/v1/auth/session", headers={"Cookie": header})
+
+    assert response.status_code == 401
+    assert response.json()["code"] == "session_required"
+
+
+def test_a_name_without_a_value_beside_a_session_is_not_a_second_session(
+    client: TestClient, db_session: Session
+) -> None:
+    user = make_user(db_session, role=Role.admin, must_change_password=False)
+    token, session_row = issue_session(db_session, user, get_settings())
+    binding = session_binding(session_row.id, get_settings())
+    header = f"{SESSION_COOKIE}; {SESSION_COOKIE}={token}; {BINDING_COOKIE}={binding}"
+
+    response = client.get("/api/v1/auth/session", headers={"Cookie": header})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["user_id"] == str(user.id)
+
+
+def test_a_quoted_session_value_is_not_unquoted(client: TestClient, db_session: Session) -> None:
+    """One parser: the value is taken as sent, so a quoted token fails to decode."""
+    user = make_user(db_session, role=Role.admin, must_change_password=False)
+    token, session_row = issue_session(db_session, user, get_settings())
+    binding = session_binding(session_row.id, get_settings())
+    header = f'{SESSION_COOKIE}="{token}"; {BINDING_COOKIE}={binding}'
+
+    response = client.get("/api/v1/auth/session", headers={"Cookie": header})
+
+    assert response.status_code == 401
+    assert response.json()["code"] == "session_invalid"
+
+
 def test_logout_expires_the_session_cookie(client: TestClient, db_session: Session) -> None:
     """`POST /auth/logout` deletes the `sid` row (covered above) and also
     clears the cookie client-side, through the same `expire_session_cookie`
@@ -327,7 +371,7 @@ def test_logout_expires_the_session_cookie(client: TestClient, db_session: Sessi
     db_session.add(session_row)
     db_session.commit()
     token = _mint_token(user, session_row)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
 
     response = client.post("/api/v1/auth/logout")
 

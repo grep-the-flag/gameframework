@@ -86,7 +86,10 @@ class World:
         self.host = {game: host for game, _, host in parts if host}
         self.port = self._ports()
         self.containers = self._containers()
-        self.session = {team: self._play(team, game) for team, game in playing.items()}
+        logins = {team: self._play(team, game) for team, game in playing.items()}
+        self.session = {team: login["cookie"] for team, login in logins.items()}
+        # Host-only at the framework's host: a browser sends it there and to no game.
+        self.binding = {team: login["binding"] for team, login in logins.items()}
         await_poll(stack, polls(stack))  # the proxy has fetched the run's routers
 
     def _running(self) -> bool:
@@ -124,8 +127,9 @@ class World:
                 found[f"{game}/{part}"] = f"gf-{self.instance[game].replace('-', '')}-{part}"
         return found
 
-    def _play(self, team: str, game: str) -> str:
-        """The team's player logs in and starts the game's challenge. Answers the session."""
+    def _play(self, team: str, game: str) -> dict[str, str]:
+        """The team's player logs in and starts the game's challenge. Answers the session's two
+        cookies, `cookie` and `binding`."""
         username = next(p["username"] for p in self.prepared["players"] if p["team"] == team)
         challenge = sql(
             self.stack,
@@ -140,8 +144,8 @@ class World:
         }  # fmt: skip
         answer = json.loads(in_backend(self.stack, START_AND_WAIT, json.dumps(config)))
         assert answer["state"] == "active", (team, game, answer)
-        cookie: str = json.loads(in_backend(self.stack, LOGIN, json.dumps(config)))["cookie"]
-        return cookie
+        login: dict[str, str] = json.loads(in_backend(self.stack, LOGIN, json.dumps(config)))
+        return login
 
     def topology(self) -> Topology:
         """The derivation beside what the runtime shows at this moment."""

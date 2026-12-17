@@ -31,6 +31,7 @@ HOST = "app.event.example.com"
 URL = f"https://{HOST}/api/v1/auth/session"
 CAP = 8
 SEGMENTS = 16
+BINDING = "__Host-gf_binding"
 
 
 def _sessions(db_session: Session, count: int) -> list[tuple[str, uuid.UUID]]:
@@ -53,18 +54,26 @@ def _live(db_session: Session, sid: uuid.UUID) -> bool:
 
 def _expired(response: Any) -> set[tuple[str, str]]:
     """(Domain, Path) of every Set-Cookie expiring the session's name; each must carry what the
-    `__Secure-` prefix needs and actually expire."""
+    `__Secure-` prefix needs and actually expire. Beside them the one expiry of the binding, which
+    is host-only and at `/` (api-surface.md §2.2) and so has one place to be."""
     pairs: set[tuple[str, str]] = set()
+    bindings = 0
     for header in response.headers.get_list("set-cookie"):
         name, _, rest = header.partition("=")
-        assert name == SESSION_COOKIE_NAME, header
         attributes = {
             key.strip().lower(): value.strip()
             for key, _, value in (part.partition("=") for part in rest.split(";")[1:])
         }
         assert "secure" in attributes, header
         assert attributes["max-age"] == "0", header
+        if name == BINDING:
+            assert "domain" not in attributes, header
+            assert attributes["path"] == "/", header
+            bindings += 1
+            continue
+        assert name == SESSION_COOKIE_NAME, header
         pairs.add((attributes["domain"], attributes["path"]))
+    assert bindings == 1, response.headers.get_list("set-cookie")
     return pairs
 
 
@@ -173,6 +182,28 @@ def test_beyond_the_cap_the_request_is_refused_without_examining(
     assert [_live(db_session, sid) for _, sid in issued] == [not revoked] * count
 
 
+@pytest.mark.parametrize("path", ["/api/v1/auth/session", "/api/v1/auth/csrf"])
+def test_a_second_session_cookie_in_a_second_cookie_field_is_a_second_session_cookie(
+    raw_client: TestClient, db_session: Session, path: str
+) -> None:
+    # ADR-0007 speaks of the request, not of one header field: the fields are read together, as
+    # the proxy plugin and Starlette read them.
+    (a, sid_a), (b, sid_b) = _sessions(db_session, 2)
+
+    response = raw_client.get(
+        f"https://{HOST}{path}",
+        headers=[
+            ("Cookie", f"{SESSION_COOKIE_NAME}={a}"),
+            ("Cookie", f"{SESSION_COOKIE_NAME}={b}"),
+        ],
+    )
+
+    assert response.status_code == 401, response.text
+    assert response.json()["code"] == "session_cookie_ambiguous"
+    assert not _live(db_session, sid_a)
+    assert not _live(db_session, sid_b)
+
+
 # --- forward-auth ----------------------------------------------------------------------------
 
 
@@ -193,3 +224,20 @@ def test_forward_auth_revokes_the_same_way_and_keeps_its_one_denial(
     assert response.json()["code"] == "forward_auth_denied"
     assert response.headers.get_list("set-cookie") == []
     assert [_live(db_session, sid) for _, sid in issued] == [not revoked] * count
+
+
+def test_forward_auth_reads_every_cookie_field(raw_client: TestClient, db_session: Session) -> None:
+    (a, sid_a), (b, sid_b) = _sessions(db_session, 2)
+    headers = [
+        ("Cookie", f"{SESSION_COOKIE_NAME}={a}"),
+        ("Cookie", f"{SESSION_COOKIE_NAME}={b}"),
+        ("X-Gameframework-Proxy-Secret", get_settings().proxy_secret.get_secret_value()),
+        ("X-Forwarded-Host", "ahab.event.example.com"),
+    ]
+
+    response = raw_client.get("/internal/forward-auth", headers=headers)
+
+    assert response.status_code == 403
+    assert response.json()["code"] == "forward_auth_denied"
+    assert not _live(db_session, sid_a)
+    assert not _live(db_session, sid_b)

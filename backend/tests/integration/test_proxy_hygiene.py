@@ -29,7 +29,11 @@ import pytest
 
 from gameframework.api.middleware import REQUEST_ID_HEADER
 from gameframework.services.proxy_config import PROXY_SECRET_HEADER
-from gameframework.services.sessions import PRESESSION_COOKIE_NAME, SESSION_COOKIE_NAME
+from gameframework.services.sessions import (
+    BINDING_COOKIE_NAME,
+    PRESESSION_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+)
 
 from ..stack.compose_cli import REQUIRED
 from .harness import (
@@ -54,6 +58,9 @@ from .harness import (
 pytestmark = pytest.mark.integration
 
 DOMAIN = REQUIRED["GF_EVENT_DOMAIN"]
+# The event domain's parent: the harness's domain has three labels, so a page may set a cookie
+# for it.
+PARENT_DOMAIN = DOMAIN.split(".", 1)[1]
 UNKNOWN_HOST = f"nosuch.{DOMAIN}"
 FRAMEWORK_HOST = REQUIRED["GF_FRONTEND_ORIGIN"].removeprefix("https://")
 FORGED = "00000000-0000-4000-8000-000000000000"
@@ -65,15 +72,19 @@ def request(
     path: str = "/",
     *,
     token: str | None = None,
+    binding: str | None = None,
     cookie: str | None = None,
     headers: list[tuple[str, str]] | None = None,
     request_id: str = "hygiene",
 ) -> dict[str, Any]:
+    # `binding` is host-only at the framework's host: a browser sends it there and to no game.
     sent = [(REQUEST_ID_HEADER, request_id), *(headers or [])]
-    if token is not None:
-        cookie = f"{SESSION_COOKIE_NAME}={token}" + (f"; {cookie}" if cookie else "")
+    pairs = [(SESSION_COOKIE_NAME, token), (BINDING_COOKIE_NAME, binding)]
+    cookies = [f"{name}={value}" for name, value in pairs if value is not None]
     if cookie is not None:
-        sent.append(("Cookie", cookie))
+        cookies.append(cookie)
+    if cookies:
+        sent.append(("Cookie", "; ".join(cookies)))
     return {"method": "GET", "host": host, "path": path, "headers": [list(h) for h in sent]}
 
 
@@ -104,6 +115,10 @@ def cgi(name: str) -> str:
 
 def token(seeded: dict[str, Any], label: str | None) -> str | None:
     return seeded["players"][label]["token"] if label else None
+
+
+def binding(seeded: dict[str, Any], label: str) -> str:
+    return seeded["players"][label]["binding"]
 
 
 # --- the world --------------------------------------------------------------------------------
@@ -177,7 +192,7 @@ def player(
 
 
 # --- 0. Traefik accepts the configuration in every state B1 reaches ---------------------------
-# Daniel's ruling (Task 8 Step 3): Traefik v3.8.0 refused the whole document over an empty TCP map
+# Daniel's ruling (Task 8 Step 3): Traefik refused the whole document over an empty TCP map
 # and then served no route at all. Here: no decoder error in its log, and the catch-all answers.
 # A running run with TCP rows is Task 10's, which creates the entrypoints.
 
@@ -248,14 +263,15 @@ def test_the_entitled_team_reaches_its_game_with_forward_auths_identity_alone(
 def test_the_framework_cookies_are_stripped_and_a_game_cookie_passes(
     player: Player, seeded: dict[str, Any]
 ) -> None:
-    # ADR-0008 rule 2: the session cookie (which forward-auth has read) and the pre-session cookie
-    # never reach the game; the game's own cookie does.
+    # ADR-0008 rule 2: the session cookie (which forward-auth has read), the session binding and
+    # the pre-session cookie never reach the game; the game's own cookie does.
     answer = player.send(
         [
             request(
                 seeded["hosts"]["ahab"],
                 "/headers",
                 token=token(seeded, "a"),
+                binding=binding(seeded, "a"),
                 cookie=f"{PRESESSION_COOKIE_NAME}=planted; game=abc",
             )
         ]
@@ -268,7 +284,8 @@ def test_only_a_host_only_game_cookie_reaches_the_client(
     player: Player, seeded: dict[str, Any]
 ) -> None:
     # ADR-0008 rule 5: the game sets a parent-domain cookie, a forged session cookie, a forged
-    # pre-session cookie and its own host-only one (fixtures/minigames/streaming-web/, /headers).
+    # pre-session cookie, a forged binding and its own host-only one
+    # (fixtures/minigames/streaming-web/, /headers).
     answer = player.send([request(seeded["hosts"]["ahab"], "/headers", token=token(seeded, "a"))])[
         0
     ]
@@ -355,9 +372,13 @@ def test_internal_is_refused_with_404_and_the_apis_internal_routes_are_reached_b
     game, label = ROUTES[route]
     host = seeded["hosts"][game] if game else FRAMEWORK_HOST
     secret = [(PROXY_SECRET_HEADER, REQUIRED["GF_PROXY_SECRET"])]
+    bound = None if game else binding(seeded, label)
 
     answers = player.send(
-        [request(host, path, token=token(seeded, label), headers=secret) for path in INTERNAL_PATHS]
+        [
+            request(host, path, token=token(seeded, label), binding=bound, headers=secret)
+            for path in INTERNAL_PATHS
+        ]
     )
 
     paired = list(zip(INTERNAL_PATHS, answers, strict=True))
@@ -428,13 +449,29 @@ def test_the_skipped_games_host_answers_noop_to_its_team_and_the_denial_to_every
 
 # --- 8. the planted cookie, from a real browser (ADR-0007; ADR-0008 rule 5's client-side twin) --
 
-# The Path the game's page plants the other user's session at: the session cookie's own, and a
-# longer one, which RFC 6265 §5.4 sends first on every request under it.
-CASES = {"same-path": "/", "longer-path": "/api/v1"}
+# How the game's page plants the other user's session: at which Path, for how many labels above its
+# own host (one is the event domain, two its parent), and whether the player has logged out first.
+# The session cookie's own Path is `/`; a longer one RFC 6265 §5.4 sends first on every request
+# under it.
+CASES: dict[str, dict[str, Any]] = {
+    "same-path": {"path": "/"},
+    "longer-path": {"path": "/api/v1"},
+    "parent-domain": {"path": "/", "above": 2},
+    "logged-out": {"path": "/api/v1", "logout": True},
+}
 
 
 @pytest.fixture(scope="module")
-def browsed(player: Player, seeded: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def planted(seeded: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """The other user's session of each case: its own, so that a case which revokes it leaves the
+    other cases' sessions live."""
+    return dict(zip(CASES, seeded["plants"], strict=True))
+
+
+@pytest.fixture(scope="module")
+def browsed(
+    player: Player, seeded: dict[str, Any], planted: dict[str, dict[str, str]]
+) -> dict[str, dict[str, Any]]:
     records = browse(
         player.network,
         {
@@ -443,8 +480,9 @@ def browsed(player: Player, seeded: dict[str, Any]) -> dict[str, dict[str, Any]]
             "game": seeded["hosts"]["ahab"],
             "username": seeded["players"]["a"]["username"],
             "password": seeded["password"],
-            "planted": token(seeded, "e"),
-            "cases": CASES,
+            "cases": {
+                name: plan | {"planted": planted[name]["token"]} for name, plan in CASES.items()
+            },
         },
     )
     print("browser cases:", json.dumps(records))  # the record (run with -rP)
@@ -470,17 +508,33 @@ def test_before_the_planting_the_logged_in_player_reaches_the_api_and_the_game(
     assert record["control_game"]["status"] == 200, record["control_game"]
 
 
+def sessions(jar: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The session cookies of a jar, without their bindings."""
+    return [c for c in jar if c["name"] == SESSION_COOKIE_NAME]
+
+
+def used_alone(player: Player, token: str, binding: str) -> tuple[int, str | None]:
+    """What the API answers one session presented on its own, with its own binding: a refusal is
+    then the revocation's and not the missing binding's."""
+    [answer] = player.send(
+        [request(FRAMEWORK_HOST, "/api/v1/auth/session", token=token, binding=binding)]
+    )
+    return answer["status"], problem_code({"body": body(answer).decode()})
+
+
 def test_a_plant_at_the_session_cookies_own_path_is_refused_by_the_browser(
-    browsed: dict[str, dict[str, Any]], seeded: dict[str, Any]
+    browsed: dict[str, dict[str, Any]],
+    seeded: dict[str, Any],
+    planted: dict[str, dict[str, str]],
 ) -> None:
     # Chrome's behaviour, measured on the pinned image (HeadlessChrome 159.0.8154.6): a script
     # cannot overwrite an HttpOnly cookie of the same name, Domain and Path, so the page's
     # document.cookie leaves the jar as it was — one cookie, the player's own, and the player is
     # still player A (Daniel's ruling, Task 8 Step 3, Finding 2).
     record = browsed["same-path"]
-    jar = record["jar_after_plant"]
+    jar = sessions(record["jar_after_plant"])
     assert [(c["path"], c["httpOnly"]) for c in jar] == [("/", True)], jar
-    assert jar[0]["value"] != token(seeded, "e")
+    assert jar[0]["value"] != planted["same-path"]["token"]
     player_a = seeded["players"]["a"]["user"]
     assert record["game_after"]["status"] == 200, record["game_after"]
     for step in ("api_first", "api_second"):
@@ -489,12 +543,14 @@ def test_a_plant_at_the_session_cookies_own_path_is_refused_by_the_browser(
 
 
 def test_a_plant_at_a_longer_path_leaves_no_session_at_all(
-    player: Player, browsed: dict[str, dict[str, Any]], seeded: dict[str, Any]
+    player: Player,
+    browsed: dict[str, dict[str, Any]],
+    planted: dict[str, dict[str, str]],
 ) -> None:
     # The planted value sorts first under /api/v1 (RFC 6265 §5.4). ADR-0007 with Daniel's ruling
     # on Finding 1: both sessions are revoked, and every cookie of the name is expired.
     record = browsed["longer-path"]
-    assert len(record["jar_after_plant"]) == 2, record["jar_after_plant"]
+    assert len(sessions(record["jar_after_plant"])) == 2, record["jar_after_plant"]
     # The game host answers the forward-auth denial (rule 8's one answer).
     assert record["game_after"]["status"] == 403, record["game_after"]
     assert problem_code(record["game_after"]) == "forward_auth_denied"
@@ -506,9 +562,52 @@ def test_a_plant_at_a_longer_path_leaves_no_session_at_all(
     assert record["api_second"]["status"] == 401, record["api_second"]
     assert problem_code(record["api_second"]) == "session_required"
     # The other user's session, used alone, is refused now: it was revoked, not just expired.
-    alone = player.send([request(FRAMEWORK_HOST, "/api/v1/auth/session", token=token(seeded, "e"))])
-    assert alone[0]["status"] == 401, alone[0]
-    assert problem_code({"body": body(alone[0]).decode()}) == "session_invalid"
+    other = planted["longer-path"]
+    assert used_alone(player, other["token"], other["binding"]) == (401, "session_invalid")
+
+
+def test_a_plant_on_the_parent_domain_at_the_same_path_leaves_no_session_at_all(
+    player: Player,
+    browsed: dict[str, dict[str, Any]],
+    planted: dict[str, dict[str, str]],
+) -> None:
+    # At the parent domain and Path `/` the script's cookie is not the HttpOnly one's twin, so the
+    # browser holds both. RFC 6265 §5.4 orders equal paths by creation time, not by domain.
+    record = browsed["parent-domain"]
+    jar = sessions(record["jar_after_plant"])
+    assert sorted((c["domain"], c["path"]) for c in jar) == sorted(
+        [(f".{DOMAIN}", "/"), (f".{PARENT_DOMAIN}", "/")]
+    ), record["jar_after_plant"]
+    assert record["game_after"]["status"] == 403, record["game_after"]
+    assert problem_code(record["game_after"]) == "forward_auth_denied"
+    assert record["api_first"]["status"] == 401, record["api_first"]
+    assert problem_code(record["api_first"]) == "session_cookie_ambiguous"
+    # No cookie of the session's name, the plant at the parent domain included, and no binding.
+    assert record["jar_after_first"] == [], record["jar_after_first"]
+    assert record["api_second"]["status"] == 401, record["api_second"]
+    assert problem_code(record["api_second"]) == "session_required"
+    # Both sessions are revoked: the player's own, as the browser held it, and the planted one.
+    [own] = [c["value"] for c in jar if c["domain"] == f".{DOMAIN}"]
+    [own_binding] = [
+        c["value"] for c in record["jar_after_plant"] if c["name"] == BINDING_COOKIE_NAME
+    ]
+    other = planted["parent-domain"]
+    assert used_alone(player, own, own_binding) == (401, "session_invalid")
+    assert used_alone(player, other["token"], other["binding"]) == (401, "session_invalid")
+
+
+def test_a_plant_while_logged_out_does_not_authenticate_the_api(
+    browsed: dict[str, dict[str, Any]], planted: dict[str, dict[str, str]]
+) -> None:
+    # M3 Task 20, item (a): the planted session is the only one on its path, and it is a live one.
+    # The API wants the host-only binding beside it, which no page of a game can set.
+    record = browsed["logged-out"]
+    assert record["logout"]["status"] == 200, record["logout"]
+    assert record["jar_after_logout"] == [], record["jar_after_logout"]
+    [only] = record["jar_after_plant"]
+    assert (only["name"], only["value"]) == (SESSION_COOKIE_NAME, planted["logged-out"]["token"])
+    assert record["api_first"]["status"] == 401, record["api_first"]
+    assert problem_code(record["api_first"]) == "session_invalid"
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -544,8 +643,15 @@ def inside(stack: Stack, deployed: dict[str, dict[str, Any]]) -> tuple[str, str]
 def targets(seeded: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each published route, with a valid session cookie of the player entitled to it."""
     return {
-        "framework-api": request(FRAMEWORK_HOST, "/api/v1/auth/session", token=token(seeded, "a")),
-        "framework-frontend": request(FRAMEWORK_HOST, "/", token=token(seeded, "a")),
+        "framework-api": request(
+            FRAMEWORK_HOST,
+            "/api/v1/auth/session",
+            token=token(seeded, "a"),
+            binding=binding(seeded, "a"),
+        ),
+        "framework-frontend": request(
+            FRAMEWORK_HOST, "/", token=token(seeded, "a"), binding=binding(seeded, "a")
+        ),
         "own-game": request(seeded["hosts"]["ahab"], "/headers", token=token(seeded, "a")),
         "other-game": request(seeded["hosts"]["moby"], "/headers", token=token(seeded, "d")),
     }

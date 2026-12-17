@@ -221,6 +221,22 @@ func TestCookiesNamedLikeAFrameworkCookiePass(t *testing.T) {
 	}
 }
 
+// The session binding (api-surface.md §2.2) is one of the framework's cookies: a game neither
+// receives it nor sets a cookie of its name.
+func TestTheSessionBindingIsAFrameworkCookie(t *testing.T) {
+	req := gamePage()
+	req.Header.Set("Cookie", "__Host-gf_binding=mac; game=abc")
+	next := &recordingNext{respond: respondWith("__Host-gf_binding=forged; Path=/; Secure")}
+	res := serve(t, next, req)
+
+	if got := strings.Join(next.cookies, "|"); got != "game=abc" {
+		t.Errorf("forwarded Cookie = %q, want %q", got, "game=abc")
+	}
+	if got := setCookies(res); len(got) != 0 {
+		t.Errorf("Set-Cookie = %q, want it filtered", got)
+	}
+}
+
 // --- Rule 5: Set-Cookie with a Domain or a framework name is filtered from the response. ---
 
 func setCookies(res *http.Response) []string {

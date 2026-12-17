@@ -5,12 +5,13 @@ a no-op today. An empty position disappears at the next refactor; a
 named one can only be filled.
 
 Filled through this step: (1) the one-cookie check, (2) JWT
-signature/`exp`, (3) the live `sid` row, (4) the restricted-session
+signature/`exp` and the `__Host-` binding, (3) the live `sid` row, (4) the restricted-session
 allowlist, (5) the route's role requirement, (6) `require_csrf`, (8)
 sliding renewal. Still a no-op: (7) object-scope resolution (Task 18 and
 the routes that need it).
 """
 
+import hmac
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -28,6 +29,7 @@ from gameframework.db.session import get_session
 from gameframework.services.orchestrator import Orchestrator, orchestrator_from_settings
 from gameframework.services.runs import resolve_current_team
 from gameframework.services.sessions import (
+    BINDING_COOKIE_NAME,
     CSRF_TOKEN_TTL,
     PRESESSION_COOKIE_NAME,
     RENEWAL_THRESHOLD,
@@ -40,21 +42,36 @@ from gameframework.services.sessions import (
     decode_token,
     renew_token,
     revoke_presented_sessions,
+    session_binding,
     verify_csrf_token,
 )
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def named_cookie_values(cookie_header: str, name: str) -> list[str]:
-    """The value of every cookie named `name` the `Cookie` header carries, in order. Public
+def named_cookie_values(request: Request, name: str) -> list[str]:
+    """The value of every cookie named `name` in the request's `Cookie` fields, in order: the one
+    parser of the session's cookies. Every field is read, as the proxy plugin and Starlette read
+    them; a chunk without `=` is a cookie with the empty name; a value is taken as sent. Public
     because `/internal/forward-auth` refuses two session cookies too, and revokes them alike."""
     values: list[str] = []
-    for part in cookie_header.split(";"):
-        key, _, value = part.strip().partition("=")
-        if key == name:
-            values.append(value)
+    for header in request.headers.getlist("cookie"):
+        for part in header.split(";"):
+            key, separator, value = part.strip().partition("=")
+            if separator and key == name:
+                values.append(value)
     return values
+
+
+def _carries_binding(request: Request, sid: str, settings: Settings) -> bool:
+    """Whether the request holds the `__Host-` cookie bound to this session (ADR-0007 "Session
+    model"). A game's page cannot set it, so a session cookie planted for the event domain comes
+    without it. Another value of the name beside the matching one takes nothing from it."""
+    expected = session_binding(sid, settings).encode()
+    return any(
+        hmac.compare_digest(value.encode(), expected)
+        for value in named_cookie_values(request, BINDING_COOKIE_NAME)
+    )
 
 
 def get_orchestrator(settings: Settings = Depends(get_settings)) -> Orchestrator:
@@ -102,19 +119,25 @@ def refuse_ambiguous_session(
 ) -> NoReturn:
     """More than one session cookie means no session (ADR-0007): every presented session that
     verifies is revoked, and the `401` expires every cookie of the name the request can have
-    carried — so no value survives as the browser's only session."""
+    carried — so no value survives as the browser's only session — and the binding with them."""
     revoke_presented_sessions(db, values, settings)
-    raise ProblemError(
-        401, "session_cookie_ambiguous", headers=_expiry_for_every_cookie_carried(request)
-    )
+    binding = Response()
+    _expire_binding_cookie(binding)
+    headers = _expiry_for_every_cookie_carried(request) + [
+        ("set-cookie", value) for value in binding.headers.getlist("set-cookie")
+    ]
+    raise ProblemError(401, "session_cookie_ambiguous", headers=headers)
 
 
-def set_session_cookie(response: Response, token: str, settings: Settings) -> None:
+def set_session_cookie(response: Response, token: str, sid: uuid.UUID, settings: Settings) -> None:
     """The one place a session `Set-Cookie` is ever built — `api/auth.py`
     imports this rather than keeping its own copy, so there is exactly
     one call site to route through `cookie_domain()` correctly, not two
-    that have to be kept in step.
+    that have to be kept in step. Beside it the binding of the session's
+    `sid`, with the same lifetime and attributes and no `Domain`: the
+    `__Host-` prefix makes it the framework host's alone.
     """
+    lifetime = int(SESSION_TTL.total_seconds())
     response.set_cookie(
         SESSION_COOKIE_NAME,
         token,
@@ -123,7 +146,24 @@ def set_session_cookie(response: Response, token: str, settings: Settings) -> No
         httponly=True,
         secure=True,
         samesite="lax",
-        max_age=int(SESSION_TTL.total_seconds()),
+        max_age=lifetime,
+    )
+    response.set_cookie(
+        BINDING_COOKIE_NAME,
+        session_binding(sid, settings),
+        path="/",
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        max_age=lifetime,
+    )
+
+
+def _expire_binding_cookie(response: Response) -> None:
+    """The binding is host-only and at `/`, so this one `Set-Cookie` addresses every instance of
+    it."""
+    response.delete_cookie(
+        BINDING_COOKIE_NAME, path="/", httponly=True, secure=True, samesite="lax"
     )
 
 
@@ -134,7 +174,7 @@ def expire_session_cookie(response: Response, settings: Settings) -> None:
     address a duplicate planted on another `Path`. The one place this is
     built, for the same reason as `set_session_cookie` above: a clearing
     cookie whose `Domain` does not match what the browser stored clears
-    nothing, silently.
+    nothing, silently. The binding goes with it.
     """
     response.delete_cookie(
         SESSION_COOKIE_NAME,
@@ -144,6 +184,7 @@ def expire_session_cookie(response: Response, settings: Settings) -> None:
         secure=True,
         samesite="lax",
     )
+    _expire_binding_cookie(response)
 
 
 def set_presession_cookie(response: Response, value: str) -> None:
@@ -198,25 +239,27 @@ def resolve_optional_session(
     and reads the session anyway"). The duplicate-cookie rule applies
     exactly as it does at `current_session` position (1) — the attack it
     exists for reaches this route as much as any other. The signature,
-    `exp` and `sid`-row checks are **tolerant** instead of refusing: a
-    cookie failing any of them is treated as no session at all, so the
-    caller falls back to a pre-session token rather than being refused —
+    `exp`, binding and `sid`-row checks are **tolerant** instead of
+    refusing: a cookie failing any of them is treated as no session at
+    all, so the caller falls back to a pre-session token rather than
+    being refused —
     refusing here would deadlock the one route a login needs, since a
     browser whose session was ended elsewhere could never obtain a token
     again. Returns `None` for "no session", never raises for that case;
     it still raises for the ambiguous-cookie case, exactly as
     `current_session` does.
     """
-    values = named_cookie_values(request.headers.get("cookie", ""), SESSION_COOKIE_NAME)
+    values = named_cookie_values(request, SESSION_COOKIE_NAME)
     if len(values) > 1:
         refuse_ambiguous_session(request, db, settings, values)
     if not values:
         return None
-    token = request.cookies[SESSION_COOKIE_NAME]
 
     try:
-        claims = decode_token(token, settings)
+        claims = decode_token(values[0], settings)
     except InvalidSessionToken:
+        return None
+    if not _carries_binding(request, str(claims["sid"]), settings):
         return None
 
     session_row = db.get(SessionModel, uuid.UUID(str(claims["sid"])))
@@ -318,18 +361,19 @@ def current_session(*roles: Role) -> Callable[..., AuthContext]:
         settings: Settings = Depends(get_settings),
     ) -> AuthContext:
         # (1) exactly one cookie of the session's name.
-        values = named_cookie_values(request.headers.get("cookie", ""), SESSION_COOKIE_NAME)
+        values = named_cookie_values(request, SESSION_COOKIE_NAME)
         if len(values) > 1:
             refuse_ambiguous_session(request, db, settings, values)
         if not values:
             raise ProblemError(401, "session_required")
-        token = request.cookies[SESSION_COOKIE_NAME]
 
-        # (2) JWT signature and exp under ensure_signing_key's bytes.
+        # (2) JWT signature and exp under ensure_signing_key's bytes, and the binding of its sid.
         try:
-            claims = decode_token(token, settings)
+            claims = decode_token(values[0], settings)
         except InvalidSessionToken as exc:
             raise ProblemError(401, "session_invalid") from exc
+        if not _carries_binding(request, str(claims["sid"]), settings):
+            raise ProblemError(401, "session_invalid")
 
         # (3) the live sid row, reads included.
         session_row = db.get(SessionModel, uuid.UUID(str(claims["sid"])))
@@ -360,7 +404,7 @@ def current_session(*roles: Role) -> Callable[..., AuthContext]:
         if session_row.expires_at - now < RENEWAL_THRESHOLD:
             new_token = renew_token(user, session_row, settings)
             db.commit()
-            set_session_cookie(response, new_token, settings)
+            set_session_cookie(response, new_token, session_row.id, settings)
 
         return auth
 

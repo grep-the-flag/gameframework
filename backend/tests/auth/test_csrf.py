@@ -58,9 +58,9 @@ from gameframework.db.session import get_session
 from gameframework.main import create_app
 from gameframework.services.passwords import hash_password
 from gameframework.services.secrets import ensure_signing_key
-from gameframework.services.sessions import PRESESSION_COOKIE_NAME
+from gameframework.services.sessions import PRESESSION_COOKIE_NAME, issue_session
 
-from ..conftest import make_user
+from ..conftest import make_user, present_session
 
 SESSION_COOKIE = "__Secure-gf_session"
 _ALGORITHM = "HS256"
@@ -91,7 +91,7 @@ def _authenticate(client: TestClient, db_session: Session, user: User) -> Sessio
         "exp": int(session_row.expires_at.timestamp()),
     }
     token = jwt.encode(claims, key, algorithm=_ALGORITHM)
-    client.cookies.set(SESSION_COOKIE, token)
+    present_session(client, token, session_row.id)
     return session_row
 
 
@@ -379,6 +379,51 @@ def test_get_csrf_with_duplicate_session_cookies_is_refused_with_session_cookie_
 
     assert response.status_code == 401
     assert response.json()["code"] == "session_cookie_ambiguous"
+
+
+@pytest.mark.parametrize("cookie", [SESSION_COOKIE, f"a=1; {SESSION_COOKIE}"])
+def test_a_bare_session_cookie_name_falls_back_to_a_presession_token(
+    raw_client: TestClient, cookie: str
+) -> None:
+    """A chunk without `=` is a cookie with the empty name, so no session cookie arrived (M3
+    Task 20, item (g))."""
+    response = raw_client.get("/api/v1/auth/csrf", headers={"Cookie": cookie})
+
+    assert response.status_code == 200
+    assert response.cookies.get(PRESESSION_COOKIE_NAME) is not None
+
+
+def test_a_session_cookie_without_its_binding_gets_a_presession_token(
+    raw_client: TestClient, db_session: Session
+) -> None:
+    """A session cookie without its `__Host-` binding is treated as `GET /auth/csrf` treats an
+    invalid one: no session, the pre-session token (M3 Task 20, item (a)). The login that follows
+    goes through, so a planted session never blocks it."""
+    password = "Staff-Passw0rd!"
+    user = make_user(
+        db_session,
+        role=Role.admin,
+        must_change_password=False,
+        password_hash=hash_password(password),
+    )
+    planter = make_user(db_session, role=Role.admin, must_change_password=False)
+    planted, session_row = issue_session(db_session, planter, get_settings())
+    raw_client.cookies.set(SESSION_COOKIE, planted)
+
+    response = raw_client.get("/api/v1/auth/csrf")
+
+    assert response.status_code == 200, response.text
+    assert response.cookies.get(PRESESSION_COOKIE_NAME) is not None
+    token = response.json()["csrf_token"]
+    claims = jwt.decode(token, options={"verify_signature": False})  # pyright: ignore[reportUnknownMemberType]
+    assert claims["binding"] == response.cookies.get(PRESESSION_COOKIE_NAME)
+    assert claims["binding"] != str(session_row.id)
+    login = raw_client.post(
+        "/api/v1/auth/login",
+        headers={"X-CSRF-Token": token},
+        json={"username": user.username, "password": password},
+    )
+    assert login.status_code == 200, login.text
 
 
 def test_get_csrf_with_a_deleted_sid_row_still_receives_a_presession_token(

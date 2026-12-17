@@ -137,6 +137,23 @@ def test_the_binding_is_bound_to_the_sid_under_a_key_derived_from_the_signing_ke
     assert session_binding(sid, here) != session_binding(sid, rotated)
 
 
+def test_the_binding_is_keyed_by_the_derived_binding_key_and_not_by_the_signing_key(
+    tmp_path: Path,
+) -> None:
+    # The value for a known signing key and sid, computed by hand from RFC 5869 and RFC 2104 with
+    # the label "gameframework-binding-v1": HMAC-SHA256 over the sid's text under HKDF-SHA256 of
+    # the signing key (no salt, 32 bytes). A MAC under the signing key itself gives
+    # 2f9efb9e289b870f24b69593ce7655174b1fb50eabf2b6b9e481ead22e0427d6 instead.
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "session-signing.key").write_bytes(bytes(range(32)))
+    settings = get_settings().model_copy(update={"data_dir": data_dir})
+
+    binding = session_binding(uuid.UUID("6f1c2a3b-4d5e-4f60-8a71-92b3c4d5e6f7"), settings)
+
+    assert binding == "df3efbea8eaffe95b5f14692198b1f509f0698c509996adfc11cad36ce5e5979"
+
+
 def test_the_binding_is_set_renewed_and_expired_where_the_session_cookie_is(
     client: TestClient, db_session: Session
 ) -> None:

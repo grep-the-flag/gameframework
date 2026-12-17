@@ -14,6 +14,7 @@ claim about it.
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import secrets
@@ -36,11 +37,12 @@ from fastapi.testclient import TestClient
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS, DeployInstanceRequest
+from gfagent.config import DEFAULT_INSTANCE_NETWORK_POOL
 from gfagent.driver_docker import DockerDriver, Peers, ProxySettings
 from gfagent.main import create_app
 from gfagent.responses import DeployInstanceResponse
 
-from .conftest import AUTH, ListAuditSink, make_settings
+from .conftest import AUTH, SECRET, ListAuditSink, make_settings
 from .harness import (
     FIXTURES,
     PYTHON_IMAGE,
@@ -591,6 +593,112 @@ def test_the_host_holds_no_address_on_any_network(
     config = network.attrs["IPAM"]["Config"] or []
     assert config, "the network has no address range at all"
     assert [entry.get("Gateway") for entry in config] == [None] * len(config)
+
+
+# M3 Task 20, item (n), ruled (Q13, N3): every per-instance network is a /28 of the configured pool,
+# so that a player network outside the pool holds no game's address and rule 7's allowlist admits
+# none (ADR-0008). The module's driver runs on the pool's default.
+
+
+@pytest.mark.parametrize(("name", "kind"), NETWORK_CASES)
+def test_every_instance_network_is_inside_the_configured_pool(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, kind: str
+) -> None:
+    network = _held(_instance_networks(docker_client, deployed[name].instance_id), kind)
+    subnets = [ipaddress.ip_network(entry["Subnet"]) for entry in network.attrs["IPAM"]["Config"]]
+    assert [
+        (str(subnet), subnet.prefixlen, subnet.subnet_of(DEFAULT_INSTANCE_NETWORK_POOL))
+        for subnet in subnets
+        if isinstance(subnet, ipaddress.IPv4Network)
+    ] == [(str(subnets[0]), 28, True)]
+    assert len(subnets) == 1
+
+
+def test_a_pool_with_no_28_left_is_address_pool_exhausted_and_the_deploy_leaves_nothing(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    deployed: dict[str, Deployed],
+    made: list[str],
+) -> None:
+    # Contract §7: `address_pool_exhausted`, 409, permanent. A pool of one /28 that a network of
+    # the module already holds has none left; the deploy rolls back like any other failed one.
+    # The module's own image, not the session's built fixtures: building them here would fill the
+    # daemon's event buffer, which the credential test below reads back to the module's start.
+    held = _held(_instance_networks(docker_client, deployed["flag"].instance_id), "mgmt")
+    taken = ipaddress.IPv4Network(held.attrs["IPAM"]["Config"][0]["Subnet"])
+    body = _body(
+        callback=None,
+        main=_container(MAIN_IMAGE, alias=None, publishes=True, cpu="0.25", memory="128M", pids=64),
+    )
+    made.append(body["instance_id"])
+    driver = DockerDriver(
+        lambda: docker_client,
+        peers=stand_ins.peers,
+        proxy=PROXY,
+        settle_seconds=0.5,
+        instance_network_pool=taken,
+    )
+    with pytest.raises(ProblemError) as refused:
+        asyncio.run(driver.execute("deploy_instance", _request(body)))
+    assert (refused.value.status, refused.value.code) == (409, "address_pool_exhausted")
+    assert str(taken) in (refused.value.detail or "")
+    assert _held_by(docker_client, body["instance_id"]) == ([], [])
+
+
+def _start_the_agent(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The agent's own start (`gfagent.server.main`) on this daemon, its server replaced by a
+    recorder: what it would have served, or nothing."""
+    served: list[Any] = []
+
+    def serve(app: Any, **_: Any) -> None:
+        served.append(app)
+
+    monkeypatch.setattr("uvicorn.run", serve)
+    for name, value in {
+        "GF_AGENT_SECRET": SECRET,
+        "GF_AGENT_PROXY_STATIC_PORTS": "80,443",
+        "GF_AGENT_PEER_WORKER": "gf-worker",
+        "GF_AGENT_PEER_INGRESS": "gf-callback-ingress",
+        "GF_AGENT_PEER_PROXY": "gf-proxy",
+        "GF_AGENT_PROXY_PROBE_NETWORK": "gf-proxy-probe",
+        "GF_AGENT_PROXY_PING_PORT": "8080",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("GF_AGENT_INSTANCE_NETWORK_POOL", raising=False)
+    from gfagent.server import main
+
+    main()
+    return served
+
+
+def test_the_agent_refuses_to_start_while_a_network_it_manages_lies_outside_the_pool(
+    docker_client: DockerClient,
+    deployed: dict[str, Deployed],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Ruled (S5): the backend compares the player network with the configured pool, so a network
+    # of an earlier pool would lie outside that check; the agent refuses to start while one
+    # exists, and names it. The control first: the module's own networks lie inside the pool.
+    assert len(_start_the_agent(monkeypatch)) == 1, capsys.readouterr().err
+    suffix = secrets.token_hex(4)
+    # The daemon's own pools: outside the instance networks' pool, as an earlier pool's would be.
+    outside = docker_client.networks.create(
+        f"gf-test-outside-{suffix}",
+        internal=True,
+        labels={"gf.managed": "1", "gf.test": suffix},
+    )
+    try:
+        with pytest.raises(SystemExit) as refused:
+            _start_the_agent(monkeypatch)
+        assert refused.value.code == 1
+        said = capsys.readouterr().err
+        assert f"gf-test-outside-{suffix}" in said, said
+        assert str(DEFAULT_INSTANCE_NETWORK_POOL) in said, said
+        for deployment in deployed.values():
+            assert deployment.instance_id.replace("-", "") not in said, said
+    finally:
+        outside.remove()
 
 
 @pytest.mark.parametrize(("name", "kind"), NETWORK_CASES)

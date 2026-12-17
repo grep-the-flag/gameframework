@@ -2,11 +2,42 @@ import sys
 
 import docker
 import uvicorn
+from docker.errors import DockerException
 from pydantic import ValidationError
+from requests.exceptions import ConnectionError as RuntimeConnectionError
 
 from gfagent.config import Settings
-from gfagent.driver_docker import DockerDriver, Peers, ProxySettings
+from gfagent.driver_docker import DockerDriver, Peers, ProxySettings, networks_outside_the_pool
 from gfagent.main import create_app
+
+
+def _refuse_networks_outside_the_pool(settings: Settings) -> None:
+    """M3 Task 20, S5: no start while a network the agent manages lies outside the pool, each
+    named. A daemon that cannot be reached is no reason not to start (contract §7), and then the
+    check has not run, which is said (Daniel's ruling, PR 2): only a misconfiguration keeps the
+    daemon away at start, and the restart that corrects it runs the check."""
+    try:
+        client = docker.from_env()
+        try:
+            outside = networks_outside_the_pool(client, settings.instance_network_pool)
+        finally:
+            client.close()
+    except (DockerException, RuntimeConnectionError):
+        print(
+            "gfagent: the Docker daemon cannot be reached; the networks it manages were not "
+            "checked against GF_AGENT_INSTANCE_NETWORK_POOL",
+            file=sys.stderr,
+        )
+        return
+    if outside:
+        print(
+            "gfagent: refusing to start, networks it manages lie outside "
+            f"GF_AGENT_INSTANCE_NETWORK_POOL ({settings.instance_network_pool}):",
+            file=sys.stderr,
+        )
+        for network in outside:
+            print(f"  {network}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def main() -> None:
@@ -37,5 +68,7 @@ def main() -> None:
         settle_seconds=settings.settle_seconds,
         stop_grace_seconds=settings.stop_grace_seconds,
         proxy_deadline_seconds=settings.apply_proxy_entrypoints_deadline_seconds,
+        instance_network_pool=settings.instance_network_pool,
     )
+    _refuse_networks_outside_the_pool(settings)
     uvicorn.run(create_app(settings, driver=driver), host=settings.listen_host, proxy_headers=False)

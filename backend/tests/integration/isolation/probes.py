@@ -296,6 +296,41 @@ def routes(proc: str = "/proc/net") -> dict[str, list[str]]:
     }
 
 
+def _hardware_address(name: str) -> str:
+    """An interface's hardware address, as the runtime writes it: SIOCGIFHWADDR on this namespace,
+    needing no capability."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        raw = fcntl.ioctl(sock.fileno(), 0x8927, struct.pack("256s", name.encode()[:15]))
+    return ":".join(f"{byte:02x}" for byte in raw[18:24])
+
+
+def forwarding(macs: list[str], proc: str = "/proc/sys/net") -> dict[str, Any]:
+    """What this network namespace forwards (M3 Task 20, item (m)): IPv4's switch, IPv6's, and for
+    each interface with one of these hardware addresses whether IPv6 is off on it. A key the
+    kernel does not have — a kernel with IPv6 off has none of IPv6's — reads null."""
+
+    def read(path: str) -> str | None:
+        try:
+            return Path(proc, path).read_text().strip()
+        except FileNotFoundError:
+            return None
+
+    interfaces: dict[str, dict[str, str | None]] = {}
+    for _, name in socket.if_nameindex():
+        mac = _hardware_address(name)
+        if mac in macs:
+            interfaces[mac] = {
+                "name": name,
+                "disable_ipv6": read(f"ipv6/conf/{name}/disable_ipv6"),
+                "forwarding": read(f"ipv6/conf/{name}/forwarding"),
+            }
+    return {
+        "ipv4": read("ipv4/ip_forward"),
+        "ipv6": read("ipv6/conf/all/forwarding"),
+        "interfaces": interfaces,
+    }
+
+
 def addresses(proc: str = "/proc/net") -> list[str]:
     """Every address this machine answers to, loopback's left out: the kernel's own list, which has
     the second address of an interface as well."""
@@ -491,6 +526,7 @@ PROBES = {
     "profile": profile,
     "credentials": credentials,
     "next_hop": next_hop,
+    "forwarding": forwarding,
     "observe": observe,
     "listen": listen,
     "follow": follow,

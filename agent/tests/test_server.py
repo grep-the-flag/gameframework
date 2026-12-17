@@ -1,3 +1,4 @@
+import ipaddress
 import runpy
 from typing import Any
 
@@ -31,6 +32,10 @@ def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> UvicornSpy:
     monkeypatch.setenv("GF_AGENT_PROXY_PING_PORT", "8080")
     monkeypatch.delenv("GF_AGENT_PROXY_BIND_ADDRESS", raising=False)
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
+    monkeypatch.delenv("GF_AGENT_INSTANCE_NETWORK_POOL", raising=False)
+    # No daemon: the start's network check (M3 Task 20, S5) is test_driver_docker.py's, against a
+    # real one. Here it must not read whatever daemon the environment names.
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/docker.sock")
     return spy
 
 
@@ -190,3 +195,31 @@ def test_the_server_hands_the_driver_its_proxy_settings_and_the_applys_deadline(
     driver = app.state.driver
     assert driver.proxy == ProxySettings(network=network, ping_port=int(ping), bind_address=bind)
     assert driver.proxy_deadline_seconds == float(deadline)
+
+
+@pytest.mark.parametrize("pool", ["10.99.0.0/16", "172.30.4.0/28"])
+def test_the_server_hands_the_driver_its_instance_network_pool(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, pool: str
+) -> None:
+    # M3 Task 20, item (n): the networks the driver creates are /28s of the configured pool.
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_INSTANCE_NETWORK_POOL", pool)
+    main()
+    [(app, _)] = uvicorn_run.calls
+    assert app.state.driver.instance_network_pool == ipaddress.IPv4Network(pool)
+
+
+def test_without_a_daemon_the_agent_starts_and_says_its_networks_were_not_checked(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Daniel's ruling (PR 2): the agent's rule of starting without its daemon (contract §7) holds
+    # for the start's network check (S5), which then says it has not run.
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    main()
+    assert len(uvicorn_run.calls) == 1
+    said = capsys.readouterr().err
+    assert "not checked against GF_AGENT_INSTANCE_NETWORK_POOL" in said, said

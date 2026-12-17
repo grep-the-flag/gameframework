@@ -380,6 +380,66 @@ def test_the_player_network_reaches_every_backend_process(cidr: str) -> None:
         assert environment(stack, name)["GF_PLAYER_NETWORK_CIDR"] == cidr, name
 
 
+# --- M3 Task 20, item (e): the one peer the API trusts --------------------------------------------
+
+# Ruled (Q5): the edge network and the proxy's address on it, beside the control plane's
+# 10.213.0.0/24. The production values, asserted here; the further Compose projects of
+# test_edge_proxy.py and test_traefik_plugin.py override them with a free range (PLAN-032).
+EDGE_SUBNET = "10.213.1.0/24"
+PROXY_EDGE_ADDRESS = "10.213.1.10"
+
+
+def test_the_api_trusts_exactly_the_proxys_fixed_edge_address(stack: dict[str, Any]) -> None:
+    # S8: the API trusts one peer, the proxy's fixed address on `edge`, as one /32 written in the
+    # composition like GF_AGENT_URL — the stack's own address, not an operator's choice. Settings
+    # reads the list as JSON. The frontend and the API are the only other members of `edge`.
+    assert stack["networks"]["edge"]["ipam"]["config"] == [{"subnet": EDGE_SUBNET}]
+    assert service(stack, "traefik")["networks"]["edge"]["ipv4_address"] == PROXY_EDGE_ADDRESS
+    for name in ("backend", "worker", "migrate"):
+        trusted = json.loads(environment(stack, name)["GF_TRUSTED_PROXIES"])
+        assert trusted == [f"{PROXY_EDGE_ADDRESS}/32"], name
+    on_edge = {name for name, svc in stack["services"].items() if "edge" in svc["networks"]}
+    assert on_edge == {"traefik", "frontend", "backend"}
+    fixed = {
+        name
+        for name, svc in stack["services"].items()
+        if (svc["networks"].get("edge") or {}).get("ipv4_address")
+    }
+    assert fixed == {"traefik"}
+
+
+def test_the_development_overlay_keeps_the_trusted_peer(dev_stack: dict[str, Any]) -> None:
+    # S8: the overlay's direct port to the API stays an untrusted peer; nothing widens the set.
+    trusted = json.loads(environment(dev_stack, "backend")["GF_TRUSTED_PROXIES"])
+    assert trusted == [f"{PROXY_EDGE_ADDRESS}/32"]
+
+
+# --- M3 Task 20, item (n): the instance networks' pool --------------------------------------------
+
+RULED_POOL = "10.213.128.0/17"
+
+
+@pytest.mark.parametrize("pool", [None, "10.99.0.0/16", "172.30.4.0/28"])
+def test_one_instance_network_pool_reaches_the_backend_and_the_agent(pool: str | None) -> None:
+    # Ruled (Q13): one composition variable, read by the backend (its player-network check) and
+    # the agent (the networks it creates and its check at start, under its own prefix: Daniel's
+    # ruling, PR 2); its default when unset.
+    stack = config() if pool is None else config(GF_INSTANCE_NETWORK_POOL=pool)
+    expected = pool or RULED_POOL
+    for name in ("backend", "worker", "migrate"):
+        assert environment(stack, name)["GF_INSTANCE_NETWORK_POOL"] == expected, name
+    assert environment(stack, "agent")["GF_AGENT_INSTANCE_NETWORK_POOL"] == expected
+
+
+def test_the_default_pool_holds_neither_the_control_plane_nor_the_edge(
+    stack: dict[str, Any],
+) -> None:
+    pool = ipaddress.ip_network(RULED_POOL)
+    for name in ("control-plane", "edge"):
+        for entry in stack["networks"][name]["ipam"]["config"]:
+            assert not ipaddress.ip_network(entry["subnet"]).overlaps(pool), name
+
+
 # --- the edge proxy -------------------------------------------------------------------------
 
 _ENTRYPOINT = re.compile(r"--entrypoints\.([\w-]+)\.address=:(\d+)", re.IGNORECASE)
@@ -473,7 +533,7 @@ def test_every_entrypoint_deletes_headers_aliasing_another(stack: dict[str, Any]
     # headers CGI-style as HTTP_X_TEAM_ID. `delete` drops every request header naming anything but
     # letters, digits and dashes before routing. Set globally, it "applies to every entry point that
     # does not set http.aliasHeadersStrategy explicitly and does not use the deprecated
-    # http.underscoreHeadersStrategy" (Traefik v3.8.0, configuration-options.md, global
+    # http.underscoreHeadersStrategy" (Traefik's configuration-options.md, global
     # aliasHeadersStrategy) — so every player entrypoint, published later ones included, and no
     # entrypoint may set its own.
     flags = [flag.lower() for flag in proxy_flags(stack)]
@@ -506,6 +566,8 @@ def test_no_player_entrypoint_trusts_a_clients_forwarded_headers(stack: dict[str
     # Daniel's ruling on trustForwardHeader (Task 8 Step 2): the entrypoint is the first of the two
     # layers. Trusting no source, it deletes every X-Forwarded-* a client sends and sets
     # X-Forwarded-Host from the request (pkg/middlewares/forwardedheaders/forwarded_header.go).
+    # M3 Task 20, item (e) (Daniel's ruling, PR 2): it is also what drops a client's own
+    # X-Forwarded-For, so that the one entry the API reads is the one the proxy writes.
     trusted = {
         match.group(1).lower()
         for match in (_FORWARDED_TRUST.fullmatch(flag) for flag in proxy_flags(stack))
@@ -655,8 +717,35 @@ def test_the_ingress_defines_a_healthcheck(stack: dict[str, Any]) -> None:
 def test_the_ingress_may_bind_port_80_unprivileged(stack: dict[str, Any]) -> None:
     # The games' callback URL is http://callback.<event_domain>/... (api-surface.md §2.9): port
     # 80, from an image that runs as an unprivileged user. Stated, not left to a daemon default.
+    # M3 Task 20, item (m): beside it, forwarding off (PLAN-040).
     sysctls = service(stack, "callback-ingress").get("sysctls")
-    assert sysctls == {"net.ipv4.ip_unprivileged_port_start": "0"}
+    assert sysctls == {"net.ipv4.ip_unprivileged_port_start": "0", "net.ipv4.ip_forward": "0"}
+
+
+# --- M3 Task 20, item (m): the three peers on the instances' networks forward nothing ----------
+
+
+def test_the_worker_and_the_proxy_forward_no_ipv4_packets(stack: dict[str, Any]) -> None:
+    # Ruled (Q12, M1): the peers proxy through sockets and route for no one. The ingress carries
+    # the same key beside its port key (above).
+    for name in ("worker", "traefik"):
+        assert service(stack, name).get("sysctls") == {"net.ipv4.ip_forward": "0"}, name
+
+
+@pytest.mark.parametrize("composition", ["production", "development"])
+def test_no_service_sets_an_ipv6_key(
+    stack: dict[str, Any], dev_stack: dict[str, Any], composition: str
+) -> None:
+    # Ruled (S4): on a host whose kernel has IPv6 switched off the key does not exist, and a
+    # container that sets it does not start. The isolation suite reads the effect instead.
+    chosen = stack if composition == "production" else dev_stack
+    keys = {
+        (name, key)
+        for name, svc in chosen["services"].items()
+        for key in svc.get("sysctls") or {}
+        if key.startswith("net.ipv6.")
+    }
+    assert keys == set()
 
 
 # --- the guards -----------------------------------------------------------------------------

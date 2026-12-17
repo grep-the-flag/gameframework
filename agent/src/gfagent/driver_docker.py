@@ -8,6 +8,7 @@ edge proxy with a run's TCP entrypoints.
 import asyncio
 import hashlib
 import io
+import ipaddress
 import logging
 import math
 import re
@@ -25,6 +26,7 @@ from docker import DockerClient
 from docker.errors import APIError, DockerException, NotFound
 from docker.models.containers import Container
 from docker.models.networks import Network
+from docker.types import IPAMConfig, IPAMPool
 from pydantic import BaseModel
 from requests.exceptions import ConnectionError as RuntimeConnectionError
 
@@ -38,6 +40,7 @@ from gfagent.commands import (
     QueryObservedStateRequest,
 )
 from gfagent.commands import Container as ContainerRequest
+from gfagent.config import DEFAULT_INSTANCE_NETWORK_POOL, INSTANCE_NETWORK_PREFIX
 from gfagent.probe import Prober, SocketProber
 from gfagent.responses import (
     ApplyProxyEntrypointsResponse,
@@ -322,6 +325,40 @@ def _port_of(key: str) -> int:
     return int(key.partition("/")[0])
 
 
+def _network_subnets(network: Network) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The subnets a network holds, as the daemon recorded them."""
+    attrs: dict[str, Any] = network.attrs
+    ipam: dict[str, Any] = attrs.get("IPAM") or {}
+    config: list[dict[str, str]] = ipam.get("Config") or []
+    return [ipaddress.ip_network(entry["Subnet"]) for entry in config if entry.get("Subnet")]
+
+
+def _subnets(networks: list[Network]) -> list[ipaddress.IPv4Network]:
+    """The IPv4 subnets these networks hold."""
+    return [
+        subnet
+        for network in networks
+        for subnet in _network_subnets(network)
+        if isinstance(subnet, ipaddress.IPv4Network)
+    ]
+
+
+def networks_outside_the_pool(client: DockerClient, pool: ipaddress.IPv4Network) -> list[str]:
+    """Every network the agent manages that holds an address outside `pool`, by name with what it
+    holds (contract §3.3; M3 Task 20, S5). The backend compares the player network with the pool
+    configured now, so a network of an earlier pool would lie outside that check: the agent does
+    not start while one exists."""
+    managed: list[Network] = client.networks.list(  # pyright: ignore[reportUnknownMemberType]
+        filters={"label": "gf.managed=1"}
+    )
+    outside: list[str] = []
+    for network in managed:
+        subnets = _network_subnets(network)
+        if any(not (isinstance(s, ipaddress.IPv4Network) and s.subnet_of(pool)) for s in subnets):
+            outside.append(f"{network.name} ({', '.join(str(s) for s in subnets)})")
+    return sorted(outside)
+
+
 def _try(removal: Callable[[], object]) -> None:
     """One removal that may be refused; the listing after it is what says whether it was."""
     try:
@@ -342,7 +379,13 @@ class DockerDriver:
         prober: Prober | None = None,
         proxy_deadline_seconds: float = 90.0,
         probe_margin_seconds: float = 5.0,
+        instance_network_pool: ipaddress.IPv4Network = DEFAULT_INSTANCE_NETWORK_POOL,
     ) -> None:
+        # Contract §3.3 and §11 (M3 Task 20, item (n)): the pool every per-instance network is a
+        # /28 of. One lock over choosing a free one and creating the network, so that two deploys
+        # of this agent never choose the same.
+        self.instance_network_pool = instance_network_pool
+        self._addressing = threading.Lock()
         # Contract §5.6 and §11: where the proxy is reached and where a run's ports are published.
         self.proxy = proxy
         self._prober: Prober = prober if prober is not None else SocketProber()
@@ -1030,15 +1073,20 @@ class DockerDriver:
     def _create_network(
         self, client: DockerClient, request: DeployInstanceRequest, kind: str
     ) -> Network:
-        # `internal` on every one (ADR-0021): Docker installs no route from it to the world.
+        # `internal` on every one (ADR-0021): Docker installs no route from it to the world. Its
+        # subnet is a /28 of the configured pool, named explicitly, never one of the daemon's own
+        # pools (contract §3.3; M3 Task 20, item (n)).
         name = _network_name(request.instance_id, kind)
-        network = client.networks.create(
-            name,
-            driver="bridge",
-            internal=True,
-            options=GATEWAY_ISOLATED,
-            labels={**self._labels(request), "gf.kind": kind},
-        )
+        with self._addressing:
+            subnet = self._free_subnet(client)
+            network = client.networks.create(
+                name,
+                driver="bridge",
+                internal=True,
+                options=GATEWAY_ISOLATED,
+                ipam=IPAMConfig(pool_configs=[IPAMPool(subnet=str(subnet))]),
+                labels={**self._labels(request), "gf.kind": kind},
+            )
         # The documentation names no engine version for the gateway mode, and an engine that does
         # not know it must not be trusted to refuse it: what the daemon recorded is checked. Its
         # IPAM gateway is the address it gave the bridge. The deploy's rollback takes it back.
@@ -1051,6 +1099,20 @@ class DockerDriver:
                 "'isolated' needs a Docker Engine that supports it",
             )
         return network
+
+    def _free_subnet(self, client: DockerClient) -> ipaddress.IPv4Network:
+        """The first /28 of the pool that overlaps no network on the daemon, whoever made it.
+        None left is contract §7's `address_pool_exhausted`."""
+        held = _subnets(client.networks.list())  # pyright: ignore[reportUnknownMemberType]
+        for candidate in self.instance_network_pool.subnets(new_prefix=INSTANCE_NETWORK_PREFIX):
+            if not any(candidate.overlaps(other) for other in held):
+                return candidate
+        raise ProblemError(
+            409,
+            "address_pool_exhausted",
+            f"no /{INSTANCE_NETWORK_PREFIX} is left in the instance network pool "
+            f"{self.instance_network_pool}",
+        )
 
     def _create_container(
         self,

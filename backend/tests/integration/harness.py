@@ -531,9 +531,10 @@ def set_run_status(stack: Stack, run_id: str, status: str) -> None:
 
 # Sends each request it is given, as given, over TLS to the proxy's websecure entrypoint, and
 # prints every response: status, every header in order, the body. Run as `python - <proxy address>`
-# with the requests as JSON on stdin: [{"method", "host", "path", "headers": [[name, value]]}]. The
-# Host header is the request's `host`, verbatim — a spelling the client chose, never normalized.
-# No SNI: the address is an IP, and every router uses the default TLS options.
+# with the requests as JSON on stdin: [{"method", "host", "path", "headers": [[name, value]],
+# "body"?}]. The Host header is the request's `host`, verbatim — a spelling the client chose, never
+# normalized. A `body`, if there is one, is sent as UTF-8 with its Content-Length (M3 Task 20,
+# PLAN-037). No SNI: the address is an IP, and every router uses the default TLS options.
 REQUEST = """\
 import base64, http.client, json, ssl, sys
 
@@ -549,8 +550,12 @@ for request in json.load(sys.stdin):
     connection.putheader("Host", request["host"])
     for name, value in request["headers"]:
         connection.putheader(name, value)
+    sent = request.get("body")
+    data = sent.encode() if sent is not None else None
+    if data is not None:
+        connection.putheader("Content-Length", str(len(data)))
     connection.putheader("Connection", "close")
-    connection.endheaders()
+    connection.endheaders(data)
     response = connection.getresponse()
     body = response.read()
     answers.append({

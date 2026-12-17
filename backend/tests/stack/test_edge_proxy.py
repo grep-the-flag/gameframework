@@ -3,8 +3,9 @@
 Both are the stack's own: `docker compose up` of the `traefik` and `agent` services from
 compose.yaml, so Traefik's command line, healthcheck and networks and the agent's image, user,
 socket group and settings are the ones production runs. An override gives the test project names
-of its own — container names, the probe network, a control-plane subnet nobody else holds — so it
-never collides with a stack on the same daemon, and publishes on loopback only. Nothing else of
+of its own — container names, the probe network, a control-plane and an edge subnet nobody else
+holds, with the agent's and the proxy's addresses on them — so it never collides with a stack on
+the same daemon, and publishes on loopback only. Nothing else of
 the stack runs: Traefik polls an API that is not there, which is the empty route set it must be
 healthy against.
 
@@ -13,7 +14,6 @@ probes the proxy from its own container over the probe network: this is where th
 prober is bound against the real proxy.
 """
 
-import ipaddress
 import json
 import secrets
 import socket
@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from .compose_cli import COMPOSE_FILE, REQUIRED, compose, socket_gid
+from .compose_cli import COMPOSE_FILE, REQUIRED, compose, free_subnets, socket_gid
 
 # Live against the daemon: run by CI's integration job, never by backend-test.
 pytestmark = pytest.mark.integration
@@ -55,20 +55,6 @@ def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
 
 
-def _free_subnet() -> ipaddress.IPv4Network:
-    """A /24 under 10.214.0.0/16 that no network on this daemon overlaps."""
-    names = docker("network", "ls", "--quiet").stdout.split()
-    held: list[ipaddress.IPv4Network] = []
-    for network in json.loads(docker("network", "inspect", *names).stdout):
-        for entry in (network.get("IPAM") or {}).get("Config") or []:
-            if "Subnet" in entry and ":" not in entry["Subnet"]:
-                held.append(ipaddress.IPv4Network(entry["Subnet"]))
-    for candidate in ipaddress.IPv4Network("10.214.0.0/16").subnets(new_prefix=24):
-        if not any(candidate.overlaps(other) for other in held):
-            return candidate
-    raise AssertionError("no free /24 under 10.214.0.0/16")
-
-
 def _free_ports(count: int) -> list[int]:
     sockets = [socket.socket() for _ in range(count)]
     try:
@@ -81,12 +67,16 @@ def _free_ports(count: int) -> list[int]:
 
 
 class Stack:
-    def __init__(self, project: str, proxy: str, agent_address: str, client: str, api: str) -> None:
+    def __init__(
+        self, project: str, proxy: str, agent_address: str, client: str, api: str, edge: str
+    ) -> None:
         self.api = api
         self.project = project
         self.proxy = proxy
         self.agent_address = agent_address
         self.client = client
+        # The proxy's fixed address on `edge`, as this project sets it.
+        self.edge_address = edge
 
     def inspect_proxy(self) -> dict[str, Any]:
         return json.loads(docker("inspect", self.proxy).stdout)[0]
@@ -108,8 +98,11 @@ class Stack:
 @pytest.fixture(scope="module")
 def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     project = f"gftest-edge-{secrets.token_hex(4)}"
-    subnet = _free_subnet()
+    # compose.yaml fixes the control plane's subnet and edge's (M3 Task 20, item (e)), which the
+    # session's H4 stack holds: this project takes free ones, with the addresses in the same places.
+    subnet, edge_subnet = free_subnets(2)
     agent_address = str(subnet.network_address + 10)
+    edge_address = str(edge_subnet.network_address + 10)
     proxy = f"{project}-traefik"
     client = f"{project}-client"
     api = f"{project}-api"
@@ -125,6 +118,9 @@ services:
     ports: !override
       - "{LOOPBACK}::80"
       - "{LOOPBACK}::443"
+    networks:
+      edge:
+        ipv4_address: "{edge_address}"
   agent:
     environment:
       GF_AGENT_LISTEN_HOST: "{agent_address}"
@@ -141,6 +137,10 @@ networks:
     ipam:
       config: !override
         - subnet: "{subnet}"
+  edge:
+    ipam:
+      config: !override
+        - subnet: "{edge_subnet}"
   proxy-probe:
     name: {project}-probe
 """
@@ -161,7 +161,7 @@ networks:
             "--network-alias", "backend", "--volume", f"{stub}:/etc/nginx/conf.d/default.conf:ro",
             CLIENT_IMAGE,
         )  # fmt: skip
-        ready = Stack(project, proxy, agent_address, client, api)
+        ready = Stack(project, proxy, agent_address, client, api, edge_address)
         deadline = time.monotonic() + 60
         while docker(
             "exec", client, "curl", "--silent", "--fail", "--max-time", "2",
@@ -211,6 +211,17 @@ def test_the_agent_recreates_the_stacks_proxy_with_a_runs_entrypoints(
             "missing": [],
         },
     )
+
+
+def test_the_recreated_proxy_keeps_its_fixed_edge_address(
+    stack: Stack, applied: tuple[int, dict[str, Any]]
+) -> None:
+    # M3 Task 20, item (e): the API trusts the proxy's fixed address on `edge` alone, so the
+    # recreation must keep it (contract §5.6: the network attachments carried over). The project
+    # sets it as compose.yaml does, in a range of its own (PLAN-032).
+    assert applied[0] == 200
+    attached = stack.inspect_proxy()["NetworkSettings"]["Networks"][f"{stack.project}_edge"]
+    assert attached["IPAddress"] == stack.edge_address
 
 
 def test_each_entrypoint_is_published_and_answers_from_the_host(

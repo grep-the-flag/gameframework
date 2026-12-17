@@ -1,3 +1,5 @@
+import ipaddress
+
 import pytest
 from pydantic import ValidationError
 
@@ -28,6 +30,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GF_AGENT_PROXY_PROBE_NETWORK", "gf-proxy-probe")
     monkeypatch.setenv("GF_AGENT_PROXY_PING_PORT", "8080")
     monkeypatch.delenv("GF_AGENT_PROXY_BIND_ADDRESS", raising=False)
+    monkeypatch.delenv("GF_AGENT_INSTANCE_NETWORK_POOL", raising=False)
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
     monkeypatch.delenv("GF_AGENT_STOP_GRACE_SECONDS", raising=False)
     for command in DEADLINES:
@@ -391,3 +394,37 @@ def test_a_bind_address_that_is_not_an_address_is_refused(
     with pytest.raises(ValidationError) as excinfo:
         Settings()  # type: ignore[call-arg]
     assert [error["loc"] for error in excinfo.value.errors()] == [("proxy_bind_address",)]
+
+
+# M3 Task 20, item (n), ruled (Q13, N3): every per-instance network is a /28 of one pool, default
+# 10.213.128.0/17, the composition's GF_INSTANCE_NETWORK_POOL under the agent's own prefix (Daniel's
+# ruling, PR 2).
+
+
+def test_the_instance_network_pool_defaults_to_the_ruled_range() -> None:
+    assert make_settings().instance_network_pool == ipaddress.IPv4Network("10.213.128.0/17")
+
+
+@pytest.mark.parametrize("pool", ["10.99.0.0/16", "172.30.4.0/28"])
+def test_the_instance_network_pool_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, pool: str
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_INSTANCE_NETWORK_POOL", pool)
+    assert Settings().instance_network_pool == ipaddress.IPv4Network(pool)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "10.213.128.1/17", "10.213.128.0/29", "10.213.128.0/32", "fd00:213::/48", "instances"],
+    ids=["blank", "host-bits", "narrower-than-28", "one-address", "ipv6", "name"],
+)
+def test_an_instance_network_pool_that_holds_no_ipv4_28_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # Daniel's ruling (PR 2): such a pool holds no network of the ruled size.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_INSTANCE_NETWORK_POOL", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("instance_network_pool",)]

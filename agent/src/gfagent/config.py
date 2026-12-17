@@ -15,6 +15,11 @@ _SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
 ContainerName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")]
 NetworkName = ContainerName
 
+# Contract §3.3 (M3 Task 20, item (n), ruled Q13): the size of every per-instance network, and the
+# pool they are carved from unless the deployment names another.
+INSTANCE_NETWORK_PREFIX = 28
+DEFAULT_INSTANCE_NETWORK_POOL = ipaddress.IPv4Network("10.213.128.0/17")
+
 
 class Settings(BaseSettings):
     # `hide_input_in_errors`: a secret refused for its length or its characters is the failing
@@ -51,6 +56,12 @@ class Settings(BaseSettings):
     # Contract §5.6 and §11: the host address a run's entrypoint ports are published on, default
     # every interface — Docker's blank host address, as the stack's own unqualified ports carry.
     proxy_bind_address: str = ""
+    # Contract §3.3 and §11 (M3 Task 20, item (n), ruled Q13): the pool every per-instance network
+    # is created out of, a /28 each, so that a player network that holds none of it keeps every
+    # game outside the proxy's allowlist. The composition's GF_INSTANCE_NETWORK_POOL, which the
+    # backend also reads. IPv4 and no narrower than a /28, with no host bits: any other value holds
+    # no network of the ruled size and is refused here (Daniel's ruling, PR 2).
+    instance_network_pool: ipaddress.IPv4Network = DEFAULT_INSTANCE_NETWORK_POOL
     # Contract §5.1 step 8: how long a started container is watched before the deploy counts it
     # as started. The contract's default; `nan` and `inf` would never settle or never watch.
     settle_seconds: float = Field(default=3.0, ge=0, allow_inf_nan=False)
@@ -96,6 +107,15 @@ class Settings(BaseSettings):
         # edge already stopped: refused here, at startup.
         if value:
             ipaddress.ip_address(value)
+        return value
+
+    @field_validator("instance_network_pool")
+    @classmethod
+    def _instance_network_pool_holds_a_network(
+        cls, value: ipaddress.IPv4Network
+    ) -> ipaddress.IPv4Network:
+        if value.prefixlen > INSTANCE_NETWORK_PREFIX:
+            raise ValueError(f"must be no narrower than a /{INSTANCE_NETWORK_PREFIX}")
         return value
 
     @field_validator("listen_host")

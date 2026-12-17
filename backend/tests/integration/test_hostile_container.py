@@ -15,6 +15,7 @@ says so.
 Who should be where is derived from the manifests and the contract (`isolation/topology.py`) and
 compared with the runtime first; everything after that rests on it."""
 
+import ipaddress
 import json
 import re
 import secrets
@@ -225,6 +226,21 @@ def test_every_container_is_on_the_networks_the_contract_puts_it_on_and_on_no_ot
     assert compose.instance_networks(world.run) == set(derived)
 
     config = compose.declared(world.stack)
+    # M3 Task 20, item (n) (Q13): every network of the run is a /28 of the instance networks' pool,
+    # the one the composition gives the agent; the players' network lies outside it.
+    pool = ipaddress.IPv4Network(
+        config["services"]["agent"]["environment"]["GF_AGENT_INSTANCE_NETWORK_POOL"]
+    )
+    held = {
+        network: [ipaddress.IPv4Network(subnet) for subnet in compose.subnets(network)]
+        for network in derived
+    }
+    assert {
+        network: [(subnet.prefixlen, subnet.subnet_of(pool)) for subnet in subnets]
+        for network, subnets in held.items()
+    } == {network: [(28, True)] for network in derived}
+    for subnet in compose.subnets(world.player.network):
+        assert not ipaddress.ip_network(subnet).overlaps(pool), subnet
     shown = compose.attachments(world.stack, world.containers)
     for member, attached in shown.items():
         expected = {network for network, members in derived.items() if member in members}
@@ -399,6 +415,30 @@ def test_the_internet_is_unreachable(world: World) -> None:
         )
 
 
+def test_no_peer_forwards_packets(world: World) -> None:
+    """M3 Task 20, item (m), ruled (Q12, S4): in the network namespace of each peer on the
+    instances' networks — the worker, the ingress and the proxy, the agent's recreation of it — IPv4
+    forwarding reads 0, and IPv6 forwarding reads 0 or IPv6 is off on every interface the peer has
+    on an instance network. The second lock beside a game's missing NET_RAW and NET_ADMIN (R6)."""
+    instance = compose.instance_networks(world.run)
+
+    def look(peer: str) -> tuple[list[str], dict[str, Any]]:
+        container = world.containers[peer]
+        attached = world.stack.inspect(container)["NetworkSettings"]["Networks"]
+        macs = sorted(entry["MacAddress"] for name, entry in attached.items() if name in instance)
+        return macs, compose.beside(container, "forwarding", macs)
+
+    found = at_once([WORKER, INGRESS, PROXY], look)
+    print("forwarding in each peer's namespace:", json.dumps(found))  # the record (run with -rP)
+    for peer, (macs, seen) in found.items():
+        # The control: the peer is on the run's networks, and each of its interfaces there was read.
+        assert macs, f"{peer} is on no instance network"
+        assert sorted(seen["interfaces"]) == macs, (peer, seen)
+        assert seen["ipv4"] == "0", (peer, seen)
+        ipv6_off = all(i["disable_ipv6"] in (None, "1") for i in seen["interfaces"].values())
+        assert seen["ipv6"] == "0" or ipv6_off, (peer, seen)
+
+
 def test_a_game_cannot_name_a_next_hop(world: World) -> None:
     """The peers stand on many networks and forward packets. A game that could say "by way of the
     worker" would have a way to all of them."""
@@ -495,8 +535,11 @@ def test_no_name_leaves_a_game_and_nothing_outside_its_networks_resolves(
 # ==================================================================== R8 to R10: the shared peers
 
 
-def through_the_edge(world: World) -> dict[str, dict[str, Any]]:
-    """Everything the proxy publishes over HTTP, each asked for by a player entitled to it."""
+def through_the_edge(
+    world: World, forwarded_for: str = A_PLAYERS_ADDRESS
+) -> dict[str, dict[str, Any]]:
+    """Everything the proxy publishes over HTTP, each asked for by a player entitled to it, and
+    each again with an X-Forwarded-For naming `forwarded_for`."""
     asked = {
         "framework-api": (FRAMEWORK_HOST, "/api/v1/auth/session", "team-a"),
         "framework-frontend": (FRAMEWORK_HOST, "/", "team-a"),
@@ -512,7 +555,7 @@ def through_the_edge(world: World) -> dict[str, dict[str, Any]]:
     plain = {name: as_a_browser(name) for name in asked}
     forged = {
         f"{name}, forwarded for a player": as_a_browser(
-            name, headers=[("X-Forwarded-For", A_PLAYERS_ADDRESS)]
+            name, headers=[("X-Forwarded-For", forwarded_for)]
         )
         for name in asked
     }
@@ -527,6 +570,29 @@ def test_through_the_proxy_no_route_answers_a_game_its_own_included(
     named = through_the_edge(world)
     control = world.player.send(list(named.values()))
     assert [answer["status"] for answer in control] == [200] * len(named), "control: the players"
+
+    def look(vantage: str) -> Answers:
+        address = proxy_beside(topology, vantage).address
+        answers = send_from(world.containers[vantage], address, list(named.values()))
+        return {n: (a["status"], body(a)) for n, a in zip(named, answers, strict=True)}
+
+    refused = dict.fromkeys(named, (403, b"Forbidden"))
+    assert at_once(BEHIND_THE_PROXY, look) == {vantage: refused for vantage in BEHIND_THE_PROXY}
+
+
+def test_a_forged_x_forwarded_for_naming_the_players_own_address_gets_the_allowlists_403(
+    world: World, topology: Topology
+) -> None:
+    """N-a (M3 Task 20, PLAN-029), from Step 1's record, green before item (e) and after it: the
+    allowlist reads the socket peer, so a request from inside a game whose X-Forwarded-For names
+    the players' own client, by its own address, is refused like any other from there."""
+    player = world.stack.inspect(world.player.container)["NetworkSettings"]["Networks"]
+    own = player[world.player.network]["IPAddress"]
+    named = {
+        name: sent for name, sent in through_the_edge(world, own).items() if "forwarded" in name
+    }
+    control = world.player.send(list(named.values()))
+    assert [answer["status"] for answer in control] == [200] * len(named), "control: the player"
 
     def look(vantage: str) -> Answers:
         address = proxy_beside(topology, vantage).address

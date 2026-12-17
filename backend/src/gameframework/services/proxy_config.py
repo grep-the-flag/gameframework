@@ -1,7 +1,7 @@
 """The edge proxy's dynamic configuration (api-surface.md §2.3, ADR-0008), rendered on every poll of
 `GET /internal/traefik-config` from the rows that are already the source of truth for every value
 in it: `minigame_instance` and `minigame_port` (data-model.md §3.15/§3.16), the manifest in the
-local store for the port a web surface listens on (§3.26), and four settings.
+local store for the port a web surface listens on (§3.26), and five settings.
 
 What it publishes, all of it on explicitly named entrypoints — a router naming none attaches to
 every entrypoint, the ping's included:
@@ -19,11 +19,14 @@ every entrypoint, the ping's included:
   of `noop@internal`, so that an unknown host is answered by the very denial an unauthorized one
   gets (rule 8);
 - the player-network allowlist on every one of them (rule 7);
+- on every TCP router, after the allowlist, a cap on the connections one source holds at once
+  (`GF_TCP_CONNECTIONS_PER_SOURCE`; M3 Task 20, item (i));
+- on the framework's own routers, the two response headers that let no page frame them;
 - the owned plugin (rules 2, 5 and 6, deploy/traefik-plugin/) on every HTTP router, as two
   instances: `game` mode — strip the framework's cookies, filter `Set-Cookie`, refuse `/internal/`
   — last on a game's router and the catch-all, after the forward-auth that reads the session
-  cookie it strips; `framework` mode — the `/internal/` refusal alone — on the framework's own
-  routers, whose login sets that cookie. Daniel's ruling on Task 7.
+  cookie it strips; `framework` mode — the refusal of `/internal/` and of the solved-callback
+  path — on the framework's own routers, whose login sets that cookie. Daniel's ruling on Task 7.
 
 Only the run that is `running` or `paused` is rendered — the single-run rule makes it at most one.
 A `created` run has instance rows and live ports but no entrypoints yet, and a `finished` run in its
@@ -66,7 +69,7 @@ _ENTRYPOINTS = ["websecure"]
 _ALLOWLIST = "gf-player-network"
 
 # Forward-auth (ADR-0008 rules 1 and 4). `trustForwardHeader: false` is Daniel's ruling (Task 8
-# Step 2): authorization is decided for exactly the host Traefik routed on. With it, Traefik v3.8.0
+# Step 2): authorization is decided for exactly the host Traefik routed on. With it, Traefik
 # deletes every X-Forwarded-* the request carries from the auth request and sets X-Forwarded-Host
 # from the request's own Host (pkg/middlewares/auth/forward.go, writeHeader) — the header
 # /internal/forward-auth decides on. Left unset, Traefik takes its deprecated legacy path.
@@ -96,8 +99,25 @@ HYGIENE_MIDDLEWARES: dict[str, Any] = {
     FRAMEWORK_HYGIENE: {"plugin": {TRAEFIK_PLUGIN: {"mode": "framework"}}},
 }
 
+# M3 Task 20, E-a-1: a game's page is same-site with the framework's, so a frame of it would carry
+# the player's session and take their clicks. Response headers alone: a request header set by a
+# headers middleware here once cost the proxy its X-Forwarded-For (item (e)).
+NO_FRAMING = "gf-no-framing"
+NO_FRAMING_MIDDLEWARE: dict[str, Any] = {
+    "headers": {
+        "customResponseHeaders": {
+            "Content-Security-Policy": "frame-ancestors 'none'",
+            "X-Frame-Options": "DENY",
+        }
+    }
+}
+# M3 Task 20, item (i): how many connections one source holds at once on one entrypoint. A game
+# sees every player at the proxy's address and cannot tell them apart.
+CONNECTION_CAP = "gf-connection-cap"
+
 _GAME_CHAIN = [_ALLOWLIST, PROXY_SECRET_SET, FORWARD_AUTH, PROXY_SECRET_REMOVE, GAME_HYGIENE]
-_FRAMEWORK_CHAIN = [_ALLOWLIST, FRAMEWORK_HYGIENE]
+_FRAMEWORK_CHAIN = [_ALLOWLIST, NO_FRAMING, FRAMEWORK_HYGIENE]
+_TCP_CHAIN = [_ALLOWLIST, CONNECTION_CAP]
 _ACTIVE = (RunStatus.running, RunStatus.paused)
 
 
@@ -141,7 +161,7 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
     allowlist = {"ipAllowList": {"sourceRange": [str(settings.player_network_cidr)]}}
     # One label under the event domain, in every spelling a game's Host router matches (rule 8):
     # HostRegexp sees the canonical host — port stripped, lowercased — with a trailing dot kept
-    # (Traefik v3.8.0, matcher.go:146), where Host accepts one (muxer.go:47).
+    # (Traefik, matcher.go:146), where Host accepts one (muxer.go:47).
     unknown_host = rf"(?i)^[^.]+\.{re.escape(settings.event_domain)}\.?$"
 
     http_routers: dict[str, Any] = {
@@ -223,7 +243,7 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 tcp_routers[name] = {
                     "rule": "HostSNI(`*`)",
                     "entryPoints": [name],
-                    "middlewares": [_ALLOWLIST],
+                    "middlewares": list(_TCP_CHAIN),
                     "service": name,
                 }
                 address = f"{_handle(instance, port_row.container.value)}:{port_row.container_port}"
@@ -237,18 +257,22 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 PROXY_SECRET_SET: _proxy_secret_header(settings.proxy_secret.get_secret_value()),
                 FORWARD_AUTH: copy.deepcopy(FORWARD_AUTH_MIDDLEWARE),
                 PROXY_SECRET_REMOVE: _proxy_secret_header(""),
+                NO_FRAMING: copy.deepcopy(NO_FRAMING_MIDDLEWARE),
                 **copy.deepcopy(HYGIENE_MIDDLEWARES),
             },
             "services": http_services,
         },
     }
-    # Traefik v3.8.0 refuses the whole document over an empty map ("routers cannot be a standalone
+    # Traefik refuses the whole document over an empty map ("routers cannot be a standalone
     # element") and then serves no route at all, so without a TCP router there is no tcp section:
-    # its allowlist exists for TCP routers alone (Daniel's ruling, Task 8 Step 3).
+    # its middlewares exist for TCP routers alone (Daniel's ruling, Task 8 Step 3).
     if tcp_routers:
         config["tcp"] = {
             "routers": tcp_routers,
-            "middlewares": {_ALLOWLIST: allowlist},
+            "middlewares": {
+                _ALLOWLIST: allowlist,
+                CONNECTION_CAP: {"inFlightConn": {"amount": settings.tcp_connections_per_source}},
+            },
             "services": tcp_services,
         }
     return config

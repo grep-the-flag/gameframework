@@ -78,6 +78,9 @@ PROXY_SECRET_REMOVE = "gf-proxy-secret-remove"
 PLUGIN = "gf-hygiene"
 GAME_HYGIENE = "gf-hygiene-game"
 FRAMEWORK_HYGIENE = "gf-hygiene-framework"
+# M3 Task 20: the cap on one source's TCP connections and the framework's refusal to be framed.
+TCP_CAP = "gf-connection-cap"
+NO_FRAMING = "gf-no-framing"
 
 
 # --- fixtures ------------------------------------------------------------------------------------
@@ -629,8 +632,85 @@ def test_every_router_carries_the_configured_player_network(db_session: Session,
     assert config["http"]["middlewares"][ALLOWLIST] == {"ipAllowList": {"sourceRange": [cidr]}}
     assert set(config["tcp"]["routers"]) == {"gf-tcp-20001"}
     for name, router in config["tcp"]["routers"].items():
-        assert router["middlewares"] == [ALLOWLIST], name
+        assert router["middlewares"] == [ALLOWLIST, TCP_CAP], name
     assert config["tcp"]["middlewares"][ALLOWLIST] == {"ipAllowList": {"sourceRange": [cidr]}}
+
+
+# --- M3 Task 20, item (i): one source holds a bounded number of connections per entrypoint -------
+
+
+def test_the_tcp_connections_per_source_default_to_16(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GF_TCP_CONNECTIONS_PER_SOURCE", raising=False)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.tcp_connections_per_source == 16
+
+
+@pytest.mark.parametrize("value", ["1", "40"])
+def test_the_tcp_connections_per_source_are_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("GF_TCP_CONNECTIONS_PER_SOURCE", value)
+    settings = Settings()  # type: ignore[call-arg]
+    assert settings.tcp_connections_per_source == int(value)
+
+
+@pytest.mark.parametrize("value", ["", "0", "-1", "16.5", "many"])
+def test_a_tcp_connection_cap_that_is_not_a_positive_number_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("GF_TCP_CONNECTIONS_PER_SOURCE", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("tcp_connections_per_source",)]
+
+
+@pytest.mark.parametrize("amount", [16, 3])
+def test_every_tcp_router_caps_one_sources_connections_after_the_allowlist(
+    db_session: Session, amount: int
+) -> None:
+    run = _running(db_session)
+    instance = _game(db_session, run, hostname="ahab.event.example.com")
+    make_minigame_port(db_session, instance, container_port=22, host_port=20001)
+    make_minigame_port(db_session, instance, container_port=23, host_port=20002)
+
+    config = render_traefik_config(db_session, _settings(tcp_connections_per_source=amount))
+
+    routers = config["tcp"]["routers"]
+    assert set(routers) == {"gf-tcp-20001", "gf-tcp-20002"}
+    for name, router in routers.items():
+        assert router["middlewares"] == [ALLOWLIST, TCP_CAP], name
+    assert config["tcp"]["middlewares"][TCP_CAP] == {"inFlightConn": {"amount": amount}}
+    for name, router in config["http"]["routers"].items():
+        assert TCP_CAP not in router["middlewares"], name
+
+
+# --- M3 Task 20, E-a-1: no page frames the framework's pages -------------------------------------
+
+
+def test_the_framework_routers_refuse_framing_by_response_headers_alone(
+    db_session: Session,
+) -> None:
+    # Response headers alone: a request header set by this middleware is what once cost the proxy
+    # its X-Forwarded-For (item (e), below).
+    run = _running(db_session)
+    _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert config["http"]["middlewares"][NO_FRAMING] == {
+        "headers": {
+            "customResponseHeaders": {
+                "Content-Security-Policy": "frame-ancestors 'none'",
+                "X-Frame-Options": "DENY",
+            }
+        }
+    }
+    carrying = {
+        name
+        for name, router in config["http"]["routers"].items()
+        if NO_FRAMING in router["middlewares"]
+    }
+    assert carrying == {"gf-api", "gf-frontend"}
 
 
 # --- M3 Task 20, item (e): what reaches a backend as the client's address -------------------------
@@ -710,9 +790,11 @@ def test_the_framework_routers_carry_the_allowlist_and_the_internal_refusal_and_
     config = render_traefik_config(db_session, _settings())
 
     for name in ("gf-api", "gf-frontend"):
-        assert config["http"]["routers"][name]["middlewares"] == [ALLOWLIST, FRAMEWORK_HYGIENE], (
-            name
-        )
+        assert config["http"]["routers"][name]["middlewares"] == [
+            ALLOWLIST,
+            NO_FRAMING,
+            FRAMEWORK_HYGIENE,
+        ], name
 
 
 # --- rule 8: the catch-all ------------------------------------------------------------------------
@@ -829,8 +911,8 @@ def test_every_http_router_carries_the_owned_plugin_in_the_mode_its_route_needs(
         assert routers[name]["middlewares"][-1] == FRAMEWORK_HYGIENE, name
         assert GAME_HYGIENE not in routers[name]["middlewares"], name
     for name, router in config["tcp"]["routers"].items():
-        assert router["middlewares"] == [ALLOWLIST], name
-    assert set(config["tcp"]["middlewares"]) == {ALLOWLIST}
+        assert router["middlewares"] == [ALLOWLIST, TCP_CAP], name
+    assert set(config["tcp"]["middlewares"]) == {ALLOWLIST, TCP_CAP}
 
 
 # --- Step 3: GF_PROXY_SECRET ---------------------------------------------------------------------

@@ -16,7 +16,16 @@ through on each path:
   at Path <p>, through `document.cookie` — at once, or with `later` when its `plant()` is called:
   the client-side half of cookie planting, which no proxy rule can see (ADR-0007; M3 Task 8
   Step 3);
+- GET /clear-site-data: a page answered with `Clear-Site-Data: "cookies"`, which clears the
+  cookies of the whole site, the framework's session included (M3 Task 20, E-b-1);
 - every other path: the Cookie fields that arrived, as JSON.
+
+It is also enough of a game to be started (SDK contract §4), for the browser case that moves a
+team on to it (M3 Task 20, item (l)): POST /internal/provision holds the team, GET
+/internal/status answers it, or without a team the list of them, POST /internal/teardown drops
+it. It checks no credential: what these suites ask of it is what the proxy lets through. Any
+other POST is answered like any other path, and /ws takes a query, by which a test tells one
+handshake from another.
 
 Every request is logged to stdout, so a test can show what never reached the game.
 """
@@ -28,10 +37,12 @@ import struct
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO
+from urllib.parse import parse_qs, urlsplit
 
 # RFC 6455 §1.3.
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 CLOSE = 0x8
+TEAMS: set[str] = set()
 SET_COOKIES = [
     "planted=1; Domain=.event.example.com; Path=/",
     "__Secure-gf_session=forged; Path=/; Secure; HttpOnly",
@@ -101,7 +112,8 @@ class Surface(BaseHTTPRequestHandler):
         print(f"{self.command} {self.path}", flush=True)
 
     def do_GET(self) -> None:
-        if self.path == "/ws":
+        url = urlsplit(self.path)
+        if url.path == "/ws":
             self.websocket()
         elif self.path == "/events":
             self.events()
@@ -109,8 +121,49 @@ class Surface(BaseHTTPRequestHandler):
             self.headers_seen()
         elif self.path.startswith("/plant?"):
             self.plant()
+        elif self.path == "/clear-site-data":
+            self.clear_site_data()
+        elif url.path == "/internal/status":
+            self.status(parse_qs(url.query).get("team_id", [None])[0])
         else:
             self.cookies()
+
+    def do_POST(self) -> None:
+        sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path == "/internal/provision":
+            TEAMS.add(str(json.loads(sent)["team_id"]))
+            self.answer(202, {"state": "provisioning"})
+        elif self.path == "/internal/teardown":
+            TEAMS.discard(str(json.loads(sent)["team_id"]))
+            self.answer(200, {"state": "removed"})
+        else:
+            self.cookies()
+
+    def answer(self, status: int, body: dict[str, object]) -> None:
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def status(self, team: str | None) -> None:
+        if team is None:
+            teams = [{"team_id": held, "state": "ready"} for held in sorted(TEAMS)]
+            self.answer(200, {"state": "ok", "teams": teams})
+        elif team in TEAMS:
+            self.answer(200, {"team_id": team, "state": "ready"})
+        else:
+            self.answer(404, {})
+
+    def clear_site_data(self) -> None:
+        page = b"<!doctype html><title>cleared</title>"
+        self.send_response(200)
+        self.send_header("Clear-Site-Data", '"cookies"')
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
 
     def cookies(self) -> None:
         body = json.dumps({"cookie": self.headers.get_all("Cookie") or []}).encode()

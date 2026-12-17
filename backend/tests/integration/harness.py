@@ -372,15 +372,19 @@ def streaming_web_body(
 # pinned artifacts are in the local store (so their routers are rendered), and `gone`, whose
 # artifact is not (so its router is skipped and its host falls to the catch-all). Team A has ahab
 # active, team B has gone active, team C has nothing active, team D has moby active; player E, with
-# nothing active, is the other user whose session a game's page plants. Player A also gets a
-# password, for the browser's real login. Prints the ids, hostnames, session tokens and that
-# login as JSON.
+# nothing active, is the other user whose session a game's page plants. Team F has ahab active and
+# moby startable, for the case that solves the one and starts the other (M3 Task 20, item (l)):
+# both routed games are flag games, team F's flag for ahab stands in the vault, and both instances
+# hold a management credential, without which the worker provisions nothing. Players A and F also
+# get a password, for the browser's real login. Prints the ids, hostnames, session tokens, the flag
+# and that password as JSON.
 SEED = """\
 import json, sys, uuid
 
 from gameframework.config import get_settings
 from gameframework.db.models.authoring import (
-    Challenge, DefinitionStatus, EventDefinition, ScoringMode, UnlockMode,
+    Challenge, DefinitionStatus, EventDefinition, RewardDefinition, RewardType, ScoringMode,
+    UnlockMode,
 )
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.infrastructure import ArtifactType, InstalledArtifact
@@ -390,12 +394,16 @@ from gameframework.db.models.runtime import InstanceHealth, MinigameInstance, So
 from gameframework.db.session import get_engine
 from gameframework.services.passwords import hash_password
 from gameframework.services.sessions import issue_session, session_binding
+from gameframework.services.vault import VaultCrypto, store_vault_value
 from sqlalchemy.orm import Session
 
 domain = sys.argv[1]
 settings = get_settings()
 DIGEST = {g: "sha256:" + c * 64 for g, c in (("ahab", "a"), ("gone", "b"), ("moby", "c"))}
 PASSWORD = "correct horse battery staple"
+FLAG = "flag{left-open}"
+# The reward each routed game produces; a name is unique in an event.
+REWARD = {"ahab": "flag", "moby": "flag_moby"}
 
 with Session(get_engine()) as db:
     definition = EventDefinition(
@@ -430,6 +438,7 @@ with Session(get_engine()) as db:
         )
     db.add_all([*challenges.values(), *instances.values()])
     # gone's pin is not in the local store.
+    # Both are flag games, each producing the token it is solved by (data-model.md §3.15).
     for game in ("ahab", "moby"):
         db.add(InstalledArtifact(
             type=ArtifactType.minigame, artifact_id=game, version="1.0.0", verified=False,
@@ -437,12 +446,25 @@ with Session(get_engine()) as db:
             manifest={
                 "schema_version": 1, "contract": ">=0.1,<1.0", "id": game, "version": "1.0.0",
                 "name": {"en": game}, "description": {"en": game},
-                "image": f"ghcr.io/org/{game}", "http": {"port": 8000}, "solve_mode": "callback",
-                "rewards": {}, "resources": {"cpu": "0.5", "memory": "512M"},
+                "image": f"ghcr.io/org/{game}", "http": {"port": 8000}, "solve_mode": "flag",
+                "rewards": {"produces": [{"name": REWARD[game], "type": "token"}]},
+                "resources": {"cpu": "0.5", "memory": "512M"},
             },
         ))
     db.flush()
-    active = {"a": "ahab", "b": "gone", "c": None, "d": "moby", "e": None}
+    for game in ("ahab", "moby"):
+        instances[game].management_token_encrypted = VaultCrypto(settings).encrypt(
+            b"management-token-of-the-seed", instances[game].id
+        )
+    produced = {
+        game: RewardDefinition(
+            producer_challenge_id=challenges[game].id, name=name, type=RewardType.token
+        )
+        for game, name in REWARD.items()
+    }
+    db.add_all(produced.values())
+    db.flush()
+    active = {"a": "ahab", "b": "gone", "c": None, "d": "moby", "e": None, "f": "ahab"}
 
     def session_of(user):
         token, row = issue_session(db, user, settings)
@@ -452,12 +474,14 @@ with Session(get_engine()) as db:
         "run_id": str(run.id),
         "instances": {game: str(row.id) for game, row in instances.items()},
         "hosts": {game: row.hostname for game, row in instances.items()},
+        "challenges": {game: str(row.id) for game, row in challenges.items()},
+        "flag": FLAG,
         "players": {},
     }
     for label, game in active.items():
         user = User(
             username=f"player-{label}-{uuid.uuid4().hex[:8]}",
-            password_hash=hash_password(PASSWORD) if label == "a" else "hash",
+            password_hash=hash_password(PASSWORD) if label in ("a", "f") else "hash",
             role=Role.player, is_active=True, must_change_password=False,
             preferred_language="en",
         )
@@ -477,6 +501,11 @@ with Session(get_engine()) as db:
             db.add(TeamChallenge(
                 team_id=team.id, challenge_id=challenge.id, state=state, provision_attempts=0,
             ))
+        if label == "f":
+            store_vault_value(
+                db, run=run, team=team, reward_definition=produced["ahab"],
+                value=json.dumps({"token": FLAG}).encode(), settings=settings,
+            )
         db.commit()
         out["players"][label] = {
             "user": str(user.id), "team": str(team.id), "username": user.username,
@@ -677,8 +706,9 @@ BROWSER_IMAGE = (
 # network; the proxy's default certificate is accepted. Each step is a navigation to a page of an
 # origin and a same-origin fetch with credentials from it, so every status is read through the
 # browser's own cookie jar. Every wait is bounded: a browser that cannot be driven raises, and the
-# script exits non-zero. Prints one observation record per case as JSON.
-BROWSER = r"""
+# script exits non-zero. Each script is this prelude — the browser and the client that drives it —
+# followed by one scenario's steps, and prints what it observed as JSON.
+BROWSER_PRELUDE = r"""
 import base64, glob, json, os, socket, struct, subprocess, sys, time, urllib.request
 
 config = json.loads(sys.argv[1])
@@ -697,8 +727,8 @@ browser = subprocess.Popen(
 )
 
 
-def until(what, check):
-    deadline = time.monotonic() + TIMEOUT
+def until(what, check, seconds=TIMEOUT):
+    deadline = time.monotonic() + seconds
     while True:
         try:
             value = check()
@@ -820,13 +850,46 @@ class DevTools:
             for c in cookies if c["name"] in ("__Secure-gf_session", "__Host-gf_binding")
         ]
 
+    def evaluate(self, expression):
+        result = self.call(
+            "Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True
+        )
+        if "exceptionDetails" in result:
+            raise RuntimeError(f"{expression}: {result['exceptionDetails']}")
+        return result["result"].get("value")
 
+
+def new_tab():
+    target = http("PUT", "/json/new?about:blank")
+    tab = DevTools(target["webSocketDebuggerUrl"])
+    tab.call("Page.enable")
+    tab.call("Network.enable")
+    return tab
+
+
+def post_as_the_player(tools, path, body=None):
+    # From a page of the framework's origin, with the CSRF token its own pages fetch.
+    token = json.loads(tools.fetch("/api/v1/auth/csrf")["body"])["csrf_token"]
+    headers = {"X-CSRF-Token": token}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    return tools.fetch(path, "POST", headers, body)
+
+
+def log_in(tools, framework):
+    # Through the real route, from a page of the framework's origin.
+    tools.navigate(f"{framework}/")
+    credentials = {"username": config["username"], "password": config["password"]}
+    return post_as_the_player(tools, "/api/v1/auth/login", credentials)
+"""
+
+# The planted cookie (M3 Task 8 Step 3): one record per case.
+BROWSER = (
+    BROWSER_PRELUDE
+    + r"""
 try:
     version = until("the DevTools endpoint", lambda: http("GET", "/json/version"))
-    target = http("PUT", "/json/new?about:blank")
-    tools = DevTools(target["webSocketDebuggerUrl"])
-    tools.call("Page.enable")
-    tools.call("Network.enable")
+    tools = new_tab()
     framework, game = f"https://{config['framework']}", f"https://{config['game']}"
     records = []
     for case, plan in config["cases"].items():
@@ -834,15 +897,7 @@ try:
         record = {"case": case, "browser": version.get("Browser")}
         path = plan["path"]
         probe = path.rstrip("/") + "/probe"
-        # Login through the real route, from a page of the framework's origin.
-        tools.navigate(f"{framework}/")
-        csrf = tools.fetch("/api/v1/auth/csrf")
-        token = json.loads(csrf["body"])["csrf_token"]
-        record["login"] = tools.fetch(
-            "/api/v1/auth/login", "POST",
-            {"Content-Type": "application/json", "X-CSRF-Token": token},
-            {"username": config["username"], "password": config["password"]},
-        )
+        record["login"] = log_in(tools, framework)
         # The positive control: the same calls as the logged-in player.
         record["control_api"] = tools.fetch("/api/v1/auth/session")
         tools.navigate(f"{game}/")
@@ -853,20 +908,12 @@ try:
         if plan.get("logout"):
             # Opened in a tab of its own while the player holds a session, and still there, to
             # plant, after they logged out: the proxy serves a game to no one without a session.
-            target = http("PUT", "/json/new?about:blank")
-            page = DevTools(target["webSocketDebuggerUrl"])
-            page.call("Page.enable")
+            page = new_tab()
             page.navigate(f"{plant}&later=1")
             tools.navigate(f"{framework}/")
-            csrf = tools.fetch("/api/v1/auth/csrf")
-            record["logout"] = tools.fetch(
-                "/api/v1/auth/logout", "POST",
-                {"X-CSRF-Token": json.loads(csrf["body"])["csrf_token"]},
-            )
+            record["logout"] = post_as_the_player(tools, "/api/v1/auth/logout")
             record["jar_after_logout"] = tools.jar()
-            planted = page.call("Runtime.evaluate", expression="plant()")
-            if "exceptionDetails" in planted:
-                raise RuntimeError(f"plant: {planted['exceptionDetails']}")
+            page.evaluate("plant()")
         else:
             page.navigate(plant)
         record["jar_after_plant"] = tools.jar()
@@ -881,14 +928,111 @@ try:
 finally:
     browser.kill()
 """
+)
+
+# A game's page puts the framework's page in a frame, the player logged in (M3 Task 20, E-a-1).
+# The wait ends with the frame's load, which the browser's own error page raises too.
+FRAMED = (
+    BROWSER_PRELUDE
+    + r"""
+try:
+    until("the DevTools endpoint", lambda: http("GET", "/json/version"))
+    tools = new_tab()
+    framework, game = f"https://{config['framework']}", f"https://{config['game']}"
+    record = {"login": log_in(tools, framework)}
+    tools.navigate(f"{game}/")
+    record["loaded"] = tools.evaluate(
+        "new Promise(resolve => { const frame = document.createElement('iframe');"
+        f" frame.src = {json.dumps(framework + '/')}; frame.onload = () => resolve(true);"
+        " setTimeout(() => resolve(false), 10000); document.body.appendChild(frame); })"
+    )
+    tree = tools.call("Page.getFrameTree")["frameTree"]
+    record["frames"] = [
+        {"url": c["frame"]["url"], "unreachable": c["frame"].get("unreachableUrl")}
+        for c in tree.get("childFrames", [])
+    ]
+    print(json.dumps(record))
+finally:
+    browser.kill()
+"""
+)
+
+# The logged-in player opens a game's page that is answered with Clear-Site-Data (E-b-1).
+CLEARED = (
+    BROWSER_PRELUDE
+    + r"""
+try:
+    until("the DevTools endpoint", lambda: http("GET", "/json/version"))
+    tools = new_tab()
+    framework, game = f"https://{config['framework']}", f"https://{config['game']}"
+    record = {"login": log_in(tools, framework), "jar_before": tools.jar()}
+    tools.navigate(f"{game}/clear-site-data")
+    record["jar_after"] = tools.jar()
+    tools.navigate(f"{framework}/")
+    record["session_after"] = tools.fetch("/api/v1/auth/session")
+    print(json.dumps(record))
+finally:
+    browser.kill()
+"""
+)
+
+# A page of the first game stays open while the player solves it and starts the second, and then
+# acts on the second (M3 Task 20, item (l)). The second game's own page does the same first, the
+# control.
+LEFT_OPEN = (
+    BROWSER_PRELUDE
+    + r"""
+def opened(url):
+    return (
+        "new Promise(resolve => { const socket = new WebSocket(" + json.dumps(url) + ");"
+        " socket.onopen = () => { socket.close(); resolve('open'); };"
+        " socket.onerror = () => resolve('refused'); })"
+    )
 
 
-def browse(network: str, config: dict[str, Any]) -> list[dict[str, Any]]:
-    """The BROWSER script, in a throwaway container of BROWSER_IMAGE on `network`."""
+try:
+    until("the DevTools endpoint", lambda: http("GET", "/json/version"))
+    tools = new_tab()
+    framework = f"https://{config['framework']}"
+    second = config["second_host"]
+    record = {"login": log_in(tools, framework)}
+    page = new_tab()
+    page.navigate(f"https://{config['first_host']}/")
+    # In the framework's tab the player solves the first challenge and starts the second.
+    record["flag"] = post_as_the_player(
+        tools, f"/api/v1/challenges/{config['first']}/flag", {"flag": config["flag"]}
+    )
+    record["start"] = post_as_the_player(tools, f"/api/v1/challenges/{config['second']}/start")
+
+    def state():
+        answer = tools.fetch(f"/api/v1/challenges/{config['second']}")
+        record["second_state"] = json.loads(answer["body"]).get("state")
+        return record["second_state"] == "active"
+
+    until("the second challenge to be active", state, 90)
+    own = new_tab()
+    own.navigate(f"https://{second}/")
+    record["own_post"] = own.fetch("/posted?by=own", "POST")
+    record["own_socket"] = own.evaluate(opened(f"wss://{second}/ws?by=own"))
+    record["left_post"] = page.evaluate(
+        f"fetch({json.dumps(f'https://{second}/posted?by=left-open')}, "
+        "{method: 'POST', mode: 'no-cors', credentials: 'include', body: 'x'})"
+        ".then(() => 'sent', error => 'failed: ' + error)"
+    )
+    record["left_socket"] = page.evaluate(opened(f"wss://{second}/ws?by=left-open"))
+    print(json.dumps(record))
+finally:
+    browser.kill()
+"""
+)
+
+
+def browse(network: str, config: dict[str, Any], script: str = BROWSER) -> Any:
+    """A browser script, in a throwaway container of BROWSER_IMAGE on `network`."""
     result = subprocess.run(
         ["docker", "run", "--rm", "--interactive", "--network", network, "--shm-size", "256m",
          "--entrypoint", "python3", BROWSER_IMAGE, "-", json.dumps(config)],
-        input=BROWSER, capture_output=True, text=True, timeout=600,
+        input=script, capture_output=True, text=True, timeout=600,
     )  # fmt: skip
     assert result.returncode == 0, result.stderr[-4000:]
     return json.loads(result.stdout)

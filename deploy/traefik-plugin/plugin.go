@@ -3,15 +3,19 @@
 //
 //   - Rule 6: every path under /internal/ is answered 404 before anything is forwarded — the
 //     minigames' lifecycle endpoints (SDK contract §4.1) share the player-facing port, so no
-//     network boundary can keep them off the player route.
+//     network boundary can keep them off the player route. The framework's routers answer the
+//     solved callback the same way: a game reaches it through the callback ingress, never here.
 //   - Rule 2: the framework's cookies are removed from the request the game receives; the
 //     session cookie is domain-wide, so the browser sends it to every game's host.
 //   - Rule 5: a Set-Cookie the game answers with is dropped when it carries a Domain attribute or
 //     a framework cookie's name; a game may set host-only cookies of its own and nothing else.
+//     Its Clear-Site-Data is dropped whole: the header's "cookies" directive clears the cookies of
+//     the whole site, the framework's session among them.
 //
 // Every route the proxy publishes carries it, in one of two modes: a game's router and the
 // catch-all in "game" mode, all three rules; the framework's own routers in "framework" mode, rule
-// 6 alone — the API's login sets the session cookie, with its Domain, through them.
+// 6 alone, with the callback path — the API's login sets the session cookie, with its Domain,
+// through them.
 //
 // Standard library only: Traefik interprets the plugin with Yaegi (its v2 runtime, .traefik.yml).
 package traefikplugin
@@ -43,6 +47,13 @@ const (
 	frameworkMode = "framework"
 )
 
+// The paths refused at the edge, each with whatever lies under it: the lifecycle prefix in both
+// modes, the API's solved callback (api-surface.md §2.9) in the framework's alone.
+const (
+	internalPath = "/internal"
+	callbackPath = "/api/v1/callback/solved"
+)
+
 // Config is the plugin's configuration: the mode alone, which every instance must name. The rules
 // themselves are the contract, not a deployment choice.
 type Config struct {
@@ -72,7 +83,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 }
 
 func (h *hygiene) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	if refusesPath(req) {
+	if refusesPath(req, internalPath) || (!h.game && refusesPath(req, callbackPath)) {
 		rw.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -81,39 +92,40 @@ func (h *hygiene) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 	stripFrameworkCookies(req.Header)
-	h.next.ServeHTTP(&setCookieFilter{ResponseWriter: rw}, req)
+	h.next.ServeHTTP(&responseFilter{ResponseWriter: rw}, req)
 }
 
 // --- Rule 6 ---
 
-// refusesPath checks the path the proxy will forward. Traefik's proxies build the upstream path
-// from RequestURI whenever it is set and parses, and from req.URL otherwise, so both are checked.
-func refusesPath(req *http.Request) bool {
-	if underInternal(req.URL.EscapedPath()) {
+// refusesPath checks the path the proxy will forward against one refused path. Traefik's proxies
+// build the upstream path from RequestURI whenever it is set and parses, and from req.URL
+// otherwise, so both are checked.
+func refusesPath(req *http.Request, refused string) bool {
+	if reaches(req.URL.EscapedPath(), refused) {
 		return true
 	}
 	if req.RequestURI != "" {
 		if u, err := url.ParseRequestURI(req.RequestURI); err == nil {
-			return underInternal(u.EscapedPath())
+			return reaches(u.EscapedPath(), refused)
 		}
 	}
 	return false
 }
 
-// underInternal reports whether p is refused at any stage of its normalization: as sent, and
-// after each round of percent-decoding until decoding changes nothing. A stage containing NUL is
-// refused outright; otherwise its backslashes are read as slashes and it is refused when it lies
-// under /internal/ as it stands or after path.Clean, compared case-insensitively. Refusing when
-// any stage matches means no server behind the proxy — decoding once, twice or not at all,
-// cleaning dot segments or not, taking a backslash for a separator or not, matching case or
-// not — can read the path as a lifecycle path the proxy let through.
-func underInternal(p string) bool {
+// reaches reports whether p is the refused path or lies under it at any stage of its
+// normalization: as sent, and after each round of percent-decoding until decoding changes
+// nothing. A stage containing NUL is refused outright; otherwise its backslashes are read as
+// slashes and it is judged as it stands and after path.Clean, compared case-insensitively.
+// Refusing when any stage matches means no server behind the proxy — decoding once, twice or not
+// at all, cleaning dot segments or not, taking a backslash for a separator or not, matching case
+// or not — can read the path as one the proxy let through.
+func reaches(p, refused string) bool {
 	for {
 		if strings.IndexByte(p, 0) >= 0 {
 			return true
 		}
 		p = strings.ReplaceAll(p, `\`, "/")
-		if internalForm(p) || internalForm(path.Clean("/"+p)) {
+		if atOrUnder(p, refused) || atOrUnder(path.Clean("/"+p), refused) {
 			return true
 		}
 		decoded := percentDecode(p)
@@ -124,9 +136,9 @@ func underInternal(p string) bool {
 	}
 }
 
-func internalForm(p string) bool {
+func atOrUnder(p, refused string) bool {
 	p = strings.ToLower(p)
-	return p == "/internal" || strings.HasPrefix(p, "/internal/")
+	return p == refused || strings.HasPrefix(p, refused+"/")
 }
 
 // percentDecode decodes every well-formed %XX escape and leaves a malformed one as it stands,
@@ -235,10 +247,17 @@ func allowedSetCookie(value string) bool {
 	return true
 }
 
-// filterSetCookies drops every Set-Cookie value allowedSetCookie refuses, under any spelling of
-// the key: net/http writes a header map's keys as they are stored.
-func filterSetCookies(header http.Header) {
+const clearSiteDataHeader = "Clear-Site-Data"
+
+// filterResponse drops every Set-Cookie value allowedSetCookie refuses and every
+// Clear-Site-Data, under any spelling of the key: net/http writes a header map's keys as they are
+// stored.
+func filterResponse(header http.Header) {
 	for key, values := range header {
+		if strings.EqualFold(key, clearSiteDataHeader) {
+			delete(header, key)
+			continue
+		}
 		if !strings.EqualFold(key, "Set-Cookie") {
 			continue
 		}
@@ -256,18 +275,18 @@ func filterSetCookies(header http.Header) {
 	}
 }
 
-// setCookieFilter filters the response header at the moment it is committed — by WriteHeader, by
+// responseFilter filters the response header at the moment it is committed — by WriteHeader, by
 // the first Write or by a Flush, whichever comes first — and leaves it alone afterwards. A
 // connection taken over with Hijack gets the same filter on the response head written onto it,
 // which is where both of Traefik's proxies write an upgrade's 101.
-type setCookieFilter struct {
+type responseFilter struct {
 	http.ResponseWriter
 	committed bool
 }
 
-func (f *setCookieFilter) WriteHeader(code int) {
+func (f *responseFilter) WriteHeader(code int) {
 	if !f.committed {
-		filterSetCookies(f.ResponseWriter.Header())
+		filterResponse(f.ResponseWriter.Header())
 	}
 	// A 1xx is informational and leaves the final header still to come.
 	if code >= http.StatusOK {
@@ -276,24 +295,24 @@ func (f *setCookieFilter) WriteHeader(code int) {
 	f.ResponseWriter.WriteHeader(code)
 }
 
-func (f *setCookieFilter) Write(b []byte) (int, error) {
+func (f *responseFilter) Write(b []byte) (int, error) {
 	if !f.committed {
-		filterSetCookies(f.ResponseWriter.Header())
+		filterResponse(f.ResponseWriter.Header())
 		f.committed = true
 	}
 	return f.ResponseWriter.Write(b)
 }
 
-func (f *setCookieFilter) Flush() {
+func (f *responseFilter) Flush() {
 	if !f.committed {
-		filterSetCookies(f.ResponseWriter.Header())
+		filterResponse(f.ResponseWriter.Header())
 		f.committed = true
 	}
 	_ = http.NewResponseController(f.ResponseWriter).Flush()
 }
 
 // Hijack hands over the connection with the response head written onto it filtered.
-func (f *setCookieFilter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (f *responseFilter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, brw, err := http.NewResponseController(f.ResponseWriter).Hijack()
 	if err != nil {
 		return nil, nil, err
@@ -304,7 +323,7 @@ func (f *setCookieFilter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 // Unwrap lets net/http's ResponseController reach the writer below for what the filter does not
 // answer itself (deadlines, full duplex); Flush and Hijack it answers, so they never bypass it.
-func (f *setCookieFilter) Unwrap() http.ResponseWriter {
+func (f *responseFilter) Unwrap() http.ResponseWriter {
 	return f.ResponseWriter
 }
 
@@ -317,8 +336,8 @@ var headEnd = []byte("\r\n\r\n")
 var errHeadTooLarge = errors.New("traefikplugin: response head on a hijacked connection too large")
 
 // headFilter holds back what is written onto a hijacked connection until the response head is
-// complete, writes the head with the Set-Cookie fields allowedSetCookie refuses taken out, and
-// passes everything after it through untouched.
+// complete, writes the head with the Set-Cookie fields allowedSetCookie refuses and every
+// Clear-Site-Data field taken out, and passes everything after it through untouched.
 type headFilter struct {
 	net.Conn
 	head   []byte
@@ -350,9 +369,9 @@ func (c *headFilter) Write(b []byte) (int, error) {
 }
 
 // filterHead takes a response head — its status line and header fields, CRLF-separated, without
-// the blank line that ends it — and drops each Set-Cookie field allowedSetCookie refuses. A field
-// folded onto continuation lines (obs-fold, a line starting with a space or a tab) is judged and
-// kept or dropped whole.
+// the blank line that ends it — and drops each Set-Cookie field allowedSetCookie refuses and each
+// Clear-Site-Data field. A field folded onto continuation lines (obs-fold, a line starting with a
+// space or a tab) is judged and kept or dropped whole.
 func filterHead(head []byte) []byte {
 	lines := strings.Split(string(head), "\r\n")
 	kept := []string{lines[0]}
@@ -361,7 +380,12 @@ func filterHead(head []byte) []byte {
 		for i++; i < len(lines) && (strings.HasPrefix(lines[i], " ") || strings.HasPrefix(lines[i], "\t")); i++ {
 			field = append(field, lines[i])
 		}
-		if name, value, ok := strings.Cut(field[0], ":"); ok && strings.EqualFold(strings.TrimSpace(name), "Set-Cookie") {
+		name, value, ok := strings.Cut(field[0], ":")
+		name = strings.TrimSpace(name)
+		if ok && strings.EqualFold(name, clearSiteDataHeader) {
+			continue
+		}
+		if ok && strings.EqualFold(name, "Set-Cookie") {
 			for _, continuation := range field[1:] {
 				value += " " + strings.TrimSpace(continuation)
 			}

@@ -997,7 +997,7 @@ try:
     second = config["second_host"]
     record = {"login": log_in(tools, framework)}
     page = new_tab()
-    page.navigate(f"https://{config['first_host']}/")
+    page.navigate(f"https://{config['first_host']}/?by=first-page")
     # In the framework's tab the player solves the first challenge and starts the second.
     record["flag"] = post_as_the_player(
         tools, f"/api/v1/challenges/{config['first']}/flag", {"flag": config["flag"]}

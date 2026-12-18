@@ -19,7 +19,11 @@ import ipaddress
 import json
 import re
 import secrets
+import socket
 import subprocess
+import sys
+import threading
+import time
 import uuid
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -669,8 +673,13 @@ import json, socket, sys
 
 def dial():
     connection = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10)
+    told = b""
     try:
-        told = connection.recv(4096)
+        while b"\\n" not in told:
+            piece = connection.recv(4096)
+            if not piece:
+                break
+            told += piece
     except ConnectionResetError:
         told = b""
     return connection, told.decode()
@@ -687,6 +696,32 @@ for order in sys.stdin:
 """
 # The cap the composition gives an installation that sets none (GF_TCP_CONNECTIONS_PER_SOURCE).
 DEFAULT_CAP = 16
+
+
+def test_a_connection_is_told_what_the_game_says_up_to_its_newline() -> None:
+    # The script that holds the connections, run here against a game that says its line in two
+    # pieces, as a stream may deliver it: one read would end on the first (CODE-008).
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+
+        def game() -> None:
+            connection, _ = listener.accept()
+            with connection:
+                connection.sendall(b'{"container": "abc", ')
+                time.sleep(0.5)
+                connection.sendall(b'"port": 9002}\n')
+
+        speaker = threading.Thread(target=game)
+        speaker.start()
+        try:
+            held = subprocess.run(
+                [sys.executable, "-c", HOLD, "127.0.0.1", str(port), "1"],
+                input="", capture_output=True, text=True, timeout=30,
+            )  # fmt: skip
+        finally:
+            speaker.join()
+    assert held.returncode == 0, held.stderr
+    assert json.loads(held.stdout) == ['{"container": "abc", "port": 9002}\n']
 
 
 @contextmanager

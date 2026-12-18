@@ -22,7 +22,7 @@ from gameframework.api.deps import (
 from gameframework.api.errors import ProblemError, too_many_requests
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.feedback import AuditScope
-from gameframework.db.models.identity import Role, User
+from gameframework.db.models.identity import Role
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.db.models.runs import RunStatus
 from gameframework.db.session import get_session
@@ -39,6 +39,7 @@ from gameframework.services.bootstrap import (
     INITIAL_ADMIN_USERNAME,
     remove_initial_admin_credentials_if_present,
 )
+from gameframework.services.invariants import lock_users_named
 from gameframework.services.passwords import DUMMY_PASSWORD_HASH, hash_password, verify_password
 from gameframework.services.runs import resolve_current_run, resolve_current_team
 from gameframework.services.sessions import (
@@ -96,9 +97,12 @@ def login(
     except InvalidCsrfToken as exc:
         raise ProblemError(403, "csrf_token_invalid") from exc
 
-    user = db.execute(
-        select(User).where(User.username == normalize_username(body.username))
-    ).scalar_one_or_none()
+    # The account's row `FOR UPDATE`, until the login commits or answers (CODE-011): the role, the
+    # participations and the active flag it is judged on are read under it, so a login that
+    # overlaps a demotion, an import or a deactivation reads what that left, and cannot issue a
+    # session after the revocation that ended the others.
+    username = normalize_username(body.username)
+    user = lock_users_named(db, [username]).get(username)
     if user is None:
         # M2 security gate Task 20 (finding: Medium): pay the same Argon2id
         # cost a known username's wrong-password path pays a few lines

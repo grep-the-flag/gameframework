@@ -26,6 +26,7 @@ from gameframework.db.models.feedback import AuditScope
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.runs import EventParticipation, EventRun
 from gameframework.services.audit import write_audit
+from gameframework.services.invariants import lock_users_named
 from gameframework.services.passwords import hash_password
 from gameframework.services.teams import (
     RosterFrozenError,
@@ -128,13 +129,16 @@ def import_participants(
     existing_user_ids = {p.user_id for p in existing_participations}
     existing_handles = {p.handle for p in existing_participations}
 
+    # The accounts the batch names, locked before they are read (CODE-010): what decides whether a
+    # row is refused is an account's role and participations, and a role change that overlaps reads
+    # them after this import has committed or before it has begun. After the run's row (above).
+    batch = [(normalize_username(row.username), row) for row in rows]
+    accounts = lock_users_named(db, (normalized for normalized, _ in batch))
+
     validated: list[tuple[str, ParticipantRow, User | None]] = []
     seen_in_batch: set[str] = set()
-    for row in rows:
-        normalized = normalize_username(row.username)
-        existing_user = db.execute(
-            select(User).where(User.username == normalized)
-        ).scalar_one_or_none()
+    for normalized, row in batch:
+        existing_user = accounts.get(normalized)
         already_in_run = existing_user is not None and existing_user.id in existing_user_ids
         if already_in_run or normalized in seen_in_batch:
             raise DuplicateParticipationError(normalized)

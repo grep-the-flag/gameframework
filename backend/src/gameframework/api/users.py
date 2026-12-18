@@ -4,7 +4,7 @@
 """
 
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
@@ -19,6 +19,8 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.runs import EventParticipation
 from gameframework.db.session import get_session
 from gameframework.services.audit import write_audit
+from gameframework.services.invariants import lock_user
+from gameframework.services.runs import resolve_current_run
 from gameframework.services.sessions import AuthContext
 from gameframework.services.users import (
     create_staff_user,
@@ -55,6 +57,30 @@ def _holds_a_participation(db: DbSession, user: User) -> bool:
         select(EventParticipation.id).where(EventParticipation.user_id == user.id).limit(1)
     )
     return held.first() is not None
+
+
+def _audit_account_write(
+    db: DbSession, auth: AuthContext, target: User, action: str, details: dict[str, Any]
+) -> None:
+    """The audit row of a write to another person's account (api-surface.md §2.17: a staff route
+    that changes another person's data appears in the audit log), in the caller's transaction. What
+    staff do to a participant is `participant` scope (data-model.md §3.23), carrying the run the
+    participant is in — their current run (§2.6) — and deleted with it. An account no run owns, a
+    staff account or a player in no roster, has no run to carry, and the schema ties `installation`
+    to exactly that. A change of `role` is the installation's, whoever holds the account, and is
+    written where it is made."""
+    run = resolve_current_run(db, target) if target.role is Role.player else None
+    write_audit(
+        db,
+        actor_user_id=auth.user.id,
+        scope=AuditScope.participant if run is not None else AuditScope.installation,
+        event_run_id=run.id if run is not None else None,
+        action=action,
+        target_type="user",
+        target_id=target.id,
+        details=details,
+        commit=False,
+    )
 
 
 def _user_out(user: User) -> UserOut:
@@ -169,6 +195,9 @@ def patch_user(
         require_role(auth, Role.admin)
         if target.id == auth.user.id:
             forbidden("self_role_change_denied")
+        # CODE-010, CODE-011: the account's row, before its role and its participations are read
+        # and until this commits. An import or a login that overlaps reads what this leaves.
+        target = lock_user(db, target.id)
         if body.role != target.role:
             # M3 Task 20, item (f), ruled (Q6): data-model.md §6, staff hold no participations. A
             # change to `player` stays allowed — the account cannot log in until a run's roster
@@ -188,10 +217,12 @@ def patch_user(
                 details={"new_role": body.role.value},
             )
 
-    if body.display_name is not None:
-        target.display_name = body.display_name
-    if body.email is not None:
-        target.email = body.email
+    edited = [name for name in ("display_name", "email") if getattr(body, name) is not None]
+    for name in edited:
+        setattr(target, name, getattr(body, name))
+    if edited:
+        # What was changed and not to what: a name and an address are the person's.
+        _audit_account_write(db, auth, target, "user_edited", {"fields": edited})
 
     db.commit()
     return _user_out(target)
@@ -216,6 +247,7 @@ def deactivate_user(
     target = resolve_staff_write_target(db, auth, user_id)
     target.is_active = False
     revoke_sessions(db, target)
+    _audit_account_write(db, auth, target, "user_deactivated", {})
     db.commit()
     return DeactivateUserResponse()
 

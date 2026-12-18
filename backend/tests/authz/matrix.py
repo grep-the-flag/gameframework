@@ -613,9 +613,10 @@ MATRIX: list[MatrixRow] = [
         scope=ObjectScope.ANY,
         scoped_id_field="user_id",
         lifecycle=None,
-        # Only a change of `role` is audited, and the role is not this row's to send: it is
-        # admin-only, bound by `tests/users/test_role_administration.py`.
-        audited=False,
+        # §2.17's users row: "✅ for `PATCH` and `deactivate`". The body here edits a name, which
+        # writes the edit row (`tests/users/test_user_audit.py`); a change of `role`, the
+        # installation's row, is admin-only and bound by `test_role_administration.py`.
+        audited=True,
     ),
     MatrixRow(
         name="users_deactivate",
@@ -630,7 +631,7 @@ MATRIX: list[MatrixRow] = [
         scope=ObjectScope.ANY,
         scoped_id_field="user_id",
         lifecycle=None,
-        audited=False,
+        audited=True,
     ),
     MatrixRow(
         name="users_create",

@@ -46,10 +46,11 @@ executionEnvironments = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "--cov=gfagent --cov-report=term-missing --cov-fail-under=97"
+addopts = "--cov=gfagent --cov-report=term-missing --cov-fail-under=97 -m 'not disk_bound'"
 testpaths = ["tests"]
 markers = [
     "integration: needs a real Docker daemon. Never skipped: a missing daemon fails the test.",
+    "disk_bound: needs a Docker daemon that enforces a storage quota (CI job disk-bound); deselected by default, never skipped: elsewhere it fails.",
 ]
 
 [tool.coverage.run]

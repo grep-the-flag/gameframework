@@ -39,8 +39,10 @@ def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> UvicornSpy:
     monkeypatch.delenv("GF_AGENT_PROXY_BIND_ADDRESS", raising=False)
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
     monkeypatch.delenv("GF_AGENT_INSTANCE_NETWORK_POOL", raising=False)
-    # No daemon: the start's network check (M3 Task 20, S5) is test_driver_docker.py's, against a
-    # real one. Here it must not read whatever daemon the environment names.
+    monkeypatch.delenv("GF_AGENT_CONTAINER_DISK_LIMIT", raising=False)
+    # No daemon: the start's network check (M3 Task 20, S5) and its disk probe (item (h)) are
+    # test_driver_docker.py's, against a real one. Here neither may read whatever daemon the
+    # environment names.
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/docker.sock")
     return spy
 
@@ -215,6 +217,55 @@ def test_the_server_hands_the_driver_its_instance_network_pool(
     main()
     [(app, _)] = uvicorn_run.calls
     assert app.state.driver.instance_network_pool == ipaddress.IPv4Network(pool)
+
+
+@pytest.mark.parametrize(("value", "size"), [(None, 1024**3), ("64m", 64 * 1024**2), ("", None)])
+def test_the_server_hands_the_driver_its_disk_bound(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, value: str | None, size: int | None
+) -> None:
+    # M3 Task 20, item (h): the size every game container may write, or none.
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    if value is not None:
+        monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", value)
+    main()
+    [(app, _)] = uvicorn_run.calls
+    assert app.state.driver.container_disk_limit == size
+
+
+def test_without_a_daemon_the_agent_starts_and_says_the_disk_bound_is_not_enforced(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Ruled in PR 5: a probe that cannot run leaves the bound not enforced, so no game container is
+    # given it; the agent starts, says why, and probes again at its next start.
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    main()
+    [(app, _)] = uvicorn_run.calls
+    assert (app.state.driver.container_disk_limit, app.state.driver.disk_limit_enforced) == (
+        1024**3,
+        False,
+    )
+    said = capsys.readouterr().err
+    assert "disk bound of 1073741824 bytes (GF_AGENT_CONTAINER_DISK_LIMIT) is not enforced" in said
+    assert "cannot be reached" in said, said
+
+
+def test_with_the_bound_switched_off_the_agent_probes_nothing_and_says_so(
+    uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from gfagent.server import main
+
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "")
+    main()
+    assert len(uvicorn_run.calls) == 1
+    said = capsys.readouterr().err
+    assert "GF_AGENT_CONTAINER_DISK_LIMIT is empty" in said, said
+    # No probe was tried: nothing is said of one, though no daemon would have answered it.
+    assert "enforced" not in said, said
 
 
 class StandInDaemon(BaseHTTPRequestHandler):

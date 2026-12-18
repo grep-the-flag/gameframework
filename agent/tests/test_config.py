@@ -33,6 +33,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GF_AGENT_INSTANCE_NETWORK_POOL", raising=False)
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
     monkeypatch.delenv("GF_AGENT_STOP_GRACE_SECONDS", raising=False)
+    monkeypatch.delenv("GF_AGENT_CONTAINER_DISK_LIMIT", raising=False)
     for command in DEADLINES:
         monkeypatch.delenv(f"GF_AGENT_{command.upper()}_DEADLINE_SECONDS", raising=False)
 
@@ -428,3 +429,54 @@ def test_an_instance_network_pool_that_holds_no_ipv4_28_is_refused_at_startup(
     with pytest.raises(ValidationError) as excinfo:
         Settings()  # type: ignore[call-arg]
     assert [error["loc"] for error in excinfo.value.errors()] == [("instance_network_pool",)]
+
+
+# Contract §3.4 and §11 (M3 Task 20, item (h), ruled Q7): one size for the installation, the storage
+# driver's quota on every game container. Unset, the composition's default; empty, no bound.
+
+
+def test_the_container_disk_limit_defaults_to_one_gibibyte(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    assert Settings().container_disk_limit == 1024**3  # type: ignore[call-arg]
+
+
+def test_an_empty_container_disk_limit_switches_the_bound_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "")
+    assert Settings().container_disk_limit is None  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("value", "size"),
+    [
+        ("1g", 1024**3),
+        ("1G", 1024**3),
+        ("512m", 512 * 1024**2),
+        ("64M", 64 * 1024**2),
+        ("2048k", 2048 * 1024),
+        ("1t", 1024**4),
+        ("1048576", 1048576),
+    ],
+)
+def test_the_container_disk_limit_is_a_size_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str, size: int
+) -> None:
+    # Docker's notation for a size, binary multiples, as `--storage-opt size=1g` reads it.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", value)
+    assert Settings().container_disk_limit == size  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["  ", "0", "0g", "-1g", "1.5g", "1 g", "g", "1x", "1gb", "one"])
+def test_a_container_disk_limit_that_is_not_a_size_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # Empty is the one way to switch the bound off; anything else that is not a size of at least
+    # one byte names no bound and is refused, never read as none.
+    monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
+    monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", value)
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()  # type: ignore[call-arg]
+    assert [error["loc"] for error in excinfo.value.errors()] == [("container_disk_limit",)]

@@ -1191,32 +1191,41 @@ def _enforcing_driver(client: DockerClient, stand_ins: StandIns) -> DockerDriver
 
 
 def _single_body(image: str) -> dict[str, Any]:
+    # Memory enough for what is written past the bound to sit in the page cache: a write is to stop
+    # at the disk, never at the memory limit.
     return _body(
         callback=None,
-        main=_container(image, alias=None, publishes=False, cpu="0.5", memory="128M", pids=64),
+        main=_container(image, alias=None, publishes=False, cpu="0.5", memory="512M", pids=64),
     )
 
 
 def _write_past_the_bound(container: Container, directory: str) -> dict[str, Any]:
     """Write past the bound into a directory of the container, as the container's own user: how
-    the write ended, what it said, and how much of it is on disk."""
+    the write ended, what it said, and how much of it was on disk. The file goes afterwards, so
+    that one write never takes room from the next."""
     target = f"{directory}/gf-past-the-bound"
     _, said = _exec(
         container,
         "sh",
         "-c",
         f"dd if=/dev/zero of={target} bs=1M count={PAST_THE_BOUND_MIB} 2>&1; "
-        f'echo "exit=$?"; wc -c < {target}',
+        f'echo "exit=$?"; echo "bytes=$(wc -c < {target})"; rm -f {target}',
     )
-    *words, ended, size = said.strip().splitlines()
-    return {"exit": int(ended.removeprefix("exit=")), "bytes": int(size), "said": " ".join(words)}
+    lines = said.strip().splitlines()
+    found = {key: value for key, _, value in (line.partition("=") for line in lines)}
+    return {
+        "exit": found.get("exit"),
+        "bytes": found.get("bytes"),
+        "said": " ".join(line for line in lines if not line.startswith(("exit=", "bytes="))),
+    }
 
 
 def _refused_for_want_of_space(wrote: dict[str, Any]) -> bool:
     """The write stopped at the bound: it failed, the way a full quota fails it, and no more than
-    the bound is on disk."""
+    the bound was on disk."""
     full = "No space left on device" in wrote["said"] or "Disk quota exceeded" in wrote["said"]
-    return wrote["exit"] != 0 and full and wrote["bytes"] <= BOUND
+    ended, size = wrote["exit"], wrote["bytes"]
+    return ended not in (None, "0") and full and str(size).isdigit() and int(str(size)) <= BOUND
 
 
 def _nothing_was_created(client: DockerClient, since: float, body: dict[str, Any]) -> None:

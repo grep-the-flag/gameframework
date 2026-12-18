@@ -169,6 +169,53 @@ jobs:
       - run: uv sync
       - run: uv run pytest
 
+  # M3 Task 20, item (h), ruled Q16: the agent's tests of the disk bound, on a daemon that enforces a
+  # storage quota. The runner's daemon is given a data root on XFS mounted with project quotas, a
+  # loop device made inside the job, under the classic overlay2 driver with the containerd image
+  # store off. A runner that cannot be prepared fails the job and says which step; the tests never
+  # skip either, and fail where the agent's probe sees no quota enforced. The coverage gate stays
+  # agent-test's.
+  disk-bound:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Give the daemon a data root on XFS with project quotas, under overlay2
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::the runner could not be prepared for the disk bound: $*"; exit 1; }
+          command -v mkfs.xfs >/dev/null \
+            || sudo apt-get install -y --no-install-recommends xfsprogs \
+            || fail "no mkfs.xfs, and xfsprogs did not install"
+          sudo systemctl stop docker.socket docker || fail "the daemon did not stop"
+          sudo truncate -s 10G /mnt/gf-docker.xfs || fail "no file for the loop device"
+          sudo mkfs.xfs -q /mnt/gf-docker.xfs || fail "mkfs.xfs failed"
+          sudo mkdir -p /var/lib/gf-docker
+          sudo mount -o loop,pquota /mnt/gf-docker.xfs /var/lib/gf-docker \
+            || fail "the loop device did not mount with project quotas"
+          current=$(sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}')
+          echo "$current" \
+            | jq '. + {"data-root": "/var/lib/gf-docker", "storage-driver": "overlay2",
+                       "features": ((.features // {}) + {"containerd-snapshotter": false})}' \
+            | sudo tee /etc/docker/daemon.json \
+            || fail "the daemon's configuration was not written"
+          sudo systemctl start docker \
+            || fail "the daemon did not start: $(sudo journalctl -u docker --no-pager -n 20)"
+          docker info --format '{{.Driver}} {{json .DriverStatus}} {{.DockerRootDir}}'
+          [ "$(docker info --format '{{.Driver}}')" = overlay2 ] || fail "the daemon is not on overlay2"
+          docker info --format '{{json .DriverStatus}}' | grep -q '"Backing Filesystem","xfs"' \
+            || fail "the data root is not on XFS"
+          grep ' /var/lib/gf-docker ' /proc/mounts | grep -q prjquota \
+            || fail "the data root has no project quotas"
+      - run: uv sync
+      - run: uv run pytest -m disk_bound --no-cov -v -rA
+
   agent-typecheck:
     runs-on: ubuntu-latest
     defaults:

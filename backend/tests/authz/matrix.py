@@ -133,9 +133,11 @@ EXPECTED_SECTION_217_ROWS = frozenset(
 # suite that covers it: `test_every_route_is_a_row.py` asserts that each is mounted, that its
 # suite exists, and that no other mounted route lacks a row. `ANY` is a route that answers every
 # method the same way (`api/proxy.py`, `api/forward_auth.py`: the catch-all after the one method).
-# §2.17 names the first three itself (its paragraph on the restricted session's routes); the six
-# public routes need no session and so have no role to bind, and the two the proxy calls answer to
-# the proxy's secret and no session (ADR-0008), which the proxy suites bind.
+# §2.17 names the first three itself (its paragraph on the restricted session's routes). Of the
+# six the O-a ruling calls public, five need no session and so have no role to bind; `POST
+# /auth/logout` takes any authenticated session (a restricted one is refused, §2.2) and has neither
+# an object scope nor a lifecycle gate. The two the proxy calls answer to the proxy's secret and no
+# session (ADR-0008), which the proxy suites bind.
 NAMED_EXCLUSIONS: dict[tuple[str, str], str] = {
     ("GET", "/api/v1/auth/session"): "backend/tests/auth/test_restricted_session.py",
     ("GET", "/api/v1/auth/csrf"): "backend/tests/auth/test_restricted_session.py",

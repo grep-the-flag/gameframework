@@ -387,7 +387,7 @@ def profile() -> dict[str, Any]:
     """What the kernel holds the game's first process to."""
     limits = {
         name: (Path("/sys/fs/cgroup") / name).read_text().strip()
-        for name in ("memory.max", "pids.max", "cpu.max")
+        for name in ("memory.max", "memory.swap.max", "pids.max", "cpu.max")
     }
     label = Path("/proc/1/attr/current")
     try:

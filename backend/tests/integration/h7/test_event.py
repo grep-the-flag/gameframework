@@ -9,7 +9,7 @@ from typing import Any, Protocol
 
 import pytest
 
-from gameframework.services.preflight import NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
+from gameframework.services.preflight import NO_DISK_BOUND, NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
 
 from ..harness import Stack
 from . import person as persons
@@ -71,7 +71,12 @@ def staff(
     checked: dict[str, Any] | None = None,
 ) -> Staff:
     none = [said(200, {"items": [], "next_cursor": None})]
-    passed = {"passed": True, "errors": [], "warnings": [NO_USER_NAMESPACE, NO_MANDATORY_ACCESS]}
+    # As the play-through's own daemon answers: the test harness switches the disk bound off.
+    passed = {
+        "passed": True,
+        "errors": [],
+        "warnings": [NO_USER_NAMESPACE, NO_MANDATORY_ACCESS, NO_DISK_BOUND],
+    }
     admin = sits(
         "admin",
         {

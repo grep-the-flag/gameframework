@@ -39,7 +39,10 @@ from gameframework.services.definitions import (
 )
 from gameframework.services.invariants import lock_run
 from gameframework.services.orchestrator import AgentError, Orchestrator
-from gameframework.services.orchestrator_models import QueryObservedStateRequest
+from gameframework.services.orchestrator_models import (
+    ContainerDiskLimit,
+    QueryObservedStateRequest,
+)
 from gameframework.services.ports import PortRangeTooSmallError, apply_allocations, plan_allocations
 
 
@@ -322,6 +325,13 @@ VAULT_KEY_MISSING = "the vault key is not configured (GF_VAULT_KEY)"
 # The two things a daemon may lack without failing a preflight (agent contract §3.4).
 NO_USER_NAMESPACE = "the container runtime reports no user-namespace remap and is not rootless"
 NO_MANDATORY_ACCESS = "the container runtime reports neither AppArmor nor SELinux"
+# What an installation may switch off without failing one (agent contract §3.4, §6; M3 Task 20,
+# item (h), ruled Q16 and S2): named at every run, since one player with a shell can then fill the
+# host's disk.
+NO_DISK_BOUND = (
+    "the disk bound is switched off (GF_AGENT_CONTAINER_DISK_LIMIT is empty): a game can fill the "
+    "host's disk"
+)
 
 
 def _agent_error_message(exc: AgentError) -> str:
@@ -363,6 +373,21 @@ def _confinement(security_options: list[str]) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
+def _disk_bound(limit: ContainerDiskLimit | None) -> tuple[list[str], list[str]]:
+    """Errors and warnings from what the agent says of the disk bound (agent contract §3.4, §6;
+    M3 Task 20, item (h)). A bound configured and not enforced fails: the agent then gives no game
+    container the bound, and a High does not stand behind a warning (S2). A bound switched off is
+    the operator's choice, and is warned of."""
+    if limit is None:
+        return [], [NO_DISK_BOUND]
+    if not limit.enforced:
+        return [
+            f"the container runtime does not enforce the disk bound of {limit.bytes} bytes "
+            "(GF_AGENT_CONTAINER_DISK_LIMIT): the agent's probe at its start saw no quota enforced"
+        ], []
+    return [], []
+
+
 def _runtime_findings(
     orchestrator: Orchestrator, images: list[_PinnedImage], settings: Settings
 ) -> tuple[list[str], list[str]]:
@@ -402,7 +427,8 @@ def _runtime_findings(
     elif ingress.health != "healthy":
         errors.append(f"callback ingress is not healthy (health: {ingress.health})")
     unconfined, warnings = _confinement(observed.runtime.security_options)
-    return errors + unconfined, warnings
+    unbounded, unbounded_warnings = _disk_bound(observed.runtime.container_disk_limit)
+    return errors + unconfined + unbounded, warnings + unbounded_warnings
 
 
 def run_preflight(

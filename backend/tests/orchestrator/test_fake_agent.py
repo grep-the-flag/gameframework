@@ -9,6 +9,7 @@ from gameframework.services.orchestrator_models import (
     ApplyProxyEntrypointsRequest,
     Callback,
     Container,
+    ContainerDiskLimit,
     Credentials,
     DeployInstanceRequest,
     InstanceRequest,
@@ -341,13 +342,25 @@ def test_a_scripted_failure_belongs_to_its_command(agent: FakeAgent) -> None:
 
 def test_the_services_and_the_runtime_are_scriptable(agent: FakeAgent) -> None:
     agent.script_callback_ingress(state="exited", health="unhealthy")
-    agent.script_runtime(driver="swarm", security_options=["name=userns"])
+    agent.script_runtime(
+        driver="swarm", security_options=["name=userns"], container_disk_limit=None
+    )
     state = agent.query_observed_state(QueryObservedStateRequest(instance_ids=None, image_refs=[]))
     assert (state.services.callback_ingress.state, state.services.callback_ingress.health) == (
         "exited",
         "unhealthy",
     )
     assert (state.runtime.driver, state.runtime.security_options) == ("swarm", ["name=userns"])
+    assert state.runtime.container_disk_limit is None
+
+
+def test_the_runtime_reports_the_compositions_disk_bound_enforced_unless_scripted(
+    agent: FakeAgent,
+) -> None:
+    # Contract §6 (M3 Task 20, item (h)): as an installation with the composition's bound, on a
+    # daemon whose probe saw a quota enforced, so that a test not about the bound sees none of it.
+    state = agent.query_observed_state(QueryObservedStateRequest(instance_ids=None, image_refs=[]))
+    assert state.runtime.container_disk_limit == ContainerDiskLimit(bytes=1024**3, enforced=True)
 
 
 def test_a_container_can_be_made_to_exit_and_is_then_reported_so(agent: FakeAgent) -> None:

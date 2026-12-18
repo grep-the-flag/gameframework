@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from gameframework.services.preflight import NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
+from gameframework.services.preflight import NO_DISK_BOUND, NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
 from gameframework.services.sessions import SESSION_COOKIE_NAME
 
 from ..stack.compose_cli import REQUIRED
@@ -1014,6 +1014,8 @@ def in_cgroup_terms(resources: dict[str, Any]) -> dict[str, str]:
     number, unit = found.groups()
     return {
         "memory.max": str(int(number) * 1024 ** (" KMG".index(unit))),
+        # No swap beyond the memory limit (M3 Task 20, R-a-1).
+        "memory.swap.max": "0",
         "pids.max": str(resources["pids"]),
         "cpu.max": f"{round(float(resources['cpu']) * 100000)} 100000",
     }
@@ -1027,6 +1029,9 @@ def test_the_preflight_warns_of_exactly_what_this_daemon_lacks(world: World) -> 
     lacks = {
         NO_USER_NAMESPACE: options.isdisjoint({"userns", "rootless"}),
         NO_MANDATORY_ACCESS: options.isdisjoint({"apparmor", "selinux"}),
+        # The test harness switches the disk bound off (M3 Task 20, item (h), ruled Q16): `(h)-2`'s
+        # condition, named.
+        NO_DISK_BOUND: True,
     }
     print(f"this daemon: {sorted(options)}, warned of: {world.prepared['warnings']}")
     assert world.prepared["warnings"] == [warning for warning, is_so in lacks.items() if is_so]

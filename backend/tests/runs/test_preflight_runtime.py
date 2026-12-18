@@ -29,6 +29,7 @@ from gameframework.db.models.runtime import MinigameInstance
 from gameframework.main import app
 from gameframework.services.orchestrator import AgentError, HttpOrchestrator
 from gameframework.services.orchestrator_models import (
+    ContainerDiskLimit,
     ContainerState,
     Health,
     QueryObservedStateRequest,
@@ -584,6 +585,62 @@ def test_where_the_agent_did_not_answer_there_is_nothing_to_warn_of(
     report = _report(client, run)
 
     assert (len(report["errors"]), report["warnings"]) == (1, [])
+
+
+# ---------------------------------------------------------------------------
+# the disk bound (orchestrator-agent-contract.md §3.4, §6; M3 Task 20, item (h), Q7, Q16, S2)
+# ---------------------------------------------------------------------------
+
+NO_DISK_BOUND = (
+    "the disk bound is switched off (GF_AGENT_CONTAINER_DISK_LIMIT is empty): a game can fill the "
+    "host's disk"
+)
+
+
+def _not_enforced(size: int) -> str:
+    return (
+        f"the container runtime does not enforce the disk bound of {size} bytes "
+        "(GF_AGENT_CONTAINER_DISK_LIMIT): the agent's probe at its start saw no quota enforced"
+    )
+
+
+def test_a_configured_bound_the_daemon_does_not_enforce_fails_the_preflight(
+    client: TestClient, db_session: Session, agent: FakeAgent
+) -> None:
+    # S2: a High does not stand behind a warning. With a bound configured and no quota enforced,
+    # the agent gives no game container the bound, and the run does not start.
+    game = Game("mini-solo")
+    _stock(agent, game)
+    agent.script_runtime(
+        driver="compose",
+        security_options=[SECCOMP, USERNS, APPARMOR],
+        container_disk_limit=ContainerDiskLimit(bytes=1024**3, enforced=False),
+    )
+    run = _run_of(client, db_session, game)
+
+    report = _report(client, run)
+
+    assert report == {"passed": False, "errors": [_not_enforced(1024**3)], "warnings": []}
+    db_session.refresh(run)
+    assert run.preflight_passed_at is None
+
+
+def test_a_bound_switched_off_is_a_warning(
+    client: TestClient, db_session: Session, agent: FakeAgent
+) -> None:
+    # Q16, `(h)-2`: an operator may switch the bound off, and the preflight names it at every run.
+    game = Game("mini-solo")
+    _stock(agent, game)
+    agent.script_runtime(
+        driver="compose", security_options=[SECCOMP, USERNS, APPARMOR], container_disk_limit=None
+    )
+    run = _run_of(client, db_session, game)
+
+    report = _report(client, run)
+
+    assert report == {"passed": True, "errors": [], "warnings": [NO_DISK_BOUND]}
+    db_session.refresh(run)
+    assert run.preflight_passed_at is not None
 
 
 # ---------------------------------------------------------------------------

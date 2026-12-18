@@ -601,7 +601,7 @@ class DockerDriver:
         if request.companion is not None:
             specs["companion"] = request.companion
         # §5.1 step 2, before anything exists: an image the daemon does not hold is refused, and
-        # never pulled (`containers.create` would pull it).
+        # never pulled (`containers.create` would pull it), and so is one that declares a volume.
         for spec in specs.values():
             self._require_image(client, spec.image)
         # Step 3 onward: from the first object on, a failure takes back everything the deploy made
@@ -1176,11 +1176,19 @@ class DockerDriver:
     @staticmethod
     def _require_image(client: DockerClient, reference: str) -> None:
         try:
-            client.images.get(reference)
+            image = client.images.get(reference)
         except NotFound:
             raise ProblemError(
                 422, "image_not_present", f"the daemon holds no image {reference}"
             ) from None
+        # Contract §3.4 (M3 Task 20, S6): the daemon gives a volume the image declares a place of
+        # its own, outside the container's writable layer and so outside the disk bound. Such an
+        # image is refused, as one that is not present is.
+        config: dict[str, Any] = image.attrs.get("Config") or {}
+        if config.get("Volumes"):
+            raise ProblemError(
+                422, "image_declares_volume", f"the image {reference} declares a volume"
+            )
 
     @staticmethod
     def _labels(request: DeployInstanceRequest) -> dict[str, str]:

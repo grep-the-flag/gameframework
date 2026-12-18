@@ -147,6 +147,40 @@ def test_non_solo_import_creates_no_teams(client: TestClient, db_session: Sessio
     assert participation.team_id is None
 
 
+def test_a_solo_import_with_one_staff_username_writes_nothing(
+    client: TestClient, db_session: Session
+) -> None:
+    """api-surface.md §2.4: a row that names a staff account refuses the whole batch, the teams of a
+    solo run included: the staff username comes last, after two rows that would each have been
+    written with their own team."""
+    _login_as_admin(client, db_session)
+    staff = make_user(db_session, username="gina", role=Role.gameadmin)
+    run = make_event_run(
+        db_session, status=RunStatus.created, participation_mode=ParticipationMode.solo
+    )
+    users_before = set(db_session.execute(select(User.username)).scalars())
+    assert "gina" in users_before
+    audit_before = set(db_session.execute(select(AuditLog.id)).scalars())
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/users/import",
+        json=[
+            {"username": "alice", "name": "Alice"},
+            {"username": "bob", "name": "Bob"},
+            {"username": staff.username, "name": "Gina"},
+        ],
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "staff_account"
+    assert response.json()["username"] == "gina"
+    db_session.expire_all()
+    assert set(db_session.execute(select(User.username)).scalars()) == users_before
+    assert db_session.execute(select(EventParticipation)).scalars().all() == []
+    assert _teams_for_run(db_session, run.id) == []
+    assert set(db_session.execute(select(AuditLog.id)).scalars()) == audit_before
+
+
 def test_a_solo_import_that_fails_at_its_last_participant_leaves_nothing(
     db_session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

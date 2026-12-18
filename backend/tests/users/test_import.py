@@ -23,6 +23,7 @@ refused row refuses the whole call and writes nothing (api-surface.md
 
 import re
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -288,6 +289,52 @@ def test_bulk_import_with_one_duplicate_row_writes_nothing(
     assert len(participations_after) == len(participations_before)
 
     assert _run_audit_rows(db_session, run.id) == []
+
+
+@pytest.mark.parametrize("role", [Role.admin, Role.gameadmin])
+def test_a_staff_username_is_refused_by_the_import(
+    client: TestClient, db_session: Session, role: Role
+) -> None:
+    """data-model.md §6: staff hold no participations. A row that names a staff account is refused
+    with the row's username, as `duplicate_participation` names its row, and nothing of the batch
+    is written: the staff row comes last, after one that would have been."""
+    _login_as_admin(client, db_session)
+    staff = make_user(db_session, username="dora", role=role)
+    run = make_event_run(db_session, status=RunStatus.created)
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/users/import",
+        json=[{"username": "erin", "name": "Erin"}, {"username": "Dora", "name": "Dora"}],
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "staff_account"
+    assert response.json()["username"] == "dora"
+    db_session.expire_all()
+    assert db_session.execute(select(User).where(User.username == "erin")).first() is None
+    assert db_session.execute(select(EventParticipation)).scalars().all() == []
+    assert (
+        db_session.execute(select(AuditLog).where(AuditLog.event_run_id == run.id)).first() is None
+    )
+    assert db_session.get(User, staff.id) is not None and staff.role is role
+
+
+def test_a_staff_username_is_refused_by_the_single_account_route(
+    client: TestClient, db_session: Session
+) -> None:
+    """The single-account form is the import with a batch of one: the same refusal and code."""
+    _login_as_admin(client, db_session)
+    make_user(db_session, username="dora", role=Role.gameadmin)
+    run = make_event_run(db_session, status=RunStatus.created)
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/users", json={"username": "dora", "name": "Dora"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "staff_account"
+    assert response.json()["username"] == "dora"
+    assert db_session.execute(select(EventParticipation)).scalars().all() == []
 
 
 def test_import_is_refused_once_the_run_has_left_created(

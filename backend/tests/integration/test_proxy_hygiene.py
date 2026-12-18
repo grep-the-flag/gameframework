@@ -1022,6 +1022,10 @@ def test_a_page_left_open_cannot_post_to_the_teams_next_game(
         LEFT_OPEN,
     )
 
+    # The control of the whole case: the first game served the page that is left open (CODE-009).
+    # A page the proxy refused would still have loaded, and the two answers below would be the
+    # refusal of a page with no origin of the game's.
+    assert "GET /?by=first-page" in game_log(deployed, "ahab")
     # The team moved on: the first solved through its flag route, the second started and active.
     assert record["login"]["status"] == 200, record["login"]
     assert record["flag"]["status"] == 200, record["flag"]

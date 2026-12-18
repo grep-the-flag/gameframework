@@ -25,7 +25,7 @@ from gameframework.db.models.runs import EventParticipation, EventRun, ExportSta
 from gameframework.db.models.runtime import MinigameInstance, MinigamePort
 from gameframework.services import jobs
 from gameframework.services.audit import write_audit
-from gameframework.services.invariants import lock_run
+from gameframework.services.invariants import lock_run, lock_user
 from gameframework.services.preflight import RunNotCreatedError, compute_config_hash
 
 # ADR-0019's maximum retention window: 30 days past the grace deadline,
@@ -407,6 +407,34 @@ def patch_run(db: Session, run: EventRun, actor_user_id: UUID, fields: dict[str,
     for key, value in fields.items():
         setattr(run, key, value)
     _audit_run(db, run, actor_user_id, "event_run_patched")
+
+
+def lock_account(
+    db: Session, user_id: UUID, *, with_run: bool
+) -> tuple[User, EventRun | None] | None:
+    """The one order of every write to a user's account (§6): the run's row first, where the write
+    touches a run (`with_run`: its audit row refers to the participant's current run, §2.6), then
+    the user's, `FOR NO KEY UPDATE` (`lock_user`). Both are as they are now, and the run is the
+    current run of the account as it is under the lock: where it is not the one locked, a
+    participation arrived in between, and the transaction begins again with the run it names.
+    Nothing of the write has happened yet. None where there is no such account."""
+    while True:
+        account = db.execute(
+            select(User).where(User.id == user_id).execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if account is None:
+            return None
+        guess = (
+            resolve_current_run(db, account) if with_run and account.role is Role.player else None
+        )
+        run = lock_run(db, guess.id) if guess is not None else None
+        user = lock_user(db, user_id)
+        if user is None:
+            return None
+        current = resolve_current_run(db, user) if with_run and user.role is Role.player else None
+        if (current.id if current is not None else None) == (run.id if run is not None else None):
+            return user, run
+        db.rollback()
 
 
 def resolve_current_run(db: Session, user: User | None) -> EventRun | None:

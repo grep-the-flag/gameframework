@@ -24,10 +24,10 @@ from gameframework.api.errors import ProblemError, forbidden, not_found
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.identity import Session as SessionModel
-from gameframework.db.models.runs import Team
+from gameframework.db.models.runs import EventRun, Team
 from gameframework.db.session import get_session
 from gameframework.services.orchestrator import Orchestrator, orchestrator_from_settings
-from gameframework.services.runs import resolve_current_team
+from gameframework.services.runs import lock_account, resolve_current_team
 from gameframework.services.sessions import (
     BINDING_COOKIE_NAME,
     CSRF_TOKEN_TTL,
@@ -322,7 +322,9 @@ def require_role(auth: AuthContext, *roles: Role) -> None:
         forbidden("role_denied")
 
 
-def resolve_staff_write_target(db: DbSession, auth: AuthContext, user_id: uuid.UUID) -> User:
+def resolve_staff_write_target(
+    db: DbSession, auth: AuthContext, user_id: uuid.UUID, *, with_run: bool = False
+) -> tuple[User, EventRun | None]:
     """The gameadmin-target rule (api-surface.md §2.17 role administration
     (2)): a gameadmin's user *writes* — `PATCH`, deactivate — reach
     participant accounts only. A target holding `admin` or `gameadmin`
@@ -331,13 +333,19 @@ def resolve_staff_write_target(db: DbSession, auth: AuthContext, user_id: uuid.U
     is exactly what a gameadmin who can already list every staff member's
     role must not get confirmed about one specific account. A no-op for an
     admin caller, whose object scope is `any` (§2.17).
+
+    The target is read under the account's lock (`lock_account`, CODE-020), so a promotion that
+    commits first is the role this reads and refuses, and the lock is held until the write commits.
+    `with_run` where the write's audit row refers to the target's run: that run, locked, comes back
+    with it.
     """
-    target = db.get(User, user_id)
-    if target is None:
+    locked = lock_account(db, user_id, with_run=with_run)
+    if locked is None:
         not_found("object_not_found")
+    target, run = locked
     if auth.user.role is Role.gameadmin and target.role is not Role.player:
         not_found("object_not_found")
-    return target
+    return target, run
 
 
 def _resolve_object_scope(auth: AuthContext, request: Request) -> None:

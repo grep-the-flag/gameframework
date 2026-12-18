@@ -645,7 +645,12 @@ def test_the_tcp_connections_per_source_default_to_16(monkeypatch: pytest.Monkey
     assert settings.tcp_connections_per_source == 16
 
 
-@pytest.mark.parametrize("value", ["1", "40"])
+# The largest amount Traefik v3.8.2 decodes for `inFlightConn` (an int64): one more and it
+# refuses the whole document, `value out of range`, and serves no route at all.
+LARGEST_CAP = 2**63 - 1
+
+
+@pytest.mark.parametrize("value", ["1", "40", str(LARGEST_CAP)])
 def test_the_tcp_connections_per_source_are_read_from_the_environment(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
@@ -654,8 +659,8 @@ def test_the_tcp_connections_per_source_are_read_from_the_environment(
     assert settings.tcp_connections_per_source == int(value)
 
 
-@pytest.mark.parametrize("value", ["", "0", "-1", "16.5", "many"])
-def test_a_tcp_connection_cap_that_is_not_a_positive_number_is_refused_at_startup(
+@pytest.mark.parametrize("value", ["", "0", "-1", "16.5", "many", str(LARGEST_CAP + 1)])
+def test_a_tcp_connection_cap_the_proxy_cannot_take_is_refused_at_startup(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     monkeypatch.setenv("GF_TCP_CONNECTIONS_PER_SOURCE", value)

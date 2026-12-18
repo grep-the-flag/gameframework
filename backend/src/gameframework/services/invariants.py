@@ -7,11 +7,13 @@ the checks, and extend them if a new call site needs more.
 """
 
 import uuid
+from collections.abc import Iterable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gameframework.db.models.authoring import Challenge
+from gameframework.db.models.identity import User
 from gameframework.db.models.runs import EventParticipation, EventRun, Team
 
 
@@ -24,6 +26,38 @@ def lock_run(db: Session, run_id: uuid.UUID) -> EventRun:
         .with_for_update()
         .execution_options(populate_existing=True)
     ).scalar_one()
+
+
+def lock_user(db: Session, user_id: uuid.UUID) -> User | None:
+    """The user's row `FOR NO KEY UPDATE`, as it is now, or nothing where there is none. What
+    decides whether an account may hold a role or a participation (staff hold none, §6) is read
+    after this and not before: every write to an account takes it, so the second of two
+    overlapping ones reads what the first left. Not `FOR UPDATE`: that conflicts with the key share
+    a row that refers to the account takes (an audit row, whose actor it is; a session), and a
+    write that holds one account and writes a row that refers to another's would wait for the
+    other, which waits for it. The run's row comes before it, wherever the write touches a run
+    (`lock_account`)."""
+    return db.execute(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+
+def lock_users_named(db: Session, usernames: Iterable[str]) -> dict[str, User]:
+    """The rows of the accounts that exist among the usernames (already normalized), each `FOR NO
+    KEY UPDATE` as it is now (`lock_user`), by username. Taken in the order of the id, whatever
+    order a batch names them in, so that two batches naming the same accounts wait for one another
+    and never for each other."""
+    found = db.execute(
+        select(User)
+        .where(User.username.in_(set(usernames)))
+        .order_by(User.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).scalars()
+    return {user.username: user for user in found}
 
 
 def resolve_challenge_for_definition(

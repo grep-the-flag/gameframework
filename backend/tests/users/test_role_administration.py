@@ -21,16 +21,19 @@ login on an already-authenticated client is refused `403 csrf_token_invalid`
 for a reason that has nothing to do with the account under test.
 """
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from gameframework.config import get_settings
 from gameframework.db.models.feedback import AuditLog, AuditScope
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.services.passwords import hash_password
+from gameframework.services.sessions import issue_session
 
-from ..conftest import make_user
+from ..conftest import make_event_run, make_participation, make_user
 
 SESSION_COOKIE = "__Secure-gf_session"
 BINDING_COOKIE = "__Host-gf_binding"
@@ -95,6 +98,65 @@ def test_admin_changes_someone_elses_role_and_it_is_audited(
     ).scalar_one()
     assert entry.actor_user_id == admin.id
     assert entry.scope is AuditScope.installation
+
+
+@pytest.mark.parametrize("new_role", [Role.admin, Role.gameadmin])
+def test_an_account_with_a_participation_cannot_be_given_a_staff_role(
+    client: TestClient, db_session: Session, new_role: Role
+) -> None:
+    """data-model.md §6: staff hold no participations, so the account that holds one is refused a
+    staff role, in whatever run and state the participation is, and nothing of the change happens:
+    the role stays, the account's session stays, no audit row is written."""
+    admin = _make_staff(db_session, Role.admin, "Admin-Passw0rd!")
+    target = make_user(db_session, role=Role.player)
+    make_participation(db_session, user=target, run=make_event_run(db_session))
+    issue_session(db_session, target, get_settings())
+    _login(client, admin.username, "Admin-Passw0rd!")
+
+    response = client.patch(f"/api/v1/users/{target.id}", json={"role": new_role.value})
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "participation_held"
+    db_session.expire_all()
+    assert target.role is Role.player
+    kept = db_session.execute(select(SessionModel).where(SessionModel.user_id == target.id))
+    assert len(kept.all()) == 1
+    changed = db_session.execute(select(AuditLog).where(AuditLog.action == "user_role_changed"))
+    assert changed.first() is None
+
+
+@pytest.mark.parametrize("new_role", [Role.admin, Role.gameadmin])
+def test_an_account_without_a_participation_can_be_given_a_staff_role(
+    client: TestClient, db_session: Session, new_role: Role
+) -> None:
+    """The control of the refusal above: it is the participation that refuses, not the change."""
+    admin = _make_staff(db_session, Role.admin, "Admin-Passw0rd!")
+    target = make_user(db_session, role=Role.player)
+    _login(client, admin.username, "Admin-Passw0rd!")
+
+    response = client.patch(f"/api/v1/users/{target.id}", json={"role": new_role.value})
+
+    assert response.status_code == 200
+    db_session.expire_all()
+    assert target.role is new_role
+
+
+def test_a_staff_account_that_holds_a_participation_can_still_be_changed_to_player(
+    client: TestClient, db_session: Session
+) -> None:
+    """A change to `player` stays allowed whatever the account holds: it cannot log in until a
+    run's roster holds it, which is how a former member of staff becomes a participant. The account
+    here is one the old rules allowed to hold both, a staff role and a participation."""
+    admin = _make_staff(db_session, Role.admin, "Admin-Passw0rd!")
+    target = _make_staff(db_session, Role.gameadmin, "Target-Passw0rd!")
+    make_participation(db_session, user=target, run=make_event_run(db_session))
+    _login(client, admin.username, "Admin-Passw0rd!")
+
+    response = client.patch(f"/api/v1/users/{target.id}", json={"role": "player"})
+
+    assert response.status_code == 200, response.text
+    db_session.expire_all()
+    assert target.role is Role.player
 
 
 def test_no_session_changes_its_own_role(client: TestClient, db_session: Session) -> None:

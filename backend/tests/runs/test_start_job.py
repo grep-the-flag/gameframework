@@ -12,7 +12,6 @@ The route half of Task 10 (the `202`, the `409`s at the route) is Step 3 and not
 """
 
 import os
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -25,7 +24,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.orm import Session, object_session
 
 from gameframework.config import Settings, get_settings
@@ -36,8 +35,6 @@ from gameframework.db.models.infrastructure import InstalledArtifact, Job, JobSt
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventParticipation, EventRun, RunStatus, Team
 from gameframework.db.models.runtime import InstanceHealth, MinigameInstance, MinigamePort
-from gameframework.db.session import get_session
-from gameframework.main import app
 from gameframework.services import jobs, participants, start_job, teams
 from gameframework.services.invariants import lock_run
 from gameframework.services.orchestrator import AgentError
@@ -67,6 +64,14 @@ from ..conftest import (
     make_user,
 )
 from ..fake_agent import FakeAgent
+from ..two_sessions import (
+    WAIT_SECONDS,
+    await_waiting,
+    backend_of,
+    eventually,
+    is_waited_for,
+    on_sessions_of_their_own,
+)
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 _FLAG_REWARDS: dict[str, object] = {"produces": [{"name": "flag", "type": "token"}]}
@@ -1547,7 +1552,7 @@ class TestBesideAnotherSession:
         scenario = _scenario(client, db_session, env, Game("mini-web"))
         method, url, body = _roster_write(db_session, scenario, write)
         before = _roster(db_session)
-        _on_sessions_of_their_own(monkeypatch, db_session)
+        on_sessions_of_their_own(monkeypatch, db_session)
         answers: list[Future[httpx.Response]] = []
         waited: list[bool] = []
         real = start_job.start_run
@@ -1579,7 +1584,7 @@ class TestBesideAnotherSession:
         it and then finds a roster the preflight did not see."""
         scenario = _scenario(client, db_session, env, Game("mini-web"))
         method, url, body = _roster_write(db_session, scenario, write)
-        _on_sessions_of_their_own(monkeypatch, db_session)
+        on_sessions_of_their_own(monkeypatch, db_session)
         looked = Event()
         answers: list[Future[httpx.Response]] = []
         waited: list[bool] = []
@@ -1627,7 +1632,7 @@ class TestBesideAnotherSession:
             "new_captain_user_id": str(second.id),
         }
         drop_the_new_captain = {"member_user_ids": [str(first.id)]}
-        _on_sessions_of_their_own(monkeypatch, db_session)
+        on_sessions_of_their_own(monkeypatch, db_session)
         holds = Event()
         waited: list[bool] = []
         real = teams.write_audit
@@ -1689,7 +1694,7 @@ class TestBesideAnotherSession:
                 "team_created",
             ),
         }[holder]
-        _on_sessions_of_their_own(monkeypatch, db_session)
+        on_sessions_of_their_own(monkeypatch, db_session)
         holds = Event()
         waited: list[bool] = []
         real = teams.write_audit
@@ -1724,7 +1729,7 @@ class TestBesideAnotherSession:
         _login_as_admin(client, db_session)
         run = make_event_run(db_session)
         url = f"/api/v1/runs/{run.id}/users/import"
-        _on_sessions_of_their_own(monkeypatch, db_session)
+        on_sessions_of_their_own(monkeypatch, db_session)
 
         with Session(db_session.get_bind()) as holder:
             lock_run(holder, run.id)
@@ -1771,48 +1776,6 @@ def _roster(db: Session) -> list[list[str]]:
             select(AuditLog.id).where(AuditLog.action != "event_run_started"),
         )
     ]
-
-
-def _on_sessions_of_their_own(monkeypatch: pytest.MonkeyPatch, db: Session) -> None:
-    """From here on every request has a session of its own on the test's database, as in
-    production, so that it can wait for the job and for the test."""
-
-    def own_session() -> Iterator[Session]:
-        with Session(db.get_bind()) as session:
-            yield session
-
-    monkeypatch.setitem(app.dependency_overrides, get_session, own_session)
-
-
-# How long one waits for the other, and how long is looked for somebody who waits: shorter, so that
-# where nobody does the test goes on, and fails first on what came of it.
-WAIT_SECONDS, LOOK_SECONDS = 10.0, 3.0
-
-
-def eventually(done: Callable[[], bool]) -> bool:
-    """Whether it came to that within the time."""
-    deadline = time.monotonic() + LOOK_SECONDS
-    while not (came := done()) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    return came
-
-
-def backend_of(db: Session) -> int:
-    return db.execute(select(func.pg_backend_pid())).scalar_one()
-
-
-def is_waited_for(db: Session, backend: int) -> bool:
-    """Whether some session waits for a lock this backend holds, asked on a connection of its own:
-    a transaction sees the activity as it was at its first look."""
-    waits = text("select count(*) from pg_stat_activity where :held = any(pg_blocking_pids(pid))")
-    with Session(db.get_bind()) as asks:
-        return asks.execute(waits, {"held": backend}).scalar_one() > 0
-
-
-def await_waiting(db: Session, backend: int) -> bool:
-    """Until somebody does, and whether anybody did. Where nobody ever does it goes on all the
-    same: the test looks at what came of it first, and then fails for this."""
-    return eventually(lambda: is_waited_for(db, backend))
 
 
 class Preflight:

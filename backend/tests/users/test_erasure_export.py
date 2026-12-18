@@ -29,7 +29,7 @@ from gameframework.db.models.identity import Role, User
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_user
+from ..conftest import make_login_participation, make_user
 
 SESSION_COOKIE = "__Secure-gf_session"
 
@@ -131,6 +131,9 @@ def test_delete_tombstones_in_place_and_the_account_never_authenticates_again(
         otp_hash=hash_password("SOMECODE"),
         otp_expires_at=datetime.now(UTC) + timedelta(minutes=5),
     )
+    # A player that belongs to no run cannot log in (M3 Task 20, item (f)), and this one has to,
+    # once before it is erased: it belongs to a finished run.
+    make_login_participation(db_session, target)
     target_id = target.id
     target_username = target.username
 
@@ -201,6 +204,9 @@ def test_put_me_language_writes_only_the_callers_own_row(
         preferred_language="en",
     )
     other = make_user(db_session, role=Role.player, preferred_language="en")
+    # A player that belongs to no run cannot log in (M3 Task 20, item (f)): the caller belongs to
+    # a finished run.
+    make_login_participation(db_session, caller)
     _login(client, caller.username, password)
 
     response = client.put("/api/v1/me/language", json={"preferred_language": "fr"})

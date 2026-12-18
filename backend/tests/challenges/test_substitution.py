@@ -38,6 +38,7 @@ from ..conftest import (
     make_team,
     make_team_challenge,
     make_user,
+    sign_in_directly,
 )
 
 EVENT = "/api/v1/event"
@@ -97,10 +98,11 @@ def _login(client: TestClient, user: User) -> None:
 
 
 def _teamless(client: TestClient, db: Session, run: EventRun, handle: str) -> User:
-    """A participant of no team in a `created` run, logged in. A fresh login there is refused
-    (§2.2), so the session is issued first."""
+    """A participant of no team in a `created` run, logged in. A fresh login there is refused, as
+    one without a participation is (§2.2), so the session is issued first, directly, with
+    `issue_session`."""
     user = _account(db)
-    _login(client, user)
+    sign_in_directly(client, db, user)
     make_participation(db, user=user, run=run, handle=handle)
     return user
 

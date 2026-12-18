@@ -153,8 +153,10 @@ class Settings(BaseSettings):
     # M3 Task 20, item (i), ruled (Q8): how many TCP connections one source holds at once on one
     # published game port, rendered into every TCP router. 16 is enough for one person's terminals
     # and copies and a fraction of what an SSH game keeps for connections that have not logged in;
-    # a site that arrives from one address raises it. None below one: it would admit nobody.
-    tcp_connections_per_source: Annotated[int, Field(ge=1)] = 16
+    # a site that arrives from one address raises it. None below one: it would admit nobody. None
+    # above 2**63 - 1, the largest amount Traefik decodes for `inFlightConn` (an int64): one more
+    # and it refuses the whole document and serves no route at all.
+    tcp_connections_per_source: Annotated[int, Field(ge=1, le=2**63 - 1)] = 16
     # M3-Task-Plan.md Task 6, ADR-0008 rule 7, data-model.md §3.16: the one network players
     # connect from, and the only source every route the edge proxy publishes accepts — the
     # framework's own routers, every minigame HTTP router and every TCP router. Its first consumer

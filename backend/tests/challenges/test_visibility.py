@@ -43,6 +43,7 @@ from ..conftest import (
     make_team,
     make_team_challenge,
     make_user,
+    sign_in_directly,
 )
 
 LIST = "/api/v1/challenges"
@@ -398,12 +399,13 @@ def _assert_not_found(response: httpx.Response, hidden: Challenge) -> None:
 def test_a_created_run_has_no_rows_so_no_entries_and_no_detail(
     client: TestClient, db_session: Session, teamed: bool
 ) -> None:
-    """The session is issued before the participation exists (a fresh login into a `created` run
-    is refused, §2.2) and survives it: the participant's current run falls to the `created` one."""
+    """The session is issued before the participation exists, and directly with `issue_session`
+    (a login is refused without one, and into a `created` run, §2.2), and survives it: the
+    participant's current run falls to the `created` one."""
     definition, run = _world(db_session, status=RunStatus.created)
     challenge = _challenge(db_session, definition, 1)
     user = _account(db_session)
-    _login(client, user)
+    sign_in_directly(client, db_session, user)
     team = make_team(db_session, run=run) if teamed else None
     make_participation(db_session, user=user, run=run, team_id=None if team is None else team.id)
 
@@ -420,7 +422,9 @@ def test_a_participant_with_no_resolved_run_is_refused_on_both_routes(
 ) -> None:
     other_definition, _other_run = _world(db_session)
     challenge = _challenge(db_session, other_definition, 1)
-    _login(client, _account(db_session))
+    # The login route refuses an account that belongs to no run (api-surface.md §2.2), so the
+    # session is issued directly, with `issue_session`, and not through it.
+    sign_in_directly(client, db_session, _account(db_session))
 
     _assert_not_found(client.get(LIST), challenge)
     _assert_not_found(_detail(client, challenge), challenge)

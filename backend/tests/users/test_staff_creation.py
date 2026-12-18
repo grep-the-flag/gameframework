@@ -20,7 +20,7 @@ from gameframework.db.models.identity import Session as SessionModel
 from gameframework.services.bootstrap import INITIAL_ADMIN_USERNAME
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_user
+from ..conftest import make_login_participation, make_user
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
 
@@ -213,6 +213,9 @@ def test_deactivated_account_is_refused_login_with_account_deactivated(
         must_change_password=False,
         password_hash=hash_password(password),
     )
+    # A player that belongs to no run cannot log in (M3 Task 20, item (f)), and this one has to,
+    # once before it is deactivated: it belongs to a finished run.
+    make_login_participation(db_session, target)
 
     pre_login = client.post(
         "/api/v1/auth/login", json={"username": target.username, "password": password}

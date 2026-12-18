@@ -22,6 +22,7 @@ whoever adds the first.
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from gameframework.main import create_app
 
@@ -81,6 +82,20 @@ def test_every_success_response_references_a_component_model() -> None:
         f"{len(offenders)} of {len(operations)} operations have no response model:\n"
         + "\n".join(offenders)
     )
+
+
+@pytest.mark.parametrize("path", ["/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"])
+def test_no_documentation_or_schema_route_is_served(client: TestClient, path: str) -> None:
+    """M3 Task 20, O-a-1: the application serves no interactive documentation and no schema route,
+    in any composition. The contract above reads the schema from the application object, which
+    stays: nothing reads it over HTTP. Asked of the application every route test is asked of, by
+    the shared client (CODE-016)."""
+    # The control: the schema is still there to be read from the object the client serves.
+    assert client.app.openapi()["paths"]  # type: ignore[attr-defined]
+
+    response = client.get(path)
+
+    assert response.status_code == 404, response.text
 
 
 @pytest.mark.parametrize(

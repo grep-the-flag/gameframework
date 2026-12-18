@@ -22,7 +22,7 @@ from gameframework.api.deps import (
 from gameframework.api.errors import ProblemError, too_many_requests
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.feedback import AuditScope
-from gameframework.db.models.identity import Role, User
+from gameframework.db.models.identity import Role
 from gameframework.db.models.identity import Session as SessionModel
 from gameframework.db.models.runs import RunStatus
 from gameframework.db.session import get_session
@@ -39,6 +39,7 @@ from gameframework.services.bootstrap import (
     INITIAL_ADMIN_USERNAME,
     remove_initial_admin_credentials_if_present,
 )
+from gameframework.services.invariants import lock_user, lock_users_named
 from gameframework.services.passwords import DUMMY_PASSWORD_HASH, hash_password, verify_password
 from gameframework.services.runs import resolve_current_run, resolve_current_team
 from gameframework.services.sessions import (
@@ -96,9 +97,12 @@ def login(
     except InvalidCsrfToken as exc:
         raise ProblemError(403, "csrf_token_invalid") from exc
 
-    user = db.execute(
-        select(User).where(User.username == normalize_username(body.username))
-    ).scalar_one_or_none()
+    # The account's row `FOR UPDATE`, until the login commits or answers (CODE-011): the role, the
+    # participations and the active flag it is judged on are read under it, so a login that
+    # overlaps a demotion, an import or a deactivation reads what that left, and cannot issue a
+    # session after the revocation that ended the others.
+    username = normalize_username(body.username)
+    user = lock_users_named(db, [username]).get(username)
     if user is None:
         # M2 security gate Task 20 (finding: Medium): pay the same Argon2id
         # cost a known username's wrong-password path pays a few lines
@@ -138,9 +142,16 @@ def login(
         # lookup here would answer this refusal from whichever run a
         # query happened to return first.
         run = resolve_current_run(db, user)
-        if run is not None and run.status is RunStatus.created:
+        # M3 Task 20, item (f), ruled (Q6, S7): a player with no participation resolves no run,
+        # and is answered here too, with the same code and no start to announce — the account
+        # belongs to no run's roster, a former member of staff changed to `player`, and has
+        # nothing to log in to until an import gives it one. No new code: the answer is the
+        # `created` run's, which ADR-0007's register already accepts.
+        if run is None or run.status is RunStatus.created:
             scheduled_start = (
-                run.scheduled_start.isoformat() if run.scheduled_start is not None else None
+                run.scheduled_start.isoformat()
+                if run is not None and run.scheduled_start is not None
+                else None
             )
             raise ProblemError(
                 409, "run_not_started", extensions={"scheduled_start": scheduled_start}
@@ -316,6 +327,14 @@ def change_password(
 ) -> PasswordChangeResponse:
     source = normalize_source(resolve_client_address(request, settings))
 
+    # The account's row, until the new session is committed with the deletion of the old (CODE-019):
+    # a demotion or a deactivation that overlaps either revoked the session this request stands on
+    # first, and is refused here like any request of a revoked session, or revokes the new one.
+    locked = lock_user(db, auth.user.id)
+    standing = db.execute(select(SessionModel.id).where(SessionModel.id == auth.session.id)).first()
+    if locked is None or standing is None:
+        raise ProblemError(401, "session_invalid")
+
     if not verify_password(body.old_password, auth.user.password_hash):
         raise ProblemError(401, "invalid_credentials")
 
@@ -360,6 +379,7 @@ def change_password(
     )
     for session_row in other_sessions:
         db.delete(session_row)
+    token, new_session_row = issue_session(db, auth.user, settings, commit=False)
     db.commit()
 
     # data-model.md §3.3: "a completed activation or password change"
@@ -369,6 +389,5 @@ def change_password(
     # reset between them and block the machine on the fifth.
     register_full_success(db, source)
 
-    token, new_session_row = issue_session(db, auth.user, settings)
     set_session_cookie(response, token, new_session_row.id, settings)
     return PasswordChangeResponse()

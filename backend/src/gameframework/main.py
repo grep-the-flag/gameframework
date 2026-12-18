@@ -62,7 +62,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 def create_app() -> FastAPI:
     settings = get_settings()
     log_trusted_proxies_model(settings)
-    app = FastAPI(title="Gameframework", version="0.1.0", lifespan=lifespan)
+    # M3 Task 20, O-a-1: no interactive documentation and no schema route, in any composition. The
+    # schema is read from the application object (`app.openapi()`, the contract test), never over
+    # HTTP.
+    app = FastAPI(
+        title="Gameframework",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[settings.frontend_origin],

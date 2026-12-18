@@ -108,7 +108,16 @@ EXPECTED_SECTION_217_ROWS = frozenset(
         "`POST /ratings` (§2.13)",
         "`GET /users/{id}/export`, `DELETE /users/{id}`",
         "`GET /security/blocked-addresses`, `DELETE /security/blocked-addresses/{id}`",
+        "`GET /minigames`, `POST /minigames/{id}/teams/{team_id}/provision-retry` (§2.8)",
         "`GET /jobs`, `POST /jobs/{id}/retry` (§2.8)",
+        # The five rows below are not in the document yet (M3 Task 20, O-a-1): the staff routes
+        # §2.17 did not name. The diff that adds them is the pull request's report.
+        "`GET /users`, `GET /users/{id}`, `PATCH /users/{id}`, "
+        "`POST /users/{id}/deactivate` (§2.4)",
+        "`POST /users` (§2.4)",
+        "`GET /teams` (§2.5)",
+        "`POST /event-definitions/{id}/runs` (§2.6)",
+        "`POST /catalog/refresh` (§2.18)",
         "Force-solve / cancel / score adjustments (§2.7, §2.12)",
         "Port and resources overrides (§2.8)",
         "Run preflight (§2.6)",
@@ -118,6 +127,30 @@ EXPECTED_SECTION_217_ROWS = frozenset(
         "`GET /leaderboard`, `GET /event`, `GET /challenges*`",
     }
 )
+
+
+# Every route the application mounts that is no row of the matrix, by (method, full path), with the
+# suite that covers it: `test_every_route_is_a_row.py` asserts that each is mounted, that its
+# suite exists, and that no other mounted route lacks a row. `ANY` is a route that answers every
+# method the same way (`api/proxy.py`, `api/forward_auth.py`: the catch-all after the one method).
+# §2.17 names the first three itself (its paragraph on the restricted session's routes); the six
+# public routes need no session and so have no role to bind, and the two the proxy calls answer to
+# the proxy's secret and no session (ADR-0008), which the proxy suites bind.
+NAMED_EXCLUSIONS: dict[tuple[str, str], str] = {
+    ("GET", "/api/v1/auth/session"): "backend/tests/auth/test_restricted_session.py",
+    ("GET", "/api/v1/auth/csrf"): "backend/tests/auth/test_restricted_session.py",
+    ("POST", "/api/v1/auth/password"): "backend/tests/auth/test_restricted_session.py",
+    ("POST", "/api/v1/auth/login"): "backend/tests/auth/test_login.py",
+    ("POST", "/api/v1/auth/logout"): "backend/tests/auth/test_session_lifecycle.py",
+    ("GET", "/api/v1/health"): "backend/tests/test_health.py",
+    ("GET", "/api/v1/info"): "backend/tests/api/test_info.py",
+    ("GET", "/api/v1/privacy-notice"): "backend/tests/runs/test_current_run.py",
+    ("POST", "/api/v1/callback/solved"): "backend/tests/solve/test_callback_route.py",
+    ("GET", "/internal/forward-auth"): "backend/tests/proxy/test_forward_auth.py",
+    ("ANY", "/internal/forward-auth"): "backend/tests/proxy/test_forward_auth.py",
+    ("GET", "/internal/traefik-config"): "backend/tests/proxy/test_traefik_config.py",
+    ("ANY", "/internal/traefik-config"): "backend/tests/proxy/test_traefik_config.py",
+}
 
 
 class ObjectScope(Enum):
@@ -167,6 +200,7 @@ class RouteContext:
     blocked_id: uuid.UUID | None = None
     job_id: uuid.UUID | None = None
     definition_id: uuid.UUID | None = None
+    instance_id: uuid.UUID | None = None
     revision: int | None = None
 
 
@@ -497,6 +531,164 @@ MATRIX: list[MatrixRow] = [
         scoped_id_field="job_id",
         lifecycle=None,
         audited=True,
+    ),
+    MatrixRow(
+        name="minigames_list",
+        citation="api-surface.md §2.17 (the minigames row, §2.8)",
+        action_cell=(
+            "`GET /minigames`, `POST /minigames/{id}/teams/{team_id}/provision-retry` (§2.8)"
+        ),
+        line=393,
+        route=Route("GET", lambda ctx: ("/minigames", None)),
+        roles=(Role.admin, Role.gameadmin),
+        # "the current run's instances": the staff resolution of the current run (§2.6) is the
+        # scope, and the list names no id.
+        scope=ObjectScope.OWN_RUN,
+        scoped_id_field=None,
+        lifecycle=None,
+        audited=False,
+    ),
+    MatrixRow(
+        name="minigames_provision_retry",
+        citation="api-surface.md §2.17 (the minigames row, §2.8)",
+        action_cell=(
+            "`GET /minigames`, `POST /minigames/{id}/teams/{team_id}/provision-retry` (§2.8)"
+        ),
+        line=393,
+        route=Route(
+            "POST",
+            lambda ctx: (f"/minigames/{ctx.instance_id}/teams/{ctx.team_id}/provision-retry", None),
+        ),
+        roles=(Role.admin, Role.gameadmin),
+        scope=ObjectScope.ANY,
+        # `{id}` is the instance's id: an instance that does not exist is the negative case.
+        scoped_id_field="instance_id",
+        # "running or paused only (`409 run_not_running`)"; the `409 provision_not_failed` half is
+        # a state of the row, bound by the minigames suite.
+        lifecycle=frozenset({RunStatus.running, RunStatus.paused}),
+        audited=True,
+    ),
+    MatrixRow(
+        name="users_list",
+        citation="api-surface.md §2.17 (the users row, §2.4; M3 Task 20, O-a-1)",
+        action_cell=(
+            "`GET /users`, `GET /users/{id}`, `PATCH /users/{id}`, "
+            "`POST /users/{id}/deactivate` (§2.4)"
+        ),
+        line=393,
+        route=Route("GET", lambda ctx: ("/users", None)),
+        roles=(Role.admin, Role.gameadmin),
+        scope=ObjectScope.ANY,
+        scoped_id_field=None,
+        lifecycle=None,
+        audited=False,
+    ),
+    MatrixRow(
+        name="users_read",
+        citation="api-surface.md §2.17 (the users row, §2.4; M3 Task 20, O-a-1)",
+        action_cell=(
+            "`GET /users`, `GET /users/{id}`, `PATCH /users/{id}`, "
+            "`POST /users/{id}/deactivate` (§2.4)"
+        ),
+        line=393,
+        route=Route("GET", lambda ctx: (f"/users/{ctx.user_id}", None)),
+        roles=(Role.admin, Role.gameadmin),
+        scope=ObjectScope.ANY,
+        scoped_id_field="user_id",
+        lifecycle=None,
+        audited=False,
+    ),
+    MatrixRow(
+        name="users_patch",
+        citation="api-surface.md §2.17 (the users row, §2.4; M3 Task 20, O-a-1)",
+        action_cell=(
+            "`GET /users`, `GET /users/{id}`, `PATCH /users/{id}`, "
+            "`POST /users/{id}/deactivate` (§2.4)"
+        ),
+        line=393,
+        route=Route("PATCH", lambda ctx: (f"/users/{ctx.user_id}", {"display_name": "Renamed"})),
+        roles=(Role.admin, Role.gameadmin),
+        scope=ObjectScope.ANY,
+        scoped_id_field="user_id",
+        lifecycle=None,
+        # Only a change of `role` is audited, and the role is not this row's to send: it is
+        # admin-only, bound by `tests/users/test_role_administration.py`.
+        audited=False,
+    ),
+    MatrixRow(
+        name="users_deactivate",
+        citation="api-surface.md §2.17 (the users row, §2.4; M3 Task 20, O-a-1)",
+        action_cell=(
+            "`GET /users`, `GET /users/{id}`, `PATCH /users/{id}`, "
+            "`POST /users/{id}/deactivate` (§2.4)"
+        ),
+        line=393,
+        route=Route("POST", lambda ctx: (f"/users/{ctx.user_id}/deactivate", None)),
+        roles=(Role.admin, Role.gameadmin),
+        scope=ObjectScope.ANY,
+        scoped_id_field="user_id",
+        lifecycle=None,
+        audited=False,
+    ),
+    MatrixRow(
+        name="users_create",
+        citation="api-surface.md §2.17 (the staff creation row, §2.4; M3 Task 20, O-a-1)",
+        action_cell="`POST /users` (§2.4)",
+        line=393,
+        route=Route(
+            "POST",
+            lambda ctx: (
+                "/users",
+                {
+                    "username": "created-by-the-matrix",
+                    "initial_password": "Initial-Passw0rd-123!",
+                    "role": "gameadmin",
+                },
+            ),
+        ),
+        roles=(Role.admin,),
+        scope=ObjectScope.ANY,
+        scoped_id_field=None,
+        lifecycle=None,
+        audited=True,
+    ),
+    MatrixRow(
+        name="teams_list",
+        citation="api-surface.md §2.17 (the teams row, §2.5; M3 Task 20, O-a-1)",
+        action_cell="`GET /teams` (§2.5)",
+        line=393,
+        route=Route("GET", lambda ctx: ("/teams", None)),
+        roles=(Role.admin, Role.gameadmin),
+        scope=ObjectScope.ANY,
+        scoped_id_field=None,
+        lifecycle=None,
+        audited=False,
+    ),
+    MatrixRow(
+        name="runs_create",
+        citation="api-surface.md §2.17 (the run creation row, §2.6; M3 Task 20, O-a-1)",
+        action_cell="`POST /event-definitions/{id}/runs` (§2.6)",
+        line=393,
+        route=Route("POST", lambda ctx: (f"/event-definitions/{ctx.definition_id}/runs", None)),
+        roles=(Role.admin,),
+        scope=ObjectScope.ANY,
+        scoped_id_field="definition_id",
+        # "a run of a published definition": the gate is the definition's status.
+        lifecycle=frozenset({DefinitionStatus.published}),
+        # "Not audited: creating a run writes no participant data" (`services/runs.py`).
+        audited=False,
+    ),
+    MatrixRow(
+        name="catalog_refresh",
+        citation="api-surface.md §2.17 (the catalog row, §2.18; M3 Task 20, O-a-1)",
+        action_cell="`POST /catalog/refresh` (§2.18)",
+        line=393,
+        route=Route("POST", lambda ctx: ("/catalog/refresh", None)),
+        roles=(Role.admin,),
+        scope=ObjectScope.ANY,
+        scoped_id_field=None,
+        lifecycle=None,
+        audited=False,
     ),
     MatrixRow(
         name="runs_preflight",

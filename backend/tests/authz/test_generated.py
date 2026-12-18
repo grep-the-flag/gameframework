@@ -449,6 +449,84 @@ def _scenario_jobs_retry(db: Session) -> RowScenario:
     )
 
 
+def _both_staff(db: Session) -> dict[Role, tuple[User, str]]:
+    admin, admin_pw = _make_actor(db, Role.admin)
+    gameadmin, gameadmin_pw = _make_actor(db, Role.gameadmin)
+    return {Role.admin: (admin, admin_pw), Role.gameadmin: (gameadmin, gameadmin_pw)}
+
+
+def _scenario_minigames_list(db: Session) -> RowScenario:
+    definition = make_event_definition(db)
+    run = make_event_run(db, definition=definition, status=RunStatus.running)
+    instance = make_minigame_instance(db, run=run)
+    make_challenge(db, definition=definition, minigame_id=instance.minigame_id)
+    return RowScenario(context=RouteContext(), allowed=_both_staff(db), run=run)
+
+
+def _scenario_minigames_provision_retry(db: Session) -> RowScenario:
+    definition = make_event_definition(db)
+    run = make_event_run(db, definition=definition, status=RunStatus.running)
+    instance = make_minigame_instance(db, run=run)
+    challenge = make_challenge(db, definition=definition, minigame_id=instance.minigame_id)
+    team = make_team(db, run=run)
+    make_team_challenge(db, team, challenge, state=TeamChallengeState.provision_failed)
+    allowed = _both_staff(db)
+    admin, admin_pw = allowed[Role.admin]
+    return RowScenario(
+        context=RouteContext(instance_id=instance.id, team_id=team.id),
+        allowed=allowed,
+        run=run,
+        scope_violation=(
+            admin,
+            admin_pw,
+            RouteContext(instance_id=uuid.uuid4(), team_id=team.id),
+        ),
+    )
+
+
+def _scenario_users_list(db: Session) -> RowScenario:
+    return RowScenario(context=RouteContext(), allowed=_both_staff(db))
+
+
+def _scenario_user_target(db: Session) -> RowScenario:
+    """A participant account, which a gameadmin's writes may reach as well (§2.17, role
+    administration (2)); the negative case is an id that is nobody's."""
+    target, _pw = _make_actor(db, Role.player)
+    allowed = _both_staff(db)
+    admin, admin_pw = allowed[Role.admin]
+    return RowScenario(
+        context=RouteContext(user_id=target.id),
+        allowed=allowed,
+        scope_violation=(admin, admin_pw, RouteContext(user_id=uuid.uuid4())),
+    )
+
+
+def _scenario_users_create(db: Session) -> RowScenario:
+    admin, admin_pw = _make_actor(db, Role.admin)
+    return RowScenario(context=RouteContext(), allowed={Role.admin: (admin, admin_pw)})
+
+
+def _scenario_teams_list(db: Session) -> RowScenario:
+    make_team(db, run=make_event_run(db, status=RunStatus.created))
+    return RowScenario(context=RouteContext(), allowed=_both_staff(db))
+
+
+def _scenario_runs_create(db: Session) -> RowScenario:
+    definition = make_event_definition(db, status=DefinitionStatus.published)
+    admin, admin_pw = _make_actor(db, Role.admin)
+    return RowScenario(
+        context=RouteContext(definition_id=definition.id),
+        allowed={Role.admin: (admin, admin_pw)},
+        definition=definition,
+        scope_violation=(admin, admin_pw, RouteContext(definition_id=uuid.uuid4())),
+    )
+
+
+def _scenario_catalog_refresh(db: Session) -> RowScenario:
+    admin, admin_pw = _make_actor(db, Role.admin)
+    return RowScenario(context=RouteContext(), allowed={Role.admin: (admin, admin_pw)})
+
+
 def _scenario_runs_preflight(db: Session) -> RowScenario:
     run = make_event_run(db, status=RunStatus.created)
     admin, admin_pw = _make_actor(db, Role.admin)
@@ -711,6 +789,16 @@ SCENARIOS = {
     "security_blocked_addresses_release": _scenario_security_blocked_addresses_release,
     "jobs_list": _scenario_jobs_list,
     "jobs_retry": _scenario_jobs_retry,
+    "minigames_list": _scenario_minigames_list,
+    "minigames_provision_retry": _scenario_minigames_provision_retry,
+    "users_list": _scenario_users_list,
+    "users_read": _scenario_user_target,
+    "users_patch": _scenario_user_target,
+    "users_deactivate": _scenario_user_target,
+    "users_create": _scenario_users_create,
+    "teams_list": _scenario_teams_list,
+    "runs_create": _scenario_runs_create,
+    "catalog_refresh": _scenario_catalog_refresh,
     "runs_preflight": _scenario_runs_preflight,
     "definitions_list": _scenario_definitions_list,
     "definitions_create": _scenario_definitions_create,

@@ -58,9 +58,9 @@ def _probe_the_disk_bound(driver: DockerDriver) -> None:
     """M3 Task 20, item (h), ruled in PR 5: before it listens, the agent proves by effect whether
     its daemon enforces a storage quota, with the image of its own container, found by its
     hostname. Whatever keeps the probe from an answer — no daemon, no container of its own, a
-    daemon that refuses the option — leaves the bound not enforced: no game container is given it,
-    and the preflight fails while one is configured. The agent says which, and starts; its next
-    start probes again."""
+    daemon that refuses the option — leaves the bound not enforced: no game container is created
+    while one is configured (CODE-034), and the preflight fails. The agent says which, and starts;
+    its next start probes again."""
     limit = driver.container_disk_limit
     if limit is None:
         print(
@@ -101,6 +101,8 @@ def _probe_the_disk_bound(driver: DockerDriver) -> None:
         return
     state = "enforced" if probe.enforced else "not enforced"
     print(f"gfagent: {bound} is {state}: {probe.reason}", file=sys.stderr)
+    if probe.left_behind is not None:
+        print(f"gfagent: {probe.left_behind}", file=sys.stderr)
 
 
 def main() -> None:

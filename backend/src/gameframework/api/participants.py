@@ -25,6 +25,7 @@ from gameframework.services.participants import (
     ImportedParticipant,
     ParticipantRow,
     RosterFrozenError,
+    StaffAccountError,
     create_participant,
     import_participants,
 )
@@ -62,11 +63,15 @@ def _get_run(db: DbSession, run_id: uuid.UUID) -> EventRun:
     return run
 
 
-def _raise_for(exc: RosterFrozenError | DuplicateParticipationError) -> NoReturn:
+def _raise_for(
+    exc: RosterFrozenError | DuplicateParticipationError | StaffAccountError,
+) -> NoReturn:
     if isinstance(exc, DuplicateParticipationError):
         raise ProblemError(
             409, "duplicate_participation", extensions={"username": exc.username}
         ) from exc
+    if isinstance(exc, StaffAccountError):
+        raise ProblemError(409, "staff_account", extensions={"username": exc.username}) from exc
     raise ProblemError(409, "roster_frozen") from exc
 
 
@@ -124,7 +129,7 @@ async def import_users(
         report = await run_in_threadpool(
             import_participants, db, run, rows, actor_user_id=auth.user.id
         )
-    except (RosterFrozenError, DuplicateParticipationError) as exc:
+    except (RosterFrozenError, DuplicateParticipationError, StaffAccountError) as exc:
         _raise_for(exc)
 
     return ImportParticipantsResponse(
@@ -151,7 +156,7 @@ def create_user_in_run(
 
     try:
         participant = create_participant(db, run, row, actor_user_id=auth.user.id)
-    except (RosterFrozenError, DuplicateParticipationError) as exc:
+    except (RosterFrozenError, DuplicateParticipationError, StaffAccountError) as exc:
         _raise_for(exc)
 
     return _participant_out(participant)

@@ -12,10 +12,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
 from gameframework.api.deps import current_session, require_role, resolve_staff_write_target
-from gameframework.api.errors import forbidden, not_found
+from gameframework.api.errors import ProblemError, forbidden, not_found
 from gameframework.api.pagination import paginate
 from gameframework.db.models.feedback import AuditScope
 from gameframework.db.models.identity import Role, User
+from gameframework.db.models.runs import EventParticipation
 from gameframework.db.session import get_session
 from gameframework.services.audit import write_audit
 from gameframework.services.sessions import AuthContext
@@ -47,6 +48,13 @@ class UserOut(BaseModel):
 class UserListResponse(BaseModel):
     items: list[UserOut]
     next_cursor: str | None
+
+
+def _holds_a_participation(db: DbSession, user: User) -> bool:
+    held = db.execute(
+        select(EventParticipation.id).where(EventParticipation.user_id == user.id).limit(1)
+    )
+    return held.first() is not None
 
 
 def _user_out(user: User) -> UserOut:
@@ -162,6 +170,11 @@ def patch_user(
         if target.id == auth.user.id:
             forbidden("self_role_change_denied")
         if body.role != target.role:
+            # M3 Task 20, item (f), ruled (Q6): data-model.md §6, staff hold no participations. A
+            # change to `player` stays allowed — the account cannot log in until a run's roster
+            # holds it, which is how a former member of staff becomes a participant.
+            if body.role in _STAFF_ROLES and _holds_a_participation(db, target):
+                raise ProblemError(409, "participation_held")
             target.role = body.role
             revoke_sessions(db, target)
             write_audit(

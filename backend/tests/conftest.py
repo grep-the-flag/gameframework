@@ -130,6 +130,7 @@ from gameframework.services.preflight import pinned_reference
 from gameframework.services.sessions import (
     BINDING_COOKIE_NAME,
     SESSION_COOKIE_NAME,
+    issue_session,
     session_binding,
 )
 
@@ -494,6 +495,28 @@ def present_session(client: TestClient, token: str, sid: uuid.UUID) -> None:
     API requires beside it (ADR-0007, Session model) — for a test that mints the session itself."""
     client.cookies.set(SESSION_COOKIE_NAME, token)
     client.cookies.set(BINDING_COOKIE_NAME, session_binding(sid, get_settings()))
+
+
+def sign_in_directly(client: TestClient, db_session: Session, user: User) -> None:
+    """Gives `client` a session of `user` that the test issues itself, with `issue_session` and the
+    binding beside it, and not through `POST /auth/login`. For a test whose premise is a session the
+    login route would refuse: a player that belongs to no run (M3 Task 20, item (f)), or one whose
+    participation arrives after the session does. Any session `client` held is dropped. The keys are
+    those of the settings the application serves with, an override of `get_settings` included."""
+    settings = app.dependency_overrides.get(get_settings, get_settings)()
+    token, session_row = issue_session(db_session, user, settings)
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE_NAME, token)
+    client.cookies.set(BINDING_COOKIE_NAME, session_binding(session_row.id, settings))
+
+
+def make_login_participation(db_session: Session, user: User) -> EventParticipation:
+    """The participation a player needs to be allowed to log in, for a test that only has to be
+    logged in (M3 Task 20, item (f)): in a `finished` run, the one state that neither refuses the
+    login, as a `created` run does, nor takes the installation's one active run from the test's
+    own."""
+    run = make_event_run(db_session, status=RunStatus.finished)
+    return make_participation(db_session, user=user, run=run)
 
 
 def make_event_definition(db_session: Session, **overrides: object) -> EventDefinition:

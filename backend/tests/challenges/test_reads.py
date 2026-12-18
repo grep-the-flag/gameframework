@@ -26,6 +26,7 @@ from ..conftest import (
     make_event_run,
     make_participation,
     make_user,
+    sign_in_directly,
 )
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
@@ -156,19 +157,18 @@ def test_challenges_with_no_current_run_is_404(client: TestClient, db_session: S
 
 
 def test_get_challenge_with_no_current_run_is_404(client: TestClient, db_session: Session) -> None:
-    """A player holding no participation at all still logs in — login
-    gates on run state only once a participation exists (`api/auth.py`)
-    — and then resolves no current run either."""
+    """A player holding no participation at all resolves no current run (api-surface.md §2.7). The
+    login route refuses such an account (§2.2), so the session is issued directly, with
+    `issue_session`, and not through it."""
     username = f"player-{uuid.uuid4().hex[:8]}"
-    make_user(
+    player = make_user(
         db_session,
         username=username,
         role=Role.player,
         must_change_password=False,
         password_hash=hash_password(username),
     )
-    response = client.post("/api/v1/auth/login", json={"username": username, "password": username})
-    assert response.status_code == 200, response.text
+    sign_in_directly(client, db_session, player)
 
     response = client.get(f"/api/v1/challenges/{uuid.uuid4()}")
 

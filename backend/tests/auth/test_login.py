@@ -296,6 +296,34 @@ def test_participant_refused_while_run_created_without_scheduled_start(
     assert body["scheduled_start"] is None
 
 
+@pytest.mark.parametrize("password", ["Right-Passw0rd!", "wrong-password"])
+def test_a_player_without_any_participation_is_refused(
+    client: TestClient, db_session: Session, password: str
+) -> None:
+    """api-surface.md §2.2, data-model.md §6: an account that belongs to no run — a former member of
+    staff changed to `player`, say — is answered where a `created` run answers a participant, with
+    the same code and no start to announce, and before the password is read, so a wrong one is
+    answered the same. A run exists and is running, so that it is the account's own state that
+    refuses and not the lack of a run."""
+    make_event_run(db_session, status=RunStatus.running)
+    user = make_user(
+        db_session,
+        role=Role.player,
+        must_change_password=False,
+        password_hash=hash_password("Right-Passw0rd!"),
+    )
+
+    response = client.post(
+        "/api/v1/auth/login", json={"username": user.username, "password": password}
+    )
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "run_not_started"
+    assert body["scheduled_start"] is None
+    assert SESSION_COOKIE not in response.cookies
+
+
 def test_captain_login_on_username_as_password_leaves_must_change_password_true(
     client: TestClient, db_session: Session
 ) -> None:

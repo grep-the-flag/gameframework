@@ -56,6 +56,7 @@ from ..conftest import (
     make_event_run,
     make_installed_artifact,
     make_job,
+    make_login_participation,
     make_minigame_instance,
     make_minigame_manifest,
     make_participation,
@@ -315,6 +316,9 @@ def _scenario_me_language(db: Session) -> RowScenario:
     admin, admin_pw = _make_actor(db, Role.admin)
     gameadmin, gameadmin_pw = _make_actor(db, Role.gameadmin)
     player, player_pw = _make_actor(db, Role.player)
+    # A player that belongs to no run cannot log in (api-surface.md §2.2, M3 Task 20, item (f)),
+    # and this one only has to be logged in: it belongs to a finished run.
+    make_login_participation(db, player)
     return RowScenario(
         context=RouteContext(),
         allowed={
@@ -786,6 +790,10 @@ def test_disallowed_role_refused(
 ) -> None:
     scenario = SCENARIOS[row.name](db_session)
     actor, password = _make_actor(db_session, role)
+    if role is Role.player:
+        # Logged in only to be refused: it belongs to a finished run, as a player that can log in
+        # must (api-surface.md §2.2, M3 Task 20, item (f)).
+        make_login_participation(db_session, actor)
     _login(client, actor, password)
 
     response = _call(client, row, scenario.context)

@@ -65,6 +65,7 @@ from ..conftest import (
     make_team,
     make_team_challenge,
     make_user,
+    sign_in_directly,
 )
 from ..provisioning.conftest import World, login
 from .conftest import MakeSolveWorld, add_team
@@ -731,11 +732,13 @@ def test_a_challenge_that_exists_nowhere_is_404(flagged: Build) -> None:
 def test_a_player_with_no_participation_in_any_run_gets_404(flagged: Build) -> None:
     f = flagged()
     unplaced = make_user(f.world.db, username="unplaced", password_hash=hash_password("unplaced"))
-    f.login(unplaced)
+    # The login route refuses an account that belongs to no run (api-surface.md §2.2), so the
+    # session is issued directly, with `issue_session`, and not through it.
+    sign_in_directly(f.client, f.world.db, unplaced)
 
     response = f.submit(f.flag)
 
-    assert response.status_code == 404
+    assert response.status_code == 404, response.text
     assert response.json()["code"] == "object_not_found"
     assert f.row().flag_window_attempts == 0
 

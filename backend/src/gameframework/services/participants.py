@@ -38,6 +38,7 @@ from gameframework.services.users import normalize_username
 __all__ = [
     "RosterFrozenError",
     "DuplicateParticipationError",
+    "StaffAccountError",
     "ParticipantRow",
     "ImportedParticipant",
     "ImportReport",
@@ -75,6 +76,15 @@ class DuplicateParticipationError(Exception):
     """A row naming an account that already holds a participation in this
     run — distinct from reuse, where the account exists elsewhere and gains
     a participation here (api-surface.md §2.4)."""
+
+    def __init__(self, username: str) -> None:
+        super().__init__(username)
+        self.username = username
+
+
+class StaffAccountError(Exception):
+    """A row naming a staff account (M3 Task 20, item (f), ruled, Q6): data-model.md §6, staff hold
+    no participations, and an import is the one way an account gains one."""
 
     def __init__(self, username: str) -> None:
         super().__init__(username)
@@ -128,6 +138,8 @@ def import_participants(
         already_in_run = existing_user is not None and existing_user.id in existing_user_ids
         if already_in_run or normalized in seen_in_batch:
             raise DuplicateParticipationError(normalized)
+        if existing_user is not None and existing_user.role is not Role.player:
+            raise StaffAccountError(normalized)
         seen_in_batch.add(normalized)
         validated.append((normalized, row, existing_user))
 

@@ -138,9 +138,16 @@ def login(
         # lookup here would answer this refusal from whichever run a
         # query happened to return first.
         run = resolve_current_run(db, user)
-        if run is not None and run.status is RunStatus.created:
+        # M3 Task 20, item (f), ruled (Q6, S7): a player with no participation resolves no run,
+        # and is answered here too, with the same code and no start to announce — the account
+        # belongs to no run's roster, a former member of staff changed to `player`, and has
+        # nothing to log in to until an import gives it one. No new code: the answer is the
+        # `created` run's, which ADR-0007's register already accepts.
+        if run is None or run.status is RunStatus.created:
             scheduled_start = (
-                run.scheduled_start.isoformat() if run.scheduled_start is not None else None
+                run.scheduled_start.isoformat()
+                if run is not None and run.scheduled_start is not None
+                else None
             )
             raise ProblemError(
                 409, "run_not_started", extensions={"scheduled_start": scheduled_start}

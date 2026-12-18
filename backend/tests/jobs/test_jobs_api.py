@@ -27,7 +27,7 @@ from gameframework.db.models.infrastructure import Job, JobState
 from gameframework.services import jobs
 from gameframework.services.passwords import hash_password
 
-from ..conftest import make_job, make_user
+from ..conftest import make_job, make_login_participation, make_user
 
 PASSWORD = "Staff-Passw0rd!"
 STAFF = [Role.admin, Role.gameadmin]
@@ -37,6 +37,10 @@ def _login_as(client: TestClient, db: Session, role: Role) -> User:
     user = make_user(
         db, role=role, must_change_password=False, password_hash=hash_password(PASSWORD)
     )
+    if role is Role.player:
+        # Logged in only to be refused: a player that belongs to no run cannot log in
+        # (api-surface.md §2.2, M3 Task 20, item (f)), so this one belongs to a finished run.
+        make_login_participation(db, user)
     response = client.post(
         "/api/v1/auth/login", json={"username": user.username, "password": PASSWORD}
     )

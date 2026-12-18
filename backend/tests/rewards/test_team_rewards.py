@@ -43,6 +43,7 @@ from ..conftest import (
     make_team,
     make_team_challenge,
     make_user,
+    sign_in_directly,
 )
 from ..leaks import closed, holds
 
@@ -434,11 +435,11 @@ def test_the_lifecycle_refusal_comes_before_the_team_is_resolved(
     game: Game, client: TestClient
 ) -> None:
     """An account with a live session whose only participation is in a `created` run and has no
-    team yet — reachable because login refuses a `created` run only when one resolves, and the
-    participation arrives afterwards (api-surface.md §2.7). It is answered for the run's state,
-    not as an object that is not theirs."""
+    team yet — reachable because the participation arrives after the session does (api-surface.md
+    §2.7), and a login into it is refused (§2.2), so the session is issued directly, with
+    `issue_session`. It is answered for the run's state, not as an object that is not theirs."""
     user = _account(game.db, "late")
-    _login(client, user)
+    sign_in_directly(client, game.db, user)
     created = make_event_run(game.db, game.definition, status=RunStatus.created)
     make_participation(game.db, user=user, run=created, team_id=None)
 
@@ -466,7 +467,9 @@ def test_a_player_with_no_participation_is_refused_not_found(
     game: Game, client: TestClient
 ) -> None:
     game.earn("flag")
-    _login(client, _account(game.db, "stranger"))
+    # The login route refuses an account that belongs to no run (api-surface.md §2.2), so the
+    # session is issued directly, with `issue_session`, and not through it.
+    sign_in_directly(client, game.db, _account(game.db, "stranger"))
 
     response = _read(client)
 

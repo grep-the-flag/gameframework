@@ -16,11 +16,9 @@ from gameframework.api.errors import ProblemError, forbidden, not_found
 from gameframework.api.pagination import paginate
 from gameframework.db.models.feedback import AuditScope
 from gameframework.db.models.identity import Role, User
-from gameframework.db.models.runs import EventParticipation
+from gameframework.db.models.runs import EventParticipation, EventRun
 from gameframework.db.session import get_session
 from gameframework.services.audit import write_audit
-from gameframework.services.invariants import lock_user
-from gameframework.services.runs import resolve_current_run
 from gameframework.services.sessions import AuthContext
 from gameframework.services.users import (
     create_staff_user,
@@ -60,16 +58,20 @@ def _holds_a_participation(db: DbSession, user: User) -> bool:
 
 
 def _audit_account_write(
-    db: DbSession, auth: AuthContext, target: User, action: str, details: dict[str, Any]
+    db: DbSession,
+    auth: AuthContext,
+    target: User,
+    run: EventRun | None,
+    action: str,
+    details: dict[str, Any],
 ) -> None:
     """The audit row of a write to another person's account (api-surface.md §2.17: a staff route
     that changes another person's data appears in the audit log), in the caller's transaction. What
     staff do to a participant is `participant` scope (data-model.md §3.23), carrying the run the
-    participant is in — their current run (§2.6) — and deleted with it. An account no run owns, a
-    staff account or a player in no roster, has no run to carry, and the schema ties `installation`
-    to exactly that. A change of `role` is the installation's, whoever holds the account, and is
-    written where it is made."""
-    run = resolve_current_run(db, target) if target.role is Role.player else None
+    participant is in — their current run (§2.6), `run`, locked before the account's row — and
+    deleted with it. An account no run owns, a staff account or a player in no roster, has no run to
+    carry, and the schema ties `installation` to exactly that. A change of `role` is the
+    installation's, whoever holds the account, and is written where it is made."""
     write_audit(
         db,
         actor_user_id=auth.user.id,
@@ -189,15 +191,13 @@ def patch_user(
     authorization reads (ADR-0007, Working-Agreement), so a session minted
     under the old role must not survive the grant that ended it.
     """
-    target = resolve_staff_write_target(db, auth, user_id)
+    edited = [name for name in ("display_name", "email") if getattr(body, name) is not None]
+    target, run = resolve_staff_write_target(db, auth, user_id, with_run=bool(edited))
 
     if body.role is not None:
         require_role(auth, Role.admin)
         if target.id == auth.user.id:
             forbidden("self_role_change_denied")
-        # CODE-010, CODE-011: the account's row, before its role and its participations are read
-        # and until this commits. An import or a login that overlaps reads what this leaves.
-        target = lock_user(db, target.id)
         if body.role != target.role:
             # M3 Task 20, item (f), ruled (Q6): data-model.md §6, staff hold no participations. A
             # change to `player` stays allowed — the account cannot log in until a run's roster
@@ -217,12 +217,11 @@ def patch_user(
                 details={"new_role": body.role.value},
             )
 
-    edited = [name for name in ("display_name", "email") if getattr(body, name) is not None]
     for name in edited:
         setattr(target, name, getattr(body, name))
     if edited:
         # What was changed and not to what: a name and an address are the person's.
-        _audit_account_write(db, auth, target, "user_edited", {"fields": edited})
+        _audit_account_write(db, auth, target, run, "user_edited", {"fields": edited})
 
     db.commit()
     return _user_out(target)
@@ -244,10 +243,10 @@ def deactivate_user(
     next login — otherwise a holder already signed in keeps working on
     the session `current_session` never reads `is_active` from.
     """
-    target = resolve_staff_write_target(db, auth, user_id)
+    target, run = resolve_staff_write_target(db, auth, user_id, with_run=True)
     target.is_active = False
     revoke_sessions(db, target)
-    _audit_account_write(db, auth, target, "user_deactivated", {})
+    _audit_account_write(db, auth, target, run, "user_deactivated", {})
     db.commit()
     return DeactivateUserResponse()
 

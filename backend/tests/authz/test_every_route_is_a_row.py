@@ -5,6 +5,7 @@ makes it complete against the routes that exist, so a route added without a row,
 reason for having none, fails here."""
 
 import uuid
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,12 @@ def _mounted(routes: list[Any], prefix: str = "") -> Iterator[tuple[str, str]]:
             yield method, prefix + route.path
 
 
+def _collected(routes: list[Any]) -> list[tuple[str, str]]:
+    """What the permanent test compares: every registration, one entry each, so that a pair
+    registered twice is twice in it."""
+    return sorted(_mounted(routes))
+
+
 def _outside(
     mounted: list[tuple[str, str]],
     rows: list[tuple[str, str]],
@@ -56,7 +63,10 @@ def _outside(
 ) -> list[str]:
     """What the application mounts that is neither a row nor a named exclusion."""
     outside = []
-    served = [(method, path) for method, path in mounted if (method, path) not in exclusions]
+    for pair, count in Counter(mounted).items():
+        if count > 1:
+            outside.append(f"{pair[0]} {pair[1]} is registered {count} times")
+    served = sorted({pair for pair in mounted if pair not in exclusions})
     for method, path in served:
         regex = compile_path(path)[0]
         if not any(m == method and regex.match(built) for m, built in rows):
@@ -75,7 +85,7 @@ def _outside(
 def test_every_mounted_route_is_a_row_of_2_17_or_a_named_exclusion() -> None:
     rows = [(row.route.method, "/api/v1" + row.route.build(CONTEXT)[0]) for row in MATRIX]
     assert len(rows) == len(MATRIX) > 0
-    mounted = sorted(set(_mounted(app.routes)))
+    mounted = _collected(app.routes)
     # The control: the walk reaches the routers the application includes.
     assert set(NAMED_EXCLUSIONS) <= set(mounted)
 
@@ -117,6 +127,26 @@ def test_two_templates_that_one_example_matches_are_reported_as_overlapping() ->
 
     assert len(outside) == 1, outside
     assert "is matched by 2 routes" in outside[0], outside
+
+
+def test_a_route_registered_twice_is_reported_whatever_it_is_registered_for() -> None:
+    """CODE-025. The collection the permanent test compares counted each method and template once,
+    so a second handler registered for the same pair, which the first shadows, went unseen; so did a
+    second registration of a named exclusion."""
+    application = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    for path in ("/api/v1/users/{user_id}", "/internal/forward-auth"):
+        application.add_api_route(path, _plain, methods=["GET"])
+        application.add_api_route(path, _plain, methods=["GET"])
+    rows = [("GET", EXAMPLE)]
+
+    outside = _outside(_collected(application.routes), rows, {("GET", "/internal/forward-auth")})
+
+    assert len(outside) == 2, outside
+    assert all("registered 2 times" in line for line in outside), outside
+    assert {line.split(" is registered")[0] for line in outside} == {
+        "GET /api/v1/users/{user_id}",
+        "GET /internal/forward-auth",
+    }
 
 
 def test_one_template_per_example_and_an_excluded_catch_all_are_not_overlapping() -> None:

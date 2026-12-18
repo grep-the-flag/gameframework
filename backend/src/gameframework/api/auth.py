@@ -39,7 +39,7 @@ from gameframework.services.bootstrap import (
     INITIAL_ADMIN_USERNAME,
     remove_initial_admin_credentials_if_present,
 )
-from gameframework.services.invariants import lock_users_named
+from gameframework.services.invariants import lock_user, lock_users_named
 from gameframework.services.passwords import DUMMY_PASSWORD_HASH, hash_password, verify_password
 from gameframework.services.runs import resolve_current_run, resolve_current_team
 from gameframework.services.sessions import (
@@ -327,6 +327,14 @@ def change_password(
 ) -> PasswordChangeResponse:
     source = normalize_source(resolve_client_address(request, settings))
 
+    # The account's row, until the new session is committed with the deletion of the old (CODE-019):
+    # a demotion or a deactivation that overlaps either revoked the session this request stands on
+    # first, and is refused here like any request of a revoked session, or revokes the new one.
+    locked = lock_user(db, auth.user.id)
+    standing = db.execute(select(SessionModel.id).where(SessionModel.id == auth.session.id)).first()
+    if locked is None or standing is None:
+        raise ProblemError(401, "session_invalid")
+
     if not verify_password(body.old_password, auth.user.password_hash):
         raise ProblemError(401, "invalid_credentials")
 
@@ -371,6 +379,7 @@ def change_password(
     )
     for session_row in other_sessions:
         db.delete(session_row)
+    token, new_session_row = issue_session(db, auth.user, settings, commit=False)
     db.commit()
 
     # data-model.md §3.3: "a completed activation or password change"
@@ -380,6 +389,5 @@ def change_password(
     # reset between them and block the machine on the fifth.
     register_full_success(db, source)
 
-    token, new_session_row = issue_session(db, auth.user, settings)
     set_session_cookie(response, token, new_session_row.id, settings)
     return PasswordChangeResponse()

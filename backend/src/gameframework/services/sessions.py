@@ -90,9 +90,12 @@ def _claims(user: User, session_row: SessionModel, expires_at: datetime) -> dict
     }
 
 
-def issue_session(db: DbSession, user: User, settings: Settings) -> tuple[str, SessionModel]:
+def issue_session(
+    db: DbSession, user: User, settings: Settings, *, commit: bool = True
+) -> tuple[str, SessionModel]:
     """A fresh `sid` row and its JWT — the five ADR-0007 claims, `restricted`
-    derived from `must_change_password` (ADR-0007, Session model).
+    derived from `must_change_password` (ADR-0007, Session model). It commits, unless the caller
+    owns the transaction and passes `commit=False`: the password change revokes and issues in one.
     """
     expires_at = datetime.now(UTC) + SESSION_TTL
     session_row = SessionModel(
@@ -102,7 +105,8 @@ def issue_session(db: DbSession, user: User, settings: Settings) -> tuple[str, S
         expires_at=expires_at,
     )
     db.add(session_row)
-    db.commit()
+    if commit:
+        db.commit()
     key = ensure_signing_key(settings)
     # PyJWT's own stubs leave `key` partially untyped (Unknown | PyJWK |
     # str | bytes) — an upstream gap, not ours.

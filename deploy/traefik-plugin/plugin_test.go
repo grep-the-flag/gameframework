@@ -779,3 +779,180 @@ func TestPathsOutsideTheInternalPrefixPass(t *testing.T) {
 		}
 	}
 }
+
+// --- The callback path on the framework's routers (M3 Task 20, item (d)): games reach it through
+// the callback ingress, which forwards to the API directly, so nothing needs it at the edge. ---
+
+// The callback path in the spellings a server behind the proxy could read as it.
+var callbackSpellings = []string{
+	"/api/v1/callback/solved",
+	"/api/v1/callback/solved/",
+	"/api/v1/callback/solved?probe=1",
+	"/API/V1/CALLBACK/SOLVED",
+	"/Api/v1/Callback/Solved",
+	"/api/v1/callback/%73olved",
+	"/api/v1/callback%2fsolved",
+	"/api/v1/callback%2Fsolved",
+	"/%61pi/v1/callback/solved",
+	"/api/v1/callback/%2573olved",
+	"/%252561pi/v1/callback/solved",
+	"//api/v1//callback/solved",
+	"/api/./v1/callback/solved",
+	"/api/v1/x/../callback/solved",
+	"/api/v1/%2e%2e/v1/callback/solved",
+	"/api/v1/callback/solved/.",
+	"/api/v1/callback/solved/x/..",
+	// Under the path as sent, whatever cleaning makes of it, as under /internal/.
+	"/api/v1/callback/solved/../x",
+	`/api\v1\callback\solved`,
+	"/api/v1/callback%5csolved",
+	"/api/v1%5Ccallback%5Csolved",
+	"/api/v1/callback%255csolved",
+}
+
+func TestFrameworkModeRefusesTheCallbackPathInEverySpelling(t *testing.T) {
+	for _, target := range callbackSpellings {
+		for _, method := range []string{http.MethodPost, http.MethodGet} {
+			t.Run(method+" "+target, func(t *testing.T) {
+				next := &recordingNext{}
+				res := serveIn(t, testFrameworkMode, next, httptest.NewRequest(method, target, nil))
+				if res.StatusCode != http.StatusNotFound {
+					t.Errorf("status = %d, want 404", res.StatusCode)
+				}
+				if next.called {
+					t.Error("the request was forwarded")
+				}
+			})
+		}
+	}
+}
+
+func TestFrameworkModeRefusesACallbackRequestURIWhateverTheURLSays(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/callback/solved", nil)
+	req.URL.Path = "/api/v1/auth/session"
+	req.URL.RawPath = ""
+	next := &recordingNext{}
+	res := serveIn(t, testFrameworkMode, next, req)
+	if res.StatusCode != http.StatusNotFound || next.called {
+		t.Errorf("status = %d, forwarded = %v; want 404 and not forwarded", res.StatusCode, next.called)
+	}
+}
+
+func TestPathsBesideTheCallbackPathPass(t *testing.T) {
+	targets := []string{
+		"/api/v1/callback",
+		"/api/v1/callback/solvedx",
+		"/api/v1/callback/solved-elsewhere",
+		"/api/v1/auth/session",
+		"/callback/solved",
+		"/assets/api/v1/callback/solved",
+	}
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			next := &recordingNext{}
+			serveIn(t, testFrameworkMode, next, httptest.NewRequest(http.MethodPost, target, nil))
+			if !next.called {
+				t.Error("the request was not forwarded")
+			}
+		})
+	}
+}
+
+func TestGameModeForwardsAGamesOwnCallbackPath(t *testing.T) {
+	// The path is the framework's API alone: a game's router forwards its own path of that name.
+	for _, target := range callbackSpellings {
+		t.Run(target, func(t *testing.T) {
+			next := &recordingNext{}
+			serve(t, next, httptest.NewRequest(http.MethodPost, target, nil))
+			if !next.called {
+				t.Error("the request was not forwarded")
+			}
+		})
+	}
+}
+
+// --- A game's Clear-Site-Data is dropped (E-b-1): its "cookies" directive clears the cookies of
+// the whole site, the framework's session included. ---
+
+// clearSiteData are the values of the header that reached the client, under any spelling of it.
+func clearSiteData(res *http.Response) []string {
+	var out []string
+	for key, values := range res.Header {
+		if strings.EqualFold(key, "Clear-Site-Data") {
+			out = append(out, values...)
+		}
+	}
+	return out
+}
+
+func TestGameModeDropsClearSiteData(t *testing.T) {
+	for _, value := range []string{`"cookies"`, `"*"`, `"cache", "cookies", "storage"`, `"cache"`} {
+		t.Run(value, func(t *testing.T) {
+			res := serve(t, &recordingNext{respond: func(rw http.ResponseWriter) {
+				rw.Header().Set("Clear-Site-Data", value)
+				rw.Header().Set("Content-Type", "text/html")
+				rw.WriteHeader(http.StatusOK)
+			}}, gamePage())
+			if got := clearSiteData(res); len(got) != 0 {
+				t.Errorf("Clear-Site-Data = %q, want it dropped", got)
+			}
+			if ct := res.Header.Get("Content-Type"); ct != "text/html" {
+				t.Errorf("Content-Type = %q, want the game's own", ct)
+			}
+		})
+	}
+}
+
+func TestGameModeDropsClearSiteDataHoweverTheHeaderIsCommitted(t *testing.T) {
+	cases := map[string]func(rw http.ResponseWriter){
+		"on an implicit status": func(rw http.ResponseWriter) {
+			rw.Header().Set("Clear-Site-Data", `"cookies"`)
+			_, _ = rw.Write([]byte("page"))
+		},
+		"by a flush": func(rw http.ResponseWriter) {
+			rw.Header().Set("Clear-Site-Data", `"cookies"`)
+			_ = http.NewResponseController(rw).Flush()
+		},
+		"under a non-canonical key": func(rw http.ResponseWriter) {
+			rw.Header()["clear-site-data"] = []string{`"cookies"`}
+			rw.WriteHeader(http.StatusOK)
+		},
+	}
+	for name, respond := range cases {
+		t.Run(name, func(t *testing.T) {
+			res := serve(t, &recordingNext{respond: respond}, gamePage())
+			if got := clearSiteData(res); len(got) != 0 {
+				t.Errorf("Clear-Site-Data = %q, want it dropped", got)
+			}
+		})
+	}
+}
+
+func TestAnUpgradeHeadsClearSiteDataIsDropped(t *testing.T) {
+	done := make(chan struct{})
+	res, conn, reader := upgrade(t, handlerIn(t, testGameMode, hijacking(t, done, true,
+		"HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n"+
+			"Clear-Site-Data: \"cookies\"\r\n"+
+			"clear-site-data: \"*\"\r\n"+
+			"CLEAR-SITE-DATA: \"cache\",\r\n \"cookies\"\r\n"+
+			"X-Kept: yes\r\n"+
+			"\r\n",
+	)))
+	if got := clearSiteData(res); len(got) != 0 {
+		t.Errorf("Clear-Site-Data = %q, want it dropped", got)
+	}
+	if got := res.Header.Get("X-Kept"); got != "yes" {
+		t.Errorf("X-Kept = %q, want the game's own field", got)
+	}
+	echoes(t, conn, reader, done)
+}
+
+func TestFrameworkModeLeavesClearSiteDataAlone(t *testing.T) {
+	res := serveIn(t, testFrameworkMode, &recordingNext{respond: func(rw http.ResponseWriter) {
+		rw.Header().Set("Clear-Site-Data", `"cookies"`)
+		rw.WriteHeader(http.StatusOK)
+	}}, httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil))
+	if got := clearSiteData(res); len(got) != 1 {
+		t.Errorf("Clear-Site-Data = %q, want the framework's own header", got)
+	}
+}

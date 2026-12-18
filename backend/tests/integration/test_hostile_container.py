@@ -19,10 +19,11 @@ import ipaddress
 import json
 import re
 import secrets
+import subprocess
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 import pytest
@@ -34,6 +35,7 @@ from ..stack.compose_cli import REQUIRED
 from .h7.look import objects
 from .harness import (
     FIXTURES,
+    Player,
     Stack,
     docker,
     forget_images,
@@ -52,7 +54,7 @@ from .isolation.ending import ends_run
 from .isolation.games import FETCHER, HOSTILE, hostile_pair, hostile_single, two_fetchers
 from .isolation.topology import INGRESS, PROXY, WORKER, Place, Topology, networks, serves
 from .isolation.world import PLAYERS, World, no_entrypoints, until
-from .test_proxy_hygiene import FRAMEWORK_HOST, body, request
+from .test_proxy_hygiene import FRAMEWORK_HOST, PLAYER_NETWORK, another_client, body, request
 
 pytestmark = pytest.mark.isolation
 
@@ -655,6 +657,97 @@ def test_through_the_proxy_no_tcp_port_answers_a_game_its_own_included(
 
     closed = [["closed", None]] * len(control)
     assert at_once(BEHIND_THE_PROXY, look) == {vantage: closed for vantage in BEHIND_THE_PROXY}
+
+
+# M3 Task 20, item (i). Run in a player's container with the proxy, the port and a count: opens so
+# many connections to the entrypoint, reads what each is told first and holds them all. Prints the
+# list, then does as each line on stdin says: `release` closes the oldest, `dial` opens one more and
+# prints what it is told — nothing, for a connection closed on it.
+HOLD = """\
+import json, socket, sys
+
+
+def dial():
+    connection = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10)
+    try:
+        told = connection.recv(4096)
+    except ConnectionResetError:
+        told = b""
+    return connection, told.decode()
+
+
+held = [dial() for _ in range(int(sys.argv[3]))]
+print(json.dumps([told for _, told in held]), flush=True)
+for order in sys.stdin:
+    if order.strip() == "release":
+        held.pop(0)[0].close()
+    else:
+        held.append(dial())
+        print(json.dumps(held[-1][1]), flush=True)
+"""
+# The cap the composition gives an installation that sets none (GF_TCP_CONNECTIONS_PER_SOURCE).
+DEFAULT_CAP = 16
+
+
+@contextmanager
+def holding(
+    client: Player, port: int, count: int
+) -> Generator[tuple[list[str], Callable[[str], Any]]]:
+    """`count` connections from `client` to an entrypoint, held while the block runs: what each was
+    told, and a way to release one (`release`) or to dial one more (`dial`, answering what it was
+    told)."""
+    command = ["docker", "exec", "--interactive", client.container, "python", "-c", HOLD]
+    with subprocess.Popen(
+        [*command, client.proxy_address, str(port), str(count)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as process:  # fmt: skip
+        assert process.stdin and process.stdout and process.stderr
+        sent, said, failed = process.stdin, process.stdout, process.stderr
+
+        def heard() -> Any:
+            line = said.readline()
+            assert line, f"the client ended:\n{failed.read()[-2000:]}"
+            return json.loads(line)
+
+        def tell(order: str) -> Any:
+            sent.write(f"{order}\n")
+            sent.flush()
+            return heard() if order == "dial" else None
+
+        try:
+            yield heard(), tell
+        finally:
+            sent.close()
+
+
+def test_one_source_holds_no_more_than_the_cap_of_connections_to_an_entrypoint(
+    world: World,
+) -> None:
+    game = world.stack.inspect(world.containers["h-single/main"])["Id"]
+    port = world.port["h-single"]
+
+    def of_the_game(told: str) -> bool:
+        if not told:
+            return False
+        who = json.loads(told.splitlines()[0])
+        return game.startswith(who["container"]) and who["port"] == 9002
+
+    with (
+        holding(world.player, port, DEFAULT_CAP) as (first, tell),
+        another_client(world.player, str(PLAYER_NETWORK[202])) as second,
+    ):
+        assert [of_the_game(told) for told in first] == [True] * DEFAULT_CAP, first
+        # The one past the cap is closed by the proxy before the game has said a word on it.
+        assert tell("dial") == ""
+        # The cap is one source's: another player still connects.
+        with holding(second, port, 1) as (other, _):
+            assert of_the_game(other[0]), other
+        # And one entrypoint's: the source that filled this game's still reaches the next one's.
+        with holding(world.player, world.port["h-pair"], 1) as (next_door, _):
+            assert next_door[0] and not of_the_game(next_door[0]), next_door
+        # And it counts what is open: with one released, the first source connects again.
+        tell("release")
+        until(lambda: of_the_game(tell("dial")), "a connection after one was released", 10)
 
 
 def test_through_the_callback_ingress_a_game_reaches_the_callback_and_nothing_else(

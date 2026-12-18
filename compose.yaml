@@ -45,6 +45,9 @@ x-backend-environment: &backend-environment
   # not overlap (ADR-0008 rule 7): the backend refuses to start with one that does. The agent
   # takes the same variable (below).
   GF_INSTANCE_NETWORK_POOL: &instance-network-pool ${GF_INSTANCE_NETWORK_POOL:-10.213.128.0/17}
+  # How many TCP connections one source holds at once on one published game port; the API renders
+  # it into every TCP router (ADR-0008, the TCP tier).
+  GF_TCP_CONNECTIONS_PER_SOURCE: ${GF_TCP_CONNECTIONS_PER_SOURCE:-16}
   # GF_DATA_DIR is deliberately absent: the image fixes the container path and the data volume is
   # mounted there (backend/Dockerfile).
 

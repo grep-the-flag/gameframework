@@ -457,6 +457,187 @@ def test_a_bare_session_cookie_name_gets_the_one_denial(
     assert logged == ["forward-auth denied: session_missing"]
 
 
+def _as_sent(method: str | None, site: str | None, mode: str | None = None) -> dict[str, str]:
+    """What forwardAuth passes on of the client's own request: the method Traefik writes into
+    X-Forwarded-Method and the browser's two fetch metadata headers."""
+    named = {"X-Forwarded-Method": method, "Sec-Fetch-Site": site, "Sec-Fetch-Mode": mode}
+    return {name: value for name, value in named.items() if value is not None}
+
+
+# M3 Task 20, item (l): a page of one game, left open, makes the browser act in another. Every case
+# here is admitted but for what the browser says about where the request comes from.
+FORGEABLE = {
+    **{
+        f"{method}-{site}": _as_sent(method, site, "cors")
+        for method in ("POST", "PUT", "PATCH", "DELETE", "PROPFIND", "get")
+        for site in ("same-site", "cross-site")
+    },
+    "no-original-method": _as_sent(None, "same-site"),
+    "empty-site": _as_sent("POST", ""),
+}
+HANDSHAKES = {site: _as_sent("GET", site, "websocket") for site in ("same-site", "cross-site")}
+
+
+def _assert_the_one_denial(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+    extra: dict[str, str],
+) -> None:
+    cookie = _session(_token(db_session, world.player_a))
+    # The same request on a host that does not exist: what rule 8 has a refusal be identical to.
+    reference = _ask(raw_client, cookie, UNKNOWN_HOST, request_id="deny", extra=extra)
+    admitted = _ask(raw_client, cookie, HOST_A, request_id="deny")
+    assert admitted.status_code == 200, "control: the request is admitted but for its origin"
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG):
+        denied = _ask(raw_client, cookie, HOST_A, request_id="deny", extra=extra)
+
+    assert denied.status_code == 403
+    assert denied.content == reference.content
+    assert _without_date(denied) == _without_date(reference)
+    logged = [r.getMessage() for r in caplog.records if r.name == LOGGER]
+    assert logged == ["forward-auth denied: cross_site_request"]
+
+
+@pytest.mark.parametrize("case", list(FORGEABLE))
+def test_a_cross_site_state_changing_request_gets_the_one_denial(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    _assert_the_one_denial(raw_client, db_session, world, caplog, FORGEABLE[case])
+
+
+@pytest.mark.parametrize("site", list(HANDSHAKES))
+def test_a_cross_site_websocket_handshake_gets_the_one_denial(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    caplog: pytest.LogCaptureFixture,
+    site: str,
+) -> None:
+    _assert_the_one_denial(raw_client, db_session, world, caplog, HANDSHAKES[site])
+
+
+def _handshake(origin: str | None, **more: str) -> dict[str, str]:
+    """A WebSocket handshake as Chromium sends it: the protocol's own header, the page's origin
+    and no fetch metadata at all (measured on the harness's browser, M3 Task 20)."""
+    sent = {"X-Forwarded-Method": "GET", "Sec-WebSocket-Version": "13", **more}
+    return sent if origin is None else {**sent, "Origin": origin}
+
+
+# Daniel's ruling while building (M3 Task 20, item (l)): a handshake is refused unless it comes
+# from the game's own origin.
+FOREIGN_ORIGINS = {
+    "the-next-game": f"https://{HOST_B}",
+    "the-framework": "https://app.event.example.com",
+    "another-site": "https://evil.test",
+    "a-host-beginning-with-this-one": f"https://{HOST_A}.evil.test",
+    "another-port": f"https://{HOST_A}:8443",
+    "without-tls": f"http://{HOST_A}",
+    "no-origin-to-name": "null",
+    "empty": "",
+}
+
+
+@pytest.mark.parametrize("case", list(FOREIGN_ORIGINS))
+def test_a_websocket_handshake_from_another_origin_gets_the_one_denial(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    sent = _handshake(FOREIGN_ORIGINS[case])
+    _assert_the_one_denial(raw_client, db_session, world, caplog, sent)
+
+
+@pytest.mark.parametrize(
+    ("host", "origin"),
+    [
+        (HOST_A, f"https://{HOST_A}"),
+        (f"{HOST_A}:443", f"https://{HOST_A}"),
+        (HOST_A.upper(), f"https://{HOST_A}"),
+        (f"{HOST_A}.", f"https://{HOST_A}."),
+        (f"{HOST_A}:8443", f"https://{HOST_A}:8443"),
+        (HOST_A, None),
+    ],
+    ids=["plain", "default-port", "uppercase", "trailing-dot", "the-edge-on-a-port", "a-script"],
+)
+def test_a_websocket_handshake_of_the_games_own_origin_is_admitted(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    host: str,
+    origin: str | None,
+) -> None:
+    cookie = _session(_token(db_session, world.player_a))
+
+    answer = _ask(raw_client, cookie, host, extra=_handshake(origin))
+
+    assert answer.status_code == 200
+    assert answer.headers["X-Team-Id"] == str(world.team_a.id)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_the_origin_is_judged_on_a_websocket_handshake_alone(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    method: str,
+) -> None:
+    # Elsewhere the ruled rule stands as it is: Sec-Fetch-Site decides, and without it the
+    # request passes.
+    cookie = _session(_token(db_session, world.player_a))
+    sent = {"X-Forwarded-Method": method, "Origin": f"https://{HOST_B}"}
+
+    answer = _ask(raw_client, cookie, HOST_A, extra=sent)
+
+    assert answer.status_code == 200
+
+
+LEFT_ALONE = {
+    # A safe method from elsewhere: a link, an image, a preflight.
+    **{
+        f"{method}-cross": _as_sent(method, "same-site", "no-cors")
+        for method in ("GET", "HEAD", "OPTIONS")
+    },
+    # The game's own page, and the address bar.
+    "post-same-origin": _as_sent("POST", "same-origin", "cors"),
+    "post-none": _as_sent("POST", "none", "navigate"),
+    "websocket-same-origin": _as_sent("GET", "same-origin", "websocket"),
+    # No header: an older browser or a script, which forges for nobody's page.
+    "post-without-the-header": _as_sent("POST", None),
+    "websocket-without-the-header": _as_sent("GET", None, "websocket"),
+}
+
+
+@pytest.mark.parametrize("case", list(LEFT_ALONE))
+def test_a_request_no_other_page_forges_is_admitted(
+    raw_client: TestClient,
+    db_session: Session,
+    world: World,
+    configured: list[Settings],
+    case: str,
+) -> None:
+    cookie = _session(_token(db_session, world.player_a))
+
+    answer = _ask(raw_client, cookie, HOST_A, extra=LEFT_ALONE[case])
+
+    assert answer.status_code == 200
+    assert answer.headers["X-Team-Id"] == str(world.team_a.id)
+
+
 def test_the_running_run_is_the_negative_case_of_the_pause_gate(
     raw_client: TestClient, db_session: Session, world: World, configured: list[Settings]
 ) -> None:

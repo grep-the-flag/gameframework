@@ -39,7 +39,10 @@ from gameframework.services.sessions import (
 
 from ..stack.compose_cli import REQUIRED
 from .harness import (
+    CLEARED,
     DECODE_ERROR,
+    FRAMED,
+    LEFT_OPEN,
     PYTHON_IMAGE,
     STREAMING_WEB,
     Player,
@@ -881,3 +884,155 @@ def test_the_edge_overwrites_a_client_sent_x_forwarded_for(
         for name, answer in zip(sent, answers, strict=True)
     }
     assert seen == dict.fromkeys(sent, [own])
+
+
+# --- 11. the callback route is not an edge route (M3 Task 20, item (d)) ------------------------
+
+# The spellings of the plugin's own suite (deploy/traefik-plugin/, callbackSpellings), here through
+# the whole edge.
+CALLBACK_SPELLINGS = [
+    "/api/v1/callback/solved",
+    "/api/v1/callback/solved/",
+    "/api/v1/callback/solved?probe=1",
+    "/API/V1/CALLBACK/SOLVED",
+    "/Api/v1/Callback/Solved",
+    "/api/v1/callback/%73olved",
+    "/api/v1/callback%2fsolved",
+    "/api/v1/callback%2Fsolved",
+    "/%61pi/v1/callback/solved",
+    "/api/v1/callback/%2573olved",
+    "/%252561pi/v1/callback/solved",
+    "//api/v1//callback/solved",
+    "/api/./v1/callback/solved",
+    "/api/v1/x/../callback/solved",
+    "/api/v1/%2e%2e/v1/callback/solved",
+    "/api/v1/callback/solved/.",
+    "/api/v1/callback/solved/x/..",
+    "/api/v1/callback/solved/../x",
+    "/api/v1\\callback\\solved",
+    "/api/v1/callback%5csolved",
+    "/api/v1%5Ccallback%5Csolved",
+    "/api/v1/callback%255csolved",
+]
+# The one whose dot segments the proxy resolves before the plugin sees it: by then it is
+# /api/v1/callback/x, which no route serves, and the API says so.
+RESOLVED_ELSEWHERE = "/api/v1/callback/solved/../x"
+
+
+def test_the_callback_route_is_refused_at_the_edge_in_every_spelling(
+    player: Player, seeded: dict[str, Any]
+) -> None:
+    # A game reaches the route through the callback ingress alone, which forwards to the API
+    # directly. A bare 404 with no body is the plugin's: the API answers a token it refuses with
+    # Problem Details.
+    sent = [
+        request(
+            FRAMEWORK_HOST,
+            path,
+            method="POST",
+            headers=[("Content-Type", "application/json")],
+            data=json.dumps({"token": "not-a-token"}),
+        )
+        for path in CALLBACK_SPELLINGS
+    ]
+
+    answers = player.send(sent)
+
+    observed = {
+        path: (answer["status"], body(answer))
+        for path, answer in zip(CALLBACK_SPELLINGS, answers, strict=True)
+    }
+    status, problem = observed.pop(RESOLVED_ELSEWHERE)
+    assert (status, problem_code({"body": problem.decode()})) == (404, "route_not_found")
+    assert observed == dict.fromkeys(observed, (404, b""))
+
+
+# --- 12. no page frames the framework's (M3 Task 20, E-a-1) -----------------------------------
+
+
+def test_the_framework_answers_refuse_framing(player: Player, seeded: dict[str, Any]) -> None:
+    answers = player.send([request(FRAMEWORK_HOST, "/"), request(FRAMEWORK_HOST, "/api/v1/health")])
+
+    for answer in answers:
+        assert answer["status"] == 200, answer
+        policy = values(answer["headers"], "Content-Security-Policy")
+        assert policy == ["frame-ancestors 'none'"], answer["headers"]
+        assert values(answer["headers"], "X-Frame-Options") == ["DENY"], answer["headers"]
+
+
+def browser_of(player: Player, seeded: dict[str, Any], label: str) -> dict[str, Any]:
+    """The configuration every browser scenario takes: where the hosts are and who logs in."""
+    return {
+        "proxy": player.proxy_address,
+        "framework": FRAMEWORK_HOST,
+        "game": seeded["hosts"]["ahab"],
+        "username": seeded["players"][label]["username"],
+        "password": seeded["password"],
+    }
+
+
+def game_log(deployed: dict[str, dict[str, Any]], game: str) -> str:
+    """What the game's main container wrote: one line for each request that reached it."""
+    [main] = [c["handle"] for c in deployed[game]["containers"] if c["role"] == "main"]
+    written = docker("logs", main)
+    return written.stdout + written.stderr
+
+
+def test_a_games_page_cannot_frame_the_framework(player: Player, seeded: dict[str, Any]) -> None:
+    record = browse(player.network, browser_of(player, seeded, "a"), FRAMED)
+
+    assert record["login"]["status"] == 200, record["login"]
+    assert record["loaded"] is True, record
+    [frame] = record["frames"]
+    assert frame["unreachable"] == f"https://{FRAMEWORK_HOST}/", record
+
+
+# --- 13. a game cannot clear the player's cookies (M3 Task 20, E-b-1) --------------------------
+
+
+def test_a_games_clear_site_data_logs_nobody_out(
+    player: Player, seeded: dict[str, Any], deployed: dict[str, dict[str, Any]]
+) -> None:
+    record = browse(player.network, browser_of(player, seeded, "a"), CLEARED)
+
+    assert record["login"]["status"] == 200, record["login"]
+    # The control: the game's page was asked for and answered.
+    assert "GET /clear-site-data" in game_log(deployed, "ahab")
+    assert {c["name"] for c in record["jar_before"]} == {SESSION_COOKIE_NAME, BINDING_COOKIE_NAME}
+    assert record["jar_after"] == record["jar_before"]
+    assert record["session_after"]["status"] == 200, record["session_after"]
+
+
+# --- 14. a page of one game does not act in the next (M3 Task 20, item (l)) --------------------
+
+
+def test_a_page_left_open_cannot_post_to_the_teams_next_game(
+    player: Player, seeded: dict[str, Any], deployed: dict[str, dict[str, Any]]
+) -> None:
+    record = browse(
+        player.network,
+        browser_of(player, seeded, "f")
+        | {
+            "first_host": seeded["hosts"]["ahab"],
+            "second_host": seeded["hosts"]["moby"],
+            "first": seeded["challenges"]["ahab"],
+            "second": seeded["challenges"]["moby"],
+            "flag": seeded["flag"],
+        },
+        LEFT_OPEN,
+    )
+
+    # The team moved on: the first solved through its flag route, the second started and active.
+    assert record["login"]["status"] == 200, record["login"]
+    assert record["flag"]["status"] == 200, record["flag"]
+    assert record["start"]["status"] == 200, record["start"]
+    assert record["second_state"] == "active", record
+    # The control: the second game's own page posts and opens a socket, and both arrive.
+    assert record["own_post"]["status"] == 200, record["own_post"]
+    assert record["own_socket"] == "open", record
+    log = game_log(deployed, "moby")
+    assert "POST /posted?by=own" in log and "GET /ws?by=own" in log, log
+    # The page left open sent both, and the second game records neither.
+    assert record["left_post"] == "sent", record
+    assert "by=left-open" not in log, log
+    assert record["left_socket"] == "refused", record

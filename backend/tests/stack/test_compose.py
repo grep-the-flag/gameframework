@@ -431,6 +431,14 @@ def test_one_instance_network_pool_reaches_the_backend_and_the_agent(pool: str |
     assert environment(stack, "agent")["GF_AGENT_INSTANCE_NETWORK_POOL"] == expected
 
 
+@pytest.mark.parametrize("cap", [None, "64"])
+def test_the_tcp_connection_cap_reaches_the_backend(cap: str | None) -> None:
+    # M3 Task 20, item (i): the API renders the cap into every TCP router; its default when unset.
+    stack = config() if cap is None else config(GF_TCP_CONNECTIONS_PER_SOURCE=cap)
+    for name in ("backend", "worker", "migrate"):
+        assert environment(stack, name)["GF_TCP_CONNECTIONS_PER_SOURCE"] == (cap or "16"), name
+
+
 def test_the_default_pool_holds_neither_the_control_plane_nor_the_edge(
     stack: dict[str, Any],
 ) -> None:

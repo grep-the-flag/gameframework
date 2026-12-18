@@ -23,6 +23,8 @@ request in place of any the client sent — only when all of these hold, in this
   make Traefik copy through is read. Traefik sets exactly one value, copied as the client spelled
   it, and routes on its canonical form; `canonical_host` compares that form, so forward-auth
   authorizes exactly the host Traefik routed.
+- the request is not one another page made the browser send that could change something
+  (`_sent_by_another_page`; M3 Task 20, item (l)).
 
 Every other outcome is one answer (Daniel's ruling, Task 8 Step 2): `403`, Problem Details code
 `forward_auth_denied`, one constant detail sentence, no `Set-Cookie`, no `WWW-Authenticate`. Rule 8
@@ -72,6 +74,37 @@ router = APIRouter()
 FORWARD_AUTH_PATH = "/internal/forward-auth"
 DENIAL_CODE = "forward_auth_denied"
 DENIAL_DETAIL = "This request is not authorized."
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# The page itself, and no page at all: the address bar, a bookmark.
+_FROM_ITSELF = frozenset({"same-origin", "none"})
+
+
+def _sent_by_another_page(request: Request, host: str) -> bool:
+    """M3 Task 20, item (l): whether another page made the browser send this to `host`, in a way
+    that can change something. The games of one event are one site, so `SameSite` does not stop a
+    page of one, left open after its team moved on, from acting in the next. What can change
+    something is every method but the three that may not, and a WebSocket handshake, which is a
+    `GET`. No page can set the headers read here.
+
+    A handshake is told by the protocol's own `Sec-WebSocket-Version`, which Traefik passes on
+    where it takes `Upgrade` off, and judged by `Origin`: Chromium sends no fetch metadata with it
+    (measured), and every browser sends the origin. Any other request says where it comes from in
+    `Sec-Fetch-Site`. Without the header that would say it — an older browser, a script — nobody
+    forges for a page. The method is the one Traefik writes, over whatever the client sent; without
+    it the method is taken for one that changes."""
+    origin = request.headers.get("origin")
+    if "sec-websocket-version" in request.headers and origin is not None:
+        # The origin of a page at this host, as a browser writes it: the edge serves a game over
+        # TLS alone, and the default port is left out.
+        if origin != f"https://{host.strip().lower().removesuffix(':443')}":
+            return True
+    site = request.headers.get("sec-fetch-site")
+    if site is None or site in _FROM_ITSELF:
+        return False
+    return (
+        request.headers.get("x-forwarded-method") not in _SAFE_METHODS
+        or request.headers.get("sec-fetch-mode") == "websocket"
+    )
 
 
 def canonical_host(value: str) -> str:
@@ -147,6 +180,10 @@ def _authorize(request: Request, db: DbSession, settings: Settings) -> tuple[uui
     ).first()
     if instance is None:
         return "host_not_authorized"
+    # Last, so that only a request otherwise admitted is judged by where it comes from, and every
+    # check above keeps its own effect and its own logged reason.
+    if _sent_by_another_page(request, forwarded[0]):
+        return "cross_site_request"
     return team_id, user
 
 

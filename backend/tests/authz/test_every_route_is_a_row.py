@@ -5,10 +5,11 @@ makes it complete against the routes that exist, so a route added without a row,
 reason for having none, fails here."""
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
+from fastapi import FastAPI
 from starlette.routing import compile_path
 
 from gameframework.main import app
@@ -39,9 +40,36 @@ def _mounted(routes: list[Any], prefix: str = "") -> Iterator[tuple[str, str]]:
             yield "WEBSOCKET", prefix + route.path
             continue
         # A Starlette `Route` without a method list (api/proxy.py `Unserved`) matches every method.
-        methods = getattr(route, "methods", None) or {"ANY"}
-        for method in sorted(set(methods) - {"HEAD", "OPTIONS"}):
+        methods = set(getattr(route, "methods", None) or {"ANY"})
+        # The one `HEAD` that is no route of its own: the one a plain Starlette `Route` derives
+        # from its `GET`. A `HEAD` or an `OPTIONS` that anything else declares is one (CODE-014).
+        if type(route).__name__ == "Route" and "GET" in methods:
+            methods.discard("HEAD")
+        for method in sorted(methods):
             yield method, prefix + route.path
+
+
+def _outside(
+    mounted: list[tuple[str, str]],
+    rows: list[tuple[str, str]],
+    exclusions: Iterable[tuple[str, str]],
+) -> list[str]:
+    """What the application mounts that is neither a row nor a named exclusion."""
+    outside = []
+    served = [(method, path) for method, path in mounted if (method, path) not in exclusions]
+    for method, path in served:
+        regex = compile_path(path)[0]
+        if not any(m == method and regex.match(built) for m, built in rows):
+            outside.append(f"{method} {path}")
+    # A row covers the route its example matches. An example that two routes match covers neither
+    # for certain: one of them is covered by a row that is not its own (CODE-014).
+    for method, built in rows:
+        matching = [p for m, p in served if m == method and compile_path(p)[0].match(built)]
+        if len(matching) > 1:
+            outside.append(
+                f"{method} {built} is matched by {len(matching)} routes: {', '.join(matching)}"
+            )
+    return outside
 
 
 def test_every_mounted_route_is_a_row_of_2_17_or_a_named_exclusion() -> None:
@@ -51,16 +79,54 @@ def test_every_mounted_route_is_a_row_of_2_17_or_a_named_exclusion() -> None:
     # The control: the walk reaches the routers the application includes.
     assert set(NAMED_EXCLUSIONS) <= set(mounted)
 
-    outside = []
-    for method, path in mounted:
-        if (method, path) in NAMED_EXCLUSIONS:
-            continue
-        regex = compile_path(path)[0]
-        if any(m == method and regex.match(built) for m, built in rows):
-            continue
-        outside.append(f"{method} {path}")
+    outside = _outside(mounted, rows, NAMED_EXCLUSIONS)
 
     assert outside == [], "\n".join(["outside §2.17 and its exclusions:", *outside])
+
+
+def _plain(request: object) -> None: ...
+
+
+def test_an_explicit_head_or_options_route_is_walked_and_a_derived_head_is_not() -> None:
+    """CODE-014: the walk once dropped every `HEAD` and `OPTIONS`, so a route declared for either,
+    which answers on its own and which no row names, passed. What a plain Starlette route derives
+    from its `GET` is not a route of its own, and is not walked: it is the control."""
+    application = FastAPI()
+    application.add_api_route("/read", _plain, methods=["GET"])
+    application.add_api_route("/probe", _plain, methods=["HEAD"])
+    application.add_api_route("/ask", _plain, methods=["OPTIONS"])
+    application.add_route("/plain", _plain, methods=["GET"])  # type: ignore[arg-type]
+
+    walked = set(_mounted(application.routes))
+
+    assert {("GET", "/read"), ("HEAD", "/probe"), ("OPTIONS", "/ask"), ("GET", "/plain")} <= walked
+    assert ("HEAD", "/plain") not in walked
+
+
+EXAMPLE = f"/api/v1/users/{uuid.UUID(int=4)}"
+
+
+def test_two_templates_that_one_example_matches_are_reported_as_overlapping() -> None:
+    """CODE-014: a row covers a route when its example path matches the route's template, so a
+    second template that the same example matches was covered by a row that is not its own, and
+    the shadowed route went unseen."""
+    rows = [("GET", EXAMPLE)]
+    mounted = [("GET", "/api/v1/users/{name}"), ("GET", "/api/v1/users/{user_id}")]
+
+    outside = _outside(mounted, rows, {})
+
+    assert len(outside) == 1, outside
+    assert "is matched by 2 routes" in outside[0], outside
+
+
+def test_one_template_per_example_and_an_excluded_catch_all_are_not_overlapping() -> None:
+    """The controls of the report above: the row's own route is no overlap, and neither is a
+    catch-all that is a named exclusion, which every example under it matches by design."""
+    rows = [("GET", EXAMPLE)]
+    catch_all = ("GET", "/api/v1/{rest:path}")
+
+    assert _outside([("GET", "/api/v1/users/{user_id}")], rows, {}) == []
+    assert _outside([("GET", "/api/v1/users/{user_id}"), catch_all], rows, {catch_all}) == []
 
 
 def test_every_named_exclusion_names_a_suite_that_exists() -> None:

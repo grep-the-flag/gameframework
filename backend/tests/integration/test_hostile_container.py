@@ -703,9 +703,15 @@ def test_a_connection_is_told_what_the_game_says_up_to_its_newline() -> None:
     # pieces, as a stream may deliver it: one read would end on the first (CODE-008).
     with socket.create_server(("127.0.0.1", 0)) as listener:
         port = listener.getsockname()[1]
+        # A child that fails before it connects must end the wait, not be waited for (CODE-017): its
+        # own result, asserted below, is what says why.
+        listener.settimeout(30)
 
         def game() -> None:
-            connection, _ = listener.accept()
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                return
             with connection:
                 connection.sendall(b'{"container": "abc", ')
                 time.sleep(0.5)

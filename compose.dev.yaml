@@ -43,5 +43,12 @@ services:
     volumes:
       - ./frontend/src:/app/src:ro
 
+  # No disk bound: a development daemon enforces no storage quota (Docker Desktop's store takes the
+  # option and writes past it), and with a bound configured every preflight fails (M3 Task 20,
+  # item (h)). The preflight names the bound switched off instead.
+  agent:
+    environment:
+      GF_AGENT_CONTAINER_DISK_LIMIT: ""
+
 networks:
   dev-host: {}

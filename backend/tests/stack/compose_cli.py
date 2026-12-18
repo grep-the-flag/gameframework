@@ -39,6 +39,11 @@ REQUIRED = {
     "DOCKER_SOCKET_GID": "991",
 }
 
+# What every stack the tests run with an agent is given beside them (M3 Task 20, item (h)): the
+# disk bound switched off. No daemon these stacks run on enforces a storage quota, and with a
+# bound configured every preflight would fail; the agent's own tests of the bound set it themselves.
+NO_DISK_BOUND = {"GF_AGENT_CONTAINER_DISK_LIMIT": ""}
+
 
 def compose(
     *args: str,

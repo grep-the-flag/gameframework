@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from .compose_cli import COMPOSE_FILE, REQUIRED, compose, free_subnets, socket_gid
+from .compose_cli import COMPOSE_FILE, NO_DISK_BOUND, REQUIRED, compose, free_subnets, socket_gid
 
 # Live against the daemon: run by CI's integration job, never by backend-test.
 pytestmark = pytest.mark.integration
@@ -145,7 +145,7 @@ networks:
     name: {project}-probe
 """
     )
-    env = {**REQUIRED, "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE)}
+    env = {**REQUIRED, **NO_DISK_BOUND, "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE)}
     files = (COMPOSE_FILE, override)
     try:
         compose(

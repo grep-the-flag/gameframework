@@ -1290,6 +1290,14 @@ class DockerDriver:
                 pids_limit=spec.resources.pids,
                 restart_policy={"Name": "no"},
                 log_config=GAME_LOG,
+                # The disk bound (M3 Task 20, item (h)), only where the start probe saw a quota
+                # enforced: a daemon that refuses the option still deploys, and one that takes it
+                # without effect is never trusted with it.
+                storage_opt=(
+                    {"size": str(self.container_disk_limit)}
+                    if self.container_disk_limit is not None and self.disk_limit_enforced
+                    else None
+                ),
             ),
             networking_config=api.create_networking_config(endpoints),
         )

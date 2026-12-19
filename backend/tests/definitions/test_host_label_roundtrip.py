@@ -36,7 +36,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gameframework.config import get_settings
-from gameframework.db.models.authoring import Challenge
+from gameframework.db.models.authoring import Challenge, EventDefinition
 from gameframework.db.models.identity import Role
 from gameframework.db.models.runs import EventRun
 from gameframework.db.models.runtime import MinigameInstance
@@ -235,6 +235,36 @@ def test_headless_game_imported_with_no_label_stores_its_id_and_publishes(
     # What is stored does not change with the fix (the column is NOT NULL and
     # unique per definition): the defaulted label is the minigame id.
     assert _stored_label(db_session, imported["id"]) == "headless-ssh"
+
+
+def test_an_explicit_label_against_a_headless_game_is_refused_at_import_and_writes_nothing(
+    client: TestClient, db_session: Session, dropin_dir: Path
+) -> None:
+    """SDK contract §3.4 check 14, the `player_facing` clause, through the
+    core's import route: an explicit `host_label` names a route a headless
+    game does not have, so the import answers `422 definition_invalid` naming
+    the challenge, the minigame and the label, and stores nothing. The control
+    is the same definition, same slug, without the label: it imports, which
+    also shows the refusal left no row holding the slug."""
+    _login_as_admin(client, db_session)
+    _install_from_dropin(client, dropin_dir, minigame_id="headless-ssh", player_facing=False)
+
+    refused = _import(client, minigame_id="headless-ssh", host_label="cabin")
+
+    assert refused.status_code == 422, refused.text
+    body = refused.json()
+    assert body["code"] == "definition_invalid"
+    assert len(body["errors"]) == 1, body["errors"]
+    assert "chal-a" in body["errors"][0]
+    assert "headless-ssh" in body["errors"][0]
+    assert "'cabin'" in body["errors"][0]
+    assert db_session.execute(select(EventDefinition)).scalars().all() == []
+    assert db_session.execute(select(Challenge)).scalars().all() == []
+
+    imported = _imported(client, minigame_id="headless-ssh")
+
+    assert _stored_label(db_session, imported["id"]) == "headless-ssh"
+    assert len(db_session.execute(select(EventDefinition)).scalars().all()) == 1
 
 
 def test_headless_game_dry_run_reports_no_errors(

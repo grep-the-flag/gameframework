@@ -645,7 +645,7 @@ def test_the_tcp_connections_per_source_default_to_16(monkeypatch: pytest.Monkey
     assert settings.tcp_connections_per_source == 16
 
 
-# The largest amount Traefik v3.8.2 decodes for `inFlightConn` (an int64): one more and it
+# The largest amount the pinned Traefik decodes for `inFlightConn` (an int64): one more and it
 # refuses the whole document, `value out of range`, and serves no route at all.
 LARGEST_CAP = 2**63 - 1
 

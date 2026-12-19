@@ -5,12 +5,12 @@
 # builds this stage and runs gofmt, go vet and go test in it, exactly as they run locally.
 # Bumped by hand, never by Dependabot (.github/dependabot.yml ignores golang here): together with
 # Traefik, to the Go release that Traefik is built with (`traefik version` prints it).
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS toolchain
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS toolchain
 
 # The stack's edge proxy (compose.yaml): Traefik with the plugin where its local-plugin loader looks
 # for the module --experimental.localplugins names, under the working directory, /. Only what
 # Traefik interprets is copied.
-FROM traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267 AS proxy
+FROM traefik:v3.8.3@sha256:06107e29a84b949f5c194b49407c5d09370ebc7e43d4fb1ae2b4652231cf7fb7 AS proxy
 # The digest pin freezes the Alpine snapshot, so security fixes published
 # after the pin (openssl, busybox, ...) only arrive via an upgrade here.
 RUN apk upgrade --no-cache

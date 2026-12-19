@@ -46,7 +46,7 @@ from .conftest import AUTH, PROXY_STATIC_PORTS, RUN_ID, ListAuditSink, make_sett
 pytestmark = pytest.mark.integration
 
 TRAEFIK_IMAGE = (
-    "traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17"
+    "traefik:v3.8.3@sha256:06107e29a84b949f5c194b49407c5d09370ebc7e43d4fb1ae2b4652231cf7fb7"
 )
 # Carries busybox's nc and curl; runs as long as it is left alone.
 PROBE_IMAGE = (

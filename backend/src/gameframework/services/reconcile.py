@@ -54,6 +54,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import Session
 
 from gameframework.config import Settings, get_settings
@@ -144,7 +145,7 @@ def _keys_whose_latest_job_is_dead(db: Session, job_type: str) -> set[str]:
     latest = (
         select(Job.business_key, Job.state)
         .where(Job.job_type == job_type)
-        .distinct(Job.business_key)
+        .ext(distinct_on(Job.business_key))
         .order_by(Job.business_key, Job.created_at.desc())
     )
     return {key for key, state in db.execute(latest) if state is JobState.dead}

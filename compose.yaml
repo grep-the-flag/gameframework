@@ -273,6 +273,10 @@ services:
       # The pool every per-instance network it creates is a /28 of (contract §3.3, §11), the
       # backend's variable; it refuses to start while a network it manages lies outside it.
       GF_AGENT_INSTANCE_NETWORK_POOL: *instance-network-pool
+      # What every game container may write, the storage driver's quota (contract §3.4, §11), where
+      # the agent's probe at its start sees the daemon enforce one. `-`, not `:-`: empty switches
+      # the bound off, and the preflight warns of it at every run.
+      GF_AGENT_CONTAINER_DISK_LIMIT: ${GF_AGENT_CONTAINER_DISK_LIMIT-1g}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     # The agent's health route on the one address it listens on, read from its own setting inside

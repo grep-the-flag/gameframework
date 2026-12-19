@@ -9,15 +9,17 @@ import asyncio
 import hashlib
 import io
 import ipaddress
+import json
 import logging
 import math
 import re
+import secrets
 import tarfile
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -26,8 +28,9 @@ from docker import DockerClient
 from docker.errors import APIError, DockerException, NotFound
 from docker.models.containers import Container
 from docker.models.networks import Network
-from docker.types import IPAMConfig, IPAMPool
+from docker.types import IPAMConfig, IPAMPool, LogConfig
 from pydantic import BaseModel
+from requests.exceptions import ChunkedEncodingError, ReadTimeout
 from requests.exceptions import ConnectionError as RuntimeConnectionError
 
 from gfagent.api.errors import ProblemError
@@ -110,6 +113,88 @@ PING_INTERVAL_SECONDS = 0.5
 # What a recreated proxy keeps of each network attachment: what its creator asked for. The
 # addresses and identifiers the runtime assigned are the old container's, and are assigned anew.
 _ENDPOINT_SETTINGS = ("IPAMConfig", "Links", "Aliases", "DriverOpts", "GwPriority")
+
+# Contract §3.4 (M3 Task 20, item (h), PLAN-042): what a game container prints goes to the `local`
+# driver, three files of at most 10 MB each, whatever the daemon's own default is.
+GAME_LOG = LogConfig(type="local", config={"max-size": "10m", "max-file": "3"})
+
+# Contract §3.4 and §11 (M3 Task 20, item (h); ruled Q7, and in PR 5): whether the daemon enforces a
+# storage quota is proven by effect at the agent's start, never read from whether it took the
+# option — Docker Desktop's containerd store takes it and writes past it. A probe container with a
+# quota of its own writes twice as much, so the configured figure is not written at every start.
+PROBE_QUOTA_BYTES = 16 * 1024**2
+PROBE_WRITE_BYTES = 32 * 1024**2
+# Long enough to write the probe's 32 MiB on a slow disk; a probe that has not ended by then proved
+# nothing.
+PROBE_SECONDS = 60
+# Run by the image's own Python, so nothing of it has to be in the image, into the temporary
+# directory, which the image's own user can write. One line of JSON: the bytes written, the name of
+# the error that stopped the write, if one did, and the size the file system under the file reports
+# with the fragment size it counts in. The name, not the number: the agent may run where the
+# numbers differ from the probe's Linux. The size is what tells a quota from a disk that happened
+# to be nearly full: a storage quota is the size of the file system its container sees.
+_DISK_PROBE = f"""
+import errno, json, os, tempfile
+chunk, written, error = bytes(1024 * 1024), 0, None
+fd = os.open(os.path.join(tempfile.gettempdir(), "gf-disk-probe"), os.O_WRONLY | os.O_CREAT, 0o600)
+stat = os.fstatvfs(fd)
+try:
+    while written < {PROBE_WRITE_BYTES}:
+        written += os.write(fd, chunk)
+    os.fsync(fd)
+except OSError as exc:
+    error = errno.errorcode.get(exc.errno, str(exc.errno))
+size = stat.f_blocks * stat.f_frsize
+print(json.dumps({{"written": written, "errno": error, "size": size, "unit": stat.f_frsize}}))
+"""
+
+
+@dataclass(frozen=True)
+class DiskProbe:
+    """What the disk bound's start probe found: whether a quota is enforced, and in words why; and
+    the probe's container, if the daemon would not take it away."""
+
+    enforced: bool
+    reason: str
+    left_behind: str | None = None
+
+
+def disk_probe_verdict(exit_code: int, output: str) -> DiskProbe:
+    """Read the probe's one line (contract §3.4; M3 Task 20, item (h)). A quota is enforced where
+    the write was refused for want of space after more than half of the quota was written and not
+    past it, and the file system under it is the size of the quota, to the fragment it counts in:
+    refused short of that, a full disk speaks and not a quota, and a disk that happened to have
+    room for just that much has a size of its own."""
+    lines = output.strip().splitlines()
+    try:
+        said: dict[str, Any] = json.loads(lines[-1])
+        written, error, size, unit = said["written"], said["errno"], said["size"], said["unit"]
+    except (IndexError, ValueError, KeyError, TypeError):
+        return DiskProbe(False, f"the probe ended with exit code {exit_code} and no reading")
+    counts = (written, size, unit)
+    if exit_code != 0 or not all(isinstance(n, int) for n in counts) or unit < 1:
+        return DiskProbe(False, f"the probe ended with exit code {exit_code}")
+    if (
+        error in ("ENOSPC", "EDQUOT")
+        and PROBE_QUOTA_BYTES // 2 < written <= PROBE_QUOTA_BYTES
+        and abs(size - PROBE_QUOTA_BYTES) <= unit
+    ):
+        return DiskProbe(
+            True,
+            f"a write past a quota of {PROBE_QUOTA_BYTES} bytes was refused with {error} after "
+            f"{written} bytes, on a file system of {size} bytes",
+        )
+    if error is None:
+        return DiskProbe(
+            False,
+            f"the daemon took a quota of {PROBE_QUOTA_BYTES} bytes and the probe wrote {written} "
+            "bytes under it",
+        )
+    return DiskProbe(
+        False,
+        f"under a quota of {PROBE_QUOTA_BYTES} bytes the probe's write stopped with {error} after "
+        f"{written} bytes, on a file system of {size} bytes",
+    )
 
 
 @dataclass(frozen=True)
@@ -380,7 +465,13 @@ class DockerDriver:
         proxy_deadline_seconds: float = 90.0,
         probe_margin_seconds: float = 5.0,
         instance_network_pool: ipaddress.IPv4Network = DEFAULT_INSTANCE_NETWORK_POOL,
+        container_disk_limit: int | None = None,
     ) -> None:
+        # Contract §3.4 and §11 (M3 Task 20, item (h)): the quota every game container gets, in
+        # bytes, None with the bound switched off; and whether a probe saw this daemon enforce a
+        # quota. Until a probe has, none is: the option is never passed unproven.
+        self.container_disk_limit = container_disk_limit
+        self.disk_limit_enforced = False
         # Contract §3.3 and §11 (M3 Task 20, item (n)): the pool every per-instance network is a
         # /28 of. One lock over choosing a free one and creating the network, so that two deploys
         # of this agent never choose the same.
@@ -459,6 +550,74 @@ class DockerDriver:
             with self._guard:
                 self._busy.discard(instance_id)
 
+    def probe_disk_bound(self, image: str) -> DiskProbe:
+        """Contract §3.4 (M3 Task 20, item (h)): whether this daemon enforces a storage quota,
+        seen by effect. A container from `image` — at the agent's start, the agent's own — with no
+        network and a quota of its own writes past the quota, and is removed whatever came of it.
+        What it found is kept, and decides whether a game container is given the bound. A daemon
+        that cannot be reached raises, as for every command."""
+        client = self._docker()
+        api: Any = client.api
+        try:
+            created = api.create_container(
+                image=image,
+                name=f"gf-disk-probe-{secrets.token_hex(6)}",
+                entrypoint=["python", "-c", _DISK_PROBE],
+                labels={"gf.probe": "disk"},
+                host_config=api.create_host_config(
+                    network_mode="none",
+                    cap_drop=["ALL"],
+                    security_opt=["no-new-privileges"],
+                    storage_opt={"size": str(PROBE_QUOTA_BYTES)},
+                ),
+            )
+        except APIError as error:
+            probe = DiskProbe(
+                False, f"the daemon refused a container with a quota: {error.explanation or error}"
+            )
+        else:
+            try:
+                api.start(created["Id"])
+                ended = api.wait(created["Id"], timeout=PROBE_SECONDS)
+                output = api.logs(created["Id"], stdout=True, stderr=False)
+                probe = disk_probe_verdict(
+                    int(ended["StatusCode"]), output.decode(errors="replace")
+                )
+            except (
+                APIError,
+                ReadTimeout,
+                ChunkedEncodingError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as error:
+                # An answer the SDK could not take for one (a body that is not JSON, a connection
+                # cut in a chunk, no `StatusCode`) is as little of a finding as a refusal is.
+                probe = DiskProbe(
+                    False, f"the probe did not run to its end: {type(error).__name__}: {error}"
+                )
+            finally:
+                left_behind = self._remove_probe(api, created["Id"])
+            probe = replace(probe, left_behind=left_behind)
+        self.disk_limit_enforced = probe.enforced
+        return probe
+
+    @staticmethod
+    def _remove_probe(api: Any, container_id: str) -> str | None:
+        """The probe's container taken away, whatever came of the probe. A daemon that refuses
+        leaves it, and what is left is named for whoever reads the agent's start; one that finds
+        nothing to remove left nothing."""
+        try:
+            api.remove_container(container_id, force=True, v=True)
+        except NotFound:
+            return None
+        except APIError as error:
+            return (
+                f"probe container {container_id} could not be removed: "
+                f"{error.explanation or error}; remove it by hand"
+            )
+        return None
+
     def _deploy(self, request: DeployInstanceRequest) -> DeployInstanceResponse:
         client = self._docker()
         with self._exclusive(request.instance_id):
@@ -473,9 +632,12 @@ class DockerDriver:
         held_networks: list[Network] = client.networks.list(  # pyright: ignore[reportUnknownMemberType]
             filters=label
         )
+        if any(_has_started(container) for container in held_containers):
+            return self._repeat(client, request, held_containers, held_networks)
+        # From here a deploy creates a container: not where a bound is set and the start probe did
+        # not see it enforced (M3 Task 20, CODE-034), however the agent came to be where it is.
+        self._require_the_bound_enforced()
         if held_containers or held_networks:
-            if any(_has_started(container) for container in held_containers):
-                return self._repeat(client, request, held_containers, held_networks)
             # Leftovers, and no container among them ever started: an unfinished deploy with
             # nothing of value in it. Removed, and the deploy goes on as if they were never there.
             self._roll_back(client, request.instance_id)
@@ -483,7 +645,7 @@ class DockerDriver:
         if request.companion is not None:
             specs["companion"] = request.companion
         # §5.1 step 2, before anything exists: an image the daemon does not hold is refused, and
-        # never pulled (`containers.create` would pull it).
+        # never pulled (`containers.create` would pull it), and so is one that declares a volume.
         for spec in specs.values():
             self._require_image(client, spec.image)
         # Step 3 onward: from the first object on, a failure takes back everything the deploy made
@@ -823,7 +985,13 @@ class DockerDriver:
             {
                 "contract_version": 1,
                 "observed_at": datetime.now(UTC),
-                "runtime": {"driver": "compose", "security_options": info["SecurityOptions"]},
+                "runtime": {
+                    "driver": "compose",
+                    "security_options": info["SecurityOptions"],
+                    "container_disk_limit": None
+                    if self.container_disk_limit is None
+                    else {"bytes": self.container_disk_limit, "enforced": self.disk_limit_enforced},
+                },
                 "instances": instances,
                 "images": images,
                 "services": {
@@ -1049,14 +1217,35 @@ class DockerDriver:
             }
         )
 
+    def _require_the_bound_enforced(self) -> None:
+        """Contract §5.1 (M3 Task 20, CODE-034): the bound is set by the installation and its
+        preflight passed on the probe's earlier finding, and an agent restarted since may have
+        found otherwise. Refused, permanently, before anything is created."""
+        if self.container_disk_limit is not None and not self.disk_limit_enforced:
+            raise ProblemError(
+                422,
+                "disk_bound_not_enforced",
+                f"GF_AGENT_CONTAINER_DISK_LIMIT is set ({self.container_disk_limit} bytes) and "
+                "the agent's probe at its start did not see a quota enforced; no game container "
+                "is created",
+            )
+
     @staticmethod
     def _require_image(client: DockerClient, reference: str) -> None:
         try:
-            client.images.get(reference)
+            image = client.images.get(reference)
         except NotFound:
             raise ProblemError(
                 422, "image_not_present", f"the daemon holds no image {reference}"
             ) from None
+        # Contract §3.4 (M3 Task 20, S6): the daemon gives a volume the image declares a place of
+        # its own, outside the container's writable layer and so outside the disk bound. Such an
+        # image is refused, as one that is not present is.
+        config: dict[str, Any] = image.attrs.get("Config") or {}
+        if config.get("Volumes"):
+            raise ProblemError(
+                422, "image_declares_volume", f"the image {reference} declares a volume"
+            )
 
     @staticmethod
     def _labels(request: DeployInstanceRequest) -> dict[str, str]:
@@ -1160,8 +1349,19 @@ class DockerDriver:
                 dns_search=[NO_SEARCH_DOMAIN],
                 nano_cpus=_nano_cpus(spec.resources.cpu),
                 mem_limit=_memory_bytes(spec.resources.memory),
+                # No swap beyond the memory limit (M3 Task 20, R-a-1): left unset, a container may
+                # swap as much again as its memory.
+                memswap_limit=_memory_bytes(spec.resources.memory),
                 pids_limit=spec.resources.pids,
                 restart_policy={"Name": "no"},
+                log_config=GAME_LOG,
+                # The disk bound (M3 Task 20, item (h)): where one is set, the deploy was let
+                # through only because the start probe saw a quota enforced.
+                storage_opt=(
+                    {"size": str(self.container_disk_limit)}
+                    if self.container_disk_limit is not None
+                    else None
+                ),
             ),
             networking_config=api.create_networking_config(endpoints),
         )

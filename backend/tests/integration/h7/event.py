@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from gameframework.services.preflight import NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
+from gameframework.services.preflight import NO_DISK_BOUND, NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
 
 from ..harness import Stack
 from .board import requests, solve
@@ -86,8 +86,10 @@ class Staff:
     def start(self, run: str) -> None:
         checked = self.admin.api("POST", f"/runs/{run}/preflight")
         assert (checked["passed"], checked["errors"]) == (True, []), checked
-        # What the daemon beneath lacks is the machine's business and fails nothing.
-        assert set(checked["warnings"]) <= {NO_USER_NAMESPACE, NO_MANDATORY_ACCESS}, checked
+        # What the daemon beneath lacks is the machine's business and fails nothing, and the test
+        # harness switches the disk bound off (M3 Task 20, item (h)).
+        known = {NO_USER_NAMESPACE, NO_MANDATORY_ACCESS, NO_DISK_BOUND}
+        assert set(checked["warnings"]) <= known, checked
         self.admin.api("POST", f"/runs/{run}/transition", json={"action": "start"})
 
         def running() -> bool:

@@ -24,6 +24,7 @@ from gameframework.services.orchestrator import AgentError
 from gameframework.services.orchestrator_models import (
     ApplyProxyEntrypointsRequest,
     ApplyProxyEntrypointsResponse,
+    ContainerDiskLimit,
     ContainerState,
     DeployedContainer,
     DeployInstanceRequest,
@@ -55,6 +56,8 @@ from gameframework.services.orchestrator_models import (
 WORKER = "gf-worker"
 CALLBACK_INGRESS = "gf-callback-ingress"
 PROXY = "gf-proxy"
+# The composition's disk bound, which an enforcing daemon's probe saw enforced (M3 Task 20, (h)).
+ENFORCED_DISK_LIMIT = ContainerDiskLimit(bytes=1024**3, enforced=True)
 
 
 def _hex(instance_id: str) -> str:
@@ -101,8 +104,13 @@ class FakeAgent:
         self._scripted_states: dict[tuple[str, Role], tuple[ContainerState, int | None]] = {}
         self._proxy_report: tuple[bool, list[int] | None] = (True, None)
         self._hook: Callable[[str], None] | None = None
-        # As Docker reports an ordinary daemon (contract §6).
-        self._runtime = Runtime(driver="compose", security_options=["name=seccomp,profile=builtin"])
+        # As Docker reports an ordinary daemon (contract §6), under an agent with the composition's
+        # disk bound whose probe saw it enforced (M3 Task 20, item (h)).
+        self._runtime = Runtime(
+            driver="compose",
+            security_options=["name=seccomp,profile=builtin"],
+            container_disk_limit=ENFORCED_DISK_LIMIT,
+        )
         self._ingress: tuple[ContainerState, Health] = ("running", "healthy")
 
     # ------------------------------------------------------------------ scripting
@@ -140,9 +148,17 @@ class FakeAgent:
         self._ingress = (state, health)
 
     def script_runtime(
-        self, *, driver: Literal["compose", "swarm"], security_options: list[str]
+        self,
+        *,
+        driver: Literal["compose", "swarm"],
+        security_options: list[str],
+        container_disk_limit: ContainerDiskLimit | None = ENFORCED_DISK_LIMIT,
     ) -> None:
-        self._runtime = Runtime(driver=driver, security_options=security_options)
+        self._runtime = Runtime(
+            driver=driver,
+            security_options=security_options,
+            container_disk_limit=container_disk_limit,
+        )
 
     def script_container_state(
         self, instance_id: str, role: Role, state: ContainerState, *, exit_code: int | None = None

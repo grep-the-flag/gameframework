@@ -73,6 +73,14 @@ INVALID = [
     ("query_observed_state", "observed_at", "yesterday"),
     ("query_observed_state", "runtime.driver", "kubernetes"),
     ("query_observed_state", "runtime.security_options", ...),
+    ("query_observed_state", "runtime.container_disk_limit", ...),
+    ("query_observed_state", "runtime.container_disk_limit", "1g"),
+    ("query_observed_state", "runtime.container_disk_limit.bytes", 0),
+    ("query_observed_state", "runtime.container_disk_limit.bytes", "1073741824"),
+    ("query_observed_state", "runtime.container_disk_limit.bytes", ...),
+    ("query_observed_state", "runtime.container_disk_limit.enforced", "yes"),
+    ("query_observed_state", "runtime.container_disk_limit.enforced", ...),
+    ("query_observed_state", "runtime.container_disk_limit.extra", 1),
     ("query_observed_state", "instances.0.containers.0.state", "stopping"),
     ("query_observed_state", "instances.0.containers.0.health", "ok"),
     ("query_observed_state", "instances.0.containers.0.role", "sidecar"),
@@ -114,6 +122,14 @@ def test_a_container_that_does_not_exist_is_reported_missing_with_nulls() -> Non
         None,
         None,
     )
+
+
+def test_a_disk_bound_switched_off_is_reported_as_null() -> None:
+    # Contract §6 (M3 Task 20, item (h)): no bound is a null, which the preflight warns of; a
+    # bound is its size and whether the agent's start probe saw it enforced.
+    body = _with("query_observed_state", "runtime.container_disk_limit", None)
+    model = COMMANDS["query_observed_state"].response_model.model_validate(body)
+    assert model.model_dump(mode="json")["runtime"]["container_disk_limit"] is None
 
 
 def test_the_callback_ingress_has_no_entrypoint_field_at_all() -> None:

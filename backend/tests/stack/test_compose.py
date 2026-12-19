@@ -439,6 +439,23 @@ def test_the_tcp_connection_cap_reaches_the_backend(cap: str | None) -> None:
         assert environment(stack, name)["GF_TCP_CONNECTIONS_PER_SOURCE"] == (cap or "16"), name
 
 
+@pytest.mark.parametrize(("value", "expected"), [(None, "1g"), ("", ""), ("512m", "512m")])
+def test_the_disk_bound_reaches_the_agent_and_an_empty_value_stays_empty(
+    value: str | None, expected: str
+) -> None:
+    # M3 Task 20, item (h), ruled Q7: the composition's default is 1g, and an empty value switches
+    # the bound off, so the composition keeps it empty rather than filling in the default.
+    stack = config() if value is None else config(GF_AGENT_CONTAINER_DISK_LIMIT=value)
+    assert environment(stack, "agent")["GF_AGENT_CONTAINER_DISK_LIMIT"] == expected
+
+
+def test_the_development_overlay_switches_the_disk_bound_off() -> None:
+    # M3 Task 20, item (h): a development daemon enforces no quota (Docker Desktop's store takes the
+    # option and writes past it), and with a bound configured every preflight would fail.
+    developer = config(files=BOTH_FILES, GF_AGENT_CONTAINER_DISK_LIMIT="1g")
+    assert environment(developer, "agent")["GF_AGENT_CONTAINER_DISK_LIMIT"] == ""
+
+
 def test_the_default_pool_holds_neither_the_control_plane_nor_the_edge(
     stack: dict[str, Any],
 ) -> None:

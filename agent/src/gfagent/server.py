@@ -1,12 +1,14 @@
+import socket
 import sys
 
 import docker
 import uvicorn
-from docker.errors import APIError, DockerException
+from docker.errors import APIError, DockerException, NotFound
 from pydantic import ValidationError
 from requests.exceptions import ConnectionError as RuntimeConnectionError
 from requests.exceptions import ReadTimeout
 
+from gfagent.api.errors import ProblemError
 from gfagent.config import Settings
 from gfagent.driver_docker import DockerDriver, Peers, ProxySettings, networks_outside_the_pool
 from gfagent.main import create_app
@@ -52,6 +54,57 @@ def _refuse_networks_outside_the_pool(settings: Settings) -> None:
         raise SystemExit(1)
 
 
+def _probe_the_disk_bound(driver: DockerDriver) -> None:
+    """M3 Task 20, item (h), ruled in PR 5: before it listens, the agent proves by effect whether
+    its daemon enforces a storage quota, with the image of its own container, found by its
+    hostname. Whatever keeps the probe from an answer — no daemon, no container of its own, a
+    daemon that refuses the option — leaves the bound not enforced: no game container is created
+    while one is configured (CODE-034), and the preflight fails. The agent says which, and starts;
+    its next start probes again."""
+    limit = driver.container_disk_limit
+    if limit is None:
+        print(
+            "gfagent: GF_AGENT_CONTAINER_DISK_LIMIT is empty: what a game container writes is not "
+            "bounded",
+            file=sys.stderr,
+        )
+        return
+    bound = f"the disk bound of {limit} bytes (GF_AGENT_CONTAINER_DISK_LIMIT)"
+    try:
+        client = docker.from_env()
+        try:
+            image = str(client.containers.get(socket.gethostname()).attrs["Image"])
+        finally:
+            client.close()
+        probe = driver.probe_disk_bound(image)
+    except NotFound:
+        # Before the clause below: a `NotFound` is a `DockerException` too.
+        print(
+            f"gfagent: {bound} is not enforced: the agent finds no container of its own to take "
+            "the probe's image from",
+            file=sys.stderr,
+        )
+        return
+    except APIError as error:
+        print(
+            f"gfagent: {bound} is not enforced: the Docker daemon answered the search for the "
+            f"agent's own container with an error: {error.status_code} {error.explanation}",
+            file=sys.stderr,
+        )
+        return
+    except (DockerException, ProblemError, RuntimeConnectionError, ReadTimeout):
+        print(
+            f"gfagent: {bound} is not enforced: the Docker daemon cannot be reached; the next "
+            "start probes again",
+            file=sys.stderr,
+        )
+        return
+    state = "enforced" if probe.enforced else "not enforced"
+    print(f"gfagent: {bound} is {state}: {probe.reason}", file=sys.stderr)
+    if probe.left_behind is not None:
+        print(f"gfagent: {probe.left_behind}", file=sys.stderr)
+
+
 def main() -> None:
     try:
         settings = Settings()  # type: ignore[call-arg]  # pydantic-settings fills fields from GF_AGENT_* env
@@ -81,6 +134,8 @@ def main() -> None:
         stop_grace_seconds=settings.stop_grace_seconds,
         proxy_deadline_seconds=settings.apply_proxy_entrypoints_deadline_seconds,
         instance_network_pool=settings.instance_network_pool,
+        container_disk_limit=settings.container_disk_limit,
     )
     _refuse_networks_outside_the_pool(settings)
+    _probe_the_disk_bound(driver)
     uvicorn.run(create_app(settings, driver=driver), host=settings.listen_host, proxy_headers=False)

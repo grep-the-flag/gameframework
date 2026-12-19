@@ -44,7 +44,14 @@ from typing import Any
 
 from gameframework.services.orchestrator import CONNECT_TIMEOUT_SECONDS, command_bound_seconds
 
-from ..stack.compose_cli import COMPOSE_FILE, REPO, REQUIRED, compose, socket_gid
+from ..stack.compose_cli import (
+    COMPOSE_FILE,
+    NO_DISK_BOUND,
+    REPO,
+    REQUIRED,
+    compose,
+    socket_gid,
+)
 
 COMPOSE_MINIMUM = (2, 24)
 
@@ -236,7 +243,12 @@ def production_stack(*, fixtures: bool = True) -> Generator[Stack]:
     project = f"gfh4-{secrets.token_hex(4)}"
     registry = f"{project}-registry"
     client = f"{project}-client"
-    env = {**REQUIRED, "GF_VAULT_KEY": VAULT_KEY, "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE)}
+    env = {
+        **REQUIRED,
+        **NO_DISK_BOUND,
+        "GF_VAULT_KEY": VAULT_KEY,
+        "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE),
+    }
     resolved = json.loads(compose("config", "--format", "json", env=env).stdout)
     agent_address = resolved["services"]["agent"]["networks"]["control-plane"]["ipv4_address"]
     images: dict[str, str] = {}

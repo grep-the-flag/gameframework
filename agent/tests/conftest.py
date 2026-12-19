@@ -83,6 +83,9 @@ def make_settings(**overrides: Any) -> Settings:
         "peer_proxy": "gf-proxy",
         "proxy_probe_network": "gf-proxy-probe",
         "proxy_ping_port": 8080,
+        # M3 Task 20, item (h): the test configuration switches the disk bound off, as an empty
+        # variable does; the tests of the bound set it themselves.
+        "container_disk_limit": "",
     }
     return Settings(**{**values, **overrides})  # type: ignore[arg-type]
 
@@ -94,7 +97,11 @@ DIGEST = "sha256:" + "a" * 64
 OBSERVED_STATE: dict[str, Any] = {
     "contract_version": 1,
     "observed_at": "2026-12-06T13:32:08.299592Z",
-    "runtime": {"driver": "compose", "security_options": ["name=seccomp,profile=builtin"]},
+    "runtime": {
+        "driver": "compose",
+        "security_options": ["name=seccomp,profile=builtin"],
+        "container_disk_limit": {"bytes": 1073741824, "enforced": True},
+    },
     "instances": [
         {
             "instance_id": INSTANCE_ID,

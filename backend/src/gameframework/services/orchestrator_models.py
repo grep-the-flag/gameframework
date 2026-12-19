@@ -186,9 +186,19 @@ class PreloadImageResponse(_Wire):
     size_bytes: Annotated[int, Field(ge=0)]
 
 
+class ContainerDiskLimit(_Wire):
+    """§6 (M3 Task 20, item (h)): the size every game container may write, and whether the agent's
+    probe at its start saw a quota enforced, which is where the agent applies it."""
+
+    bytes: Annotated[int, Field(ge=1)]
+    enforced: bool
+
+
 class Runtime(_Wire):
     driver: Literal["compose", "swarm"]
     security_options: list[str]
+    # Null when the installation switched the bound off.
+    container_disk_limit: ContainerDiskLimit | None
 
 
 class ObservedContainer(_Wire):

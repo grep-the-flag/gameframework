@@ -21,7 +21,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -34,6 +34,7 @@ from docker.errors import APIError, NotFound
 from docker.models.containers import Container
 from docker.models.networks import Network, NetworkCollection
 from fastapi.testclient import TestClient
+from requests.exceptions import ChunkedEncodingError, JSONDecodeError
 
 from gfagent.api.errors import ProblemError
 from gfagent.commands import COMMANDS, DeployInstanceRequest
@@ -65,8 +66,10 @@ Filters = dict[str, str | list[str] | bool]
 # nslookup, cat, find, grep). Two images, so that a two-container instance is two digests.
 MAIN_REPOSITORY = "nginxinc/nginx-unprivileged"
 MAIN_DIGEST = "sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
-COMPANION_REPOSITORY = "registry"
-COMPANION_DIGEST = "sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
+# Its `alpine-slim` variant: like every image a game may be, it declares no volume (contract §3.4;
+# M3 Task 20, S6 and PLAN-048).
+COMPANION_REPOSITORY = "nginxinc/nginx-unprivileged"
+COMPANION_DIGEST = "sha256:021f32b23e2bfc8610ccdec499b709625dcee1369884d7a51bd8a23a3accb301"
 MAIN_IMAGE = f"{MAIN_REPOSITORY}@{MAIN_DIGEST}"
 COMPANION_IMAGE = f"{COMPANION_REPOSITORY}@{COMPANION_DIGEST}"
 IMAGE_DIGESTS = {MAIN_IMAGE: MAIN_DIGEST, COMPANION_IMAGE: COMPANION_DIGEST}
@@ -451,7 +454,8 @@ def test_a_container_has_no_host_path_mount(
 ) -> None:
     container = _get_container(docker_client, deployed[name].handle(role))
     assert not container.attrs["HostConfig"]["Binds"]
-    # An anonymous volume the image itself declares is a volume, never a host path.
+    # Nor any mount the daemon made of its own: an image that declares a volume is refused
+    # (contract §3.4; M3 Task 20, S6), and no mount a container has is a host path.
     assert [m for m in container.attrs["Mounts"] if m["Type"] == "bind"] == []
 
 
@@ -504,6 +508,35 @@ def test_a_containers_pid_limit_is_the_requests(
 ) -> None:
     expected = BODIES[name][role]["resources"]["pids"]
     assert _host_config(docker_client, deployed[name], role)["PidsLimit"] == expected
+
+
+@pytest.mark.parametrize(("name", "role"), CONTAINERS)
+def test_every_game_container_has_a_bounded_log(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
+) -> None:
+    # Contract §3.4 (M3 Task 20, item (h), PLAN-042): what a container prints is a second way onto
+    # the host's disk. The `local` driver, three files of at most 10 MB each, whatever the daemon's
+    # own default.
+    assert _host_config(docker_client, deployed[name], role)["LogConfig"] == {
+        "Type": "local",
+        "Config": {"max-size": "10m", "max-file": "3"},
+    }
+
+
+@pytest.mark.parametrize(("name", "role"), CONTAINERS)
+def test_no_game_container_may_swap(
+    docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
+) -> None:
+    # Contract §3.4 (M3 Task 20, R-a-1): the swap limit is the memory limit, so the kernel gives the
+    # container no swap (`memory.swap.max` 0). Left unset, a container may swap as much again as
+    # its memory limit (Docker's documentation, "Runtime options with Memory, CPUs, and GPUs"),
+    # which the check R-a found in every container.
+    host = _host_config(docker_client, deployed[name], role)
+    assert host["Memory"] == _expected_bytes(BODIES[name][role]["resources"]["memory"])
+    assert host["MemorySwap"] == host["Memory"]
+    container = _get_container(docker_client, deployed[name].handle(role))
+    code, found = _exec(container, "cat", "/sys/fs/cgroup/memory.swap.max")
+    assert (code, found.strip()) == (0, "0")
 
 
 # --- names and labels (contract §3.1, §3.2) ------------------------------------------------
@@ -699,6 +732,265 @@ def test_the_agent_refuses_to_start_while_a_network_it_manages_lies_outside_the_
             assert deployment.instance_id.replace("-", "") not in said, said
     finally:
         outside.remove()
+
+
+def _probes_since(client: DockerClient, since: float) -> list[tuple[str, str]]:
+    """What the daemon's event log says of the disk probe's containers: each action, and the image
+    it named."""
+    events = client.events(
+        since=since,
+        until=int(time.time()) + 1,
+        decode=True,
+        filters={"type": ["container"], "label": ["gf.probe=disk"]},
+    )
+    return [(event["Action"], event["Actor"]["Attributes"].get("image", "")) for event in events]
+
+
+@dataclass
+class ProbeCreations:
+    """What the daemon's API was asked when the probe's container was to be made: the image of each
+    ask, and whether the daemon made the container."""
+
+    images: list[str]
+    made: list[bool]
+
+
+def _watch_the_probe_creations(monkeypatch: pytest.MonkeyPatch, *, refuse: bool) -> ProbeCreations:
+    """Record each creation of a probe container at the API the driver asks. With `refuse` the
+    daemon refuses each, as one that takes no storage option does; without it the daemon is left
+    to say what it will."""
+    seen = ProbeCreations(images=[], made=[])
+    create = docker.APIClient.create_container
+
+    def create_container(self: docker.APIClient, *args: Any, **kwargs: Any) -> Any:
+        if (kwargs.get("labels") or {}).get("gf.probe") != "disk":
+            return create(self, *args, **kwargs)
+        seen.images.append(str(kwargs["image"]))
+        if refuse:
+            seen.made.append(False)
+            raise APIError("storage-opt is supported only for overlay over xfs with pquota")
+        try:
+            made = create(self, *args, **kwargs)
+        except APIError:
+            seen.made.append(False)
+            raise
+        seen.made.append(True)
+        return made
+
+    monkeypatch.setattr(docker.APIClient, "create_container", create_container)
+    return seen
+
+
+def test_at_its_start_the_agent_probes_the_bound_with_its_own_image(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Ruled in PR 5: before it listens, the agent runs the probe from the image of its own
+    # container, found by its hostname; what the probe found is said, and kept for every deploy.
+    # A stand-in's container stands where the agent's own would. The probe is asked for with the
+    # image whatever the daemon makes of it (a daemon that refuses the option makes no container,
+    # CODE-036): the events of a container are asserted where one was made.
+    own = stand_ins.containers["worker"]
+    monkeypatch.setattr("socket.gethostname", lambda: str(own.name))
+    monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "64m")
+    creations = _watch_the_probe_creations(monkeypatch, refuse=False)
+    since = time.time() - 1
+    before = _probes_since(docker_client, since)
+    [app] = _start_the_agent(monkeypatch)
+    said = capsys.readouterr().err
+    assert app.state.driver.container_disk_limit == BOUND
+    # This daemon enforces no quota: the premise of the negative case.
+    assert app.state.driver.disk_limit_enforced is False
+    assert f"disk bound of {BOUND} bytes (GF_AGENT_CONTAINER_DISK_LIMIT) is not enforced" in said
+    assert creations.images == [own.attrs["Image"]], creations
+    probes = _probes_since(docker_client, since)[len(before) :]
+    if creations.made == [True]:
+        assert ("create", own.attrs["Image"]) in probes, probes
+        assert "destroy" in {action for action, _ in probes}, probes
+    else:
+        assert probes == [], probes
+
+
+def test_where_the_daemon_refuses_the_probe_its_container_the_agent_starts_and_says_so(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # CODE-036: the other non-enforcing daemon, one that refuses the option outright. The probe is
+    # asked for with the agent's own image, nothing is made, the agent starts and says why.
+    own = stand_ins.containers["worker"]
+    monkeypatch.setattr("socket.gethostname", lambda: str(own.name))
+    monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "64m")
+    creations = _watch_the_probe_creations(monkeypatch, refuse=True)
+    since = time.time() - 1
+    before = _probes_since(docker_client, since)
+    [app] = _start_the_agent(monkeypatch)
+    said = capsys.readouterr().err
+    assert app.state.driver.disk_limit_enforced is False
+    assert f"disk bound of {BOUND} bytes (GF_AGENT_CONTAINER_DISK_LIMIT) is not enforced" in said
+    assert "the daemon refused a container with a quota" in said, said
+    assert creations == ProbeCreations(images=[own.attrs["Image"]], made=[False])
+    assert _probes_since(docker_client, since)[len(before) :] == []
+
+
+# What a daemon's answer can be while the probe waits for its container or reads what it said, and
+# is not what the SDK takes for an answer (CODE-035): a body that is not JSON, a connection that
+# ends in the middle of a chunk, a body that is JSON and has no `StatusCode` or none that is a
+# number.
+MALFORMED_ANSWERS: dict[str, tuple[str, Callable[..., Any]]] = {
+    "wait-not-json": ("wait", lambda *_, **__: _raise(JSONDecodeError("Expecting value", "", 0))),
+    "wait-cut-short": (
+        "wait",
+        lambda *_, **__: _raise(ChunkedEncodingError("Connection broken: IncompleteRead(0 bytes)")),
+    ),
+    "wait-no-status-code": ("wait", lambda *_, **__: {"Error": None}),
+    "wait-status-code-null": ("wait", lambda *_, **__: {"StatusCode": None}),
+    "logs-cut-short": (
+        "logs",
+        lambda *_, **__: _raise(ChunkedEncodingError("Connection broken: IncompleteRead(0 bytes)")),
+    ),
+}
+
+
+def _raise(error: Exception) -> Any:
+    raise error
+
+
+@pytest.mark.parametrize(("call", "answer"), MALFORMED_ANSWERS.values(), ids=MALFORMED_ANSWERS)
+def test_a_malformed_answer_of_the_daemon_during_the_probe_is_a_quota_not_enforced(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    monkeypatch: pytest.MonkeyPatch,
+    call: str,
+    answer: Callable[..., Any],
+) -> None:
+    # CODE-035: whatever keeps the probe from an answer leaves the bound not enforced, and the
+    # container it made is taken away.
+    monkeypatch.setattr(docker.APIClient, call, answer)
+    driver = _bounded_driver(docker_client, stand_ins)
+    probe = driver.probe_disk_bound(PYTHON_IMAGE)
+    assert probe.enforced is False and driver.disk_limit_enforced is False
+    assert "did not run to its end" in probe.reason, probe.reason
+    assert docker_client.containers.list(all=True, filters={"label": "gf.probe=disk"}) == []
+
+
+def test_the_agent_starts_and_says_why_where_the_daemon_answers_the_probe_malformed(
+    stand_ins: StandIns,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # CODE-035: the agent does not fail to start for a daemon that answered the probe badly.
+    own = stand_ins.containers["worker"]
+    monkeypatch.setattr("socket.gethostname", lambda: str(own.name))
+    monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "64m")
+    call, answer = MALFORMED_ANSWERS["wait-cut-short"]
+    monkeypatch.setattr(docker.APIClient, call, answer)
+    [app] = _start_the_agent(monkeypatch)
+    said = capsys.readouterr().err
+    assert app.state.driver.disk_limit_enforced is False
+    assert f"disk bound of {BOUND} bytes (GF_AGENT_CONTAINER_DISK_LIMIT) is not enforced" in said
+    assert "did not run to its end" in said and "Connection broken" in said, said
+
+
+def _refusing_removals(
+    monkeypatch: pytest.MonkeyPatch, error: APIError, refused: list[str]
+) -> None:
+    """The daemon refuses to remove any container, and the id of each it refused is kept for the
+    test to take away itself."""
+
+    def remove_container(self: docker.APIClient, container: str, *args: Any, **kwargs: Any) -> Any:
+        refused.append(str(container))
+        raise error
+
+    monkeypatch.setattr(docker.APIClient, "remove_container", remove_container)
+
+
+def _take_away(client: DockerClient, ids: list[str]) -> None:
+    for container_id in ids:
+        client.api.remove_container(container_id, force=True, v=True)
+
+
+def test_a_probe_container_the_daemon_will_not_remove_is_named(
+    docker_client: DockerClient, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CODE-037: the removal that is refused is not swallowed: the id of what is left, and what the
+    # daemon said of it, are in what the probe found.
+    refused: list[str] = []
+    try:
+        with monkeypatch.context() as patched:
+            _refusing_removals(
+                patched, APIError("remove failed", explanation="device busy"), refused
+            )
+            probe = _bounded_driver(docker_client, stand_ins).probe_disk_bound(PYTHON_IMAGE)
+        assert len(refused) == 1
+        assert probe.left_behind is not None
+        assert refused[0] in probe.left_behind and "device busy" in probe.left_behind
+    finally:
+        _take_away(docker_client, refused)
+
+
+def test_a_probe_container_that_is_already_gone_is_not_named(
+    docker_client: DockerClient, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CODE-037: a removal that finds nothing to remove left nothing behind.
+    refused: list[str] = []
+    try:
+        with monkeypatch.context() as patched:
+            _refusing_removals(patched, NotFound("no such container"), refused)
+            probe = _bounded_driver(docker_client, stand_ins).probe_disk_bound(PYTHON_IMAGE)
+        assert len(refused) == 1
+        assert probe.left_behind is None
+    finally:
+        _take_away(docker_client, refused)
+
+
+def test_the_agent_names_the_probe_container_it_could_not_remove_at_its_start(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # CODE-037: said at the start, where an operator reads it, with the id to remove by hand.
+    own = stand_ins.containers["worker"]
+    refused: list[str] = []
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr("socket.gethostname", lambda: str(own.name))
+            patched.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "64m")
+            _refusing_removals(
+                patched, APIError("remove failed", explanation="device busy"), refused
+            )
+            [app] = _start_the_agent(patched)
+        said = capsys.readouterr().err
+        assert len(refused) == 1 and app is not None
+        assert f"probe container {refused[0]} could not be removed" in said, said
+        assert "device busy" in said, said
+    finally:
+        _take_away(docker_client, refused)
+
+
+def test_without_a_container_of_its_own_the_agent_says_the_bound_is_not_enforced(
+    docker_client: DockerClient,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Ruled in PR 5: with no image of its own to probe with, the agent probes nothing, counts the
+    # bound as not enforced and says so.
+    monkeypatch.setattr("socket.gethostname", lambda: f"gf-test-nobody-{secrets.token_hex(4)}")
+    monkeypatch.delenv("GF_AGENT_CONTAINER_DISK_LIMIT", raising=False)
+    since = time.time() - 1
+    before = _probes_since(docker_client, since)
+    [app] = _start_the_agent(monkeypatch)
+    said = capsys.readouterr().err
+    assert (app.state.driver.container_disk_limit, app.state.driver.disk_limit_enforced) == (
+        1024**3,
+        False,
+    )
+    assert "finds no container of its own" in said, said
+    assert _probes_since(docker_client, since) == before
 
 
 @pytest.mark.parametrize(("name", "kind"), NETWORK_CASES)
@@ -1070,6 +1362,225 @@ def made(docker_client: DockerClient) -> Iterator[list[str]]:
         _remove_everything_of(docker_client, instance_id)
 
 
+# --- what a game container may write: the disk bound and a declared volume -------------------
+# (contract §3.4, §5.1, §6; M3 Task 20, item (h), ruled Q7 and Q16, S6)
+
+# The tests of the bound set it themselves (ruled Q7): small, to be written past in a moment, and
+# far above what an image's first start writes. The write past it is half as much again.
+BOUND = 64 * 1024**2
+PAST_THE_BOUND_MIB = 96
+VOLUME_DIRECTORY = "/data"
+
+
+def _bounded_driver(client: DockerClient, stand_ins: StandIns) -> DockerDriver:
+    return DockerDriver(
+        lambda: client,
+        peers=stand_ins.peers,
+        proxy=PROXY,
+        settle_seconds=0.5,
+        stop_grace_seconds=1.0,
+        container_disk_limit=BOUND,
+    )
+
+
+def _enforcing_driver(client: DockerClient, stand_ins: StandIns) -> DockerDriver:
+    """A bounded driver whose probe saw this daemon enforce a quota; where it did not, the test
+    fails here and says so, as a runner `disk-bound` could not prepare would."""
+    driver = _bounded_driver(client, stand_ins)
+    probe = driver.probe_disk_bound(PYTHON_IMAGE)
+    assert probe.enforced, f"this daemon enforces no quota, so there is no bound: {probe.reason}"
+    return driver
+
+
+def _single_body(image: str) -> dict[str, Any]:
+    # Memory enough for what is written past the bound to sit in the page cache: a write is to stop
+    # at the disk, never at the memory limit.
+    return _body(
+        callback=None,
+        main=_container(image, alias=None, publishes=False, cpu="0.5", memory="512M", pids=64),
+    )
+
+
+def _write_past_the_bound(container: Container, directory: str) -> dict[str, Any]:
+    """Write past the bound into a directory of the container, as the container's own user: how
+    the write ended, what it said, and how much of it was on disk. The file goes afterwards, so
+    that one write never takes room from the next."""
+    target = f"{directory}/gf-past-the-bound"
+    _, said = _exec(
+        container,
+        "sh",
+        "-c",
+        f"dd if=/dev/zero of={target} bs=1M count={PAST_THE_BOUND_MIB} 2>&1; "
+        f'echo "exit=$?"; echo "bytes=$(wc -c < {target})"; rm -f {target}',
+    )
+    lines = said.strip().splitlines()
+    found = {key: value for key, _, value in (line.partition("=") for line in lines)}
+    return {
+        "exit": found.get("exit"),
+        "bytes": found.get("bytes"),
+        "said": " ".join(line for line in lines if not line.startswith(("exit=", "bytes="))),
+    }
+
+
+def _refused_for_want_of_space(wrote: dict[str, Any]) -> bool:
+    """The write stopped at the bound: it failed, the way a full quota fails it, and no more than
+    the bound was on disk."""
+    full = "No space left on device" in wrote["said"] or "Disk quota exceeded" in wrote["said"]
+    ended, size = wrote["exit"], wrote["bytes"]
+    return ended not in (None, "0") and full and str(size).isdigit() and int(str(size)) <= BOUND
+
+
+def _nothing_was_created(client: DockerClient, since: float, body: dict[str, Any]) -> None:
+    """By the daemon's own record (PLAN-046), and by what it holds now: no container and no
+    network of the instance was ever made."""
+    hex_id = body["instance_id"].replace("-", "")
+    names = {f"gf-{hex_id}-{role}" for role in ("main", "companion")}
+    names |= {f"gf-{kind}-{hex_id}" for kind in KINDS}
+    history = _lifecycle(client, since, names)
+    assert {name: actions for name, actions in history.items() if actions} == {}
+    assert _held_by(client, body["instance_id"]) == ([], [])
+
+
+@pytest.fixture(scope="module")
+def volume_image(
+    docker_client: DockerClient,
+    fixture_images: FixtureImages,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[str]:
+    """An image the test builds that declares an anonymous volume and otherwise sleeps, held under
+    a pulled digest as a catalog image is (contract §3.5)."""
+    context = tmp_path_factory.mktemp("declares-volume")
+    (context / "Dockerfile").write_text(
+        f'FROM {PYTHON_IMAGE}\nVOLUME ["{VOLUME_DIRECTORY}"]\nCMD ["sleep", "3600"]\n'
+    )
+    reference = build_pushed_and_pulled(
+        docker_client, fixture_images.endpoint, "declares-volume", context
+    )
+    try:
+        yield reference
+    finally:
+        docker_client.images.remove(reference, force=True)
+
+
+@pytest.mark.disk_bound
+def test_a_game_cannot_write_past_the_disk_bound(
+    docker_client: DockerClient, stand_ins: StandIns, made: list[str]
+) -> None:
+    """`(h)-1`'s evidence (ruled Q16): on a daemon that enforces a quota — the CI job
+    `disk-bound`'s, a data root on XFS with project quotas under the classic `overlay2` driver — a
+    game container writes up to the configured bound and no further. Never skipped: on a daemon
+    whose probe sees no quota enforced this fails, and says so."""
+    ensure_present(docker_client, MAIN_IMAGE)
+    driver = _enforcing_driver(docker_client, stand_ins)
+    body = _single_body(MAIN_IMAGE)
+    made.append(body["instance_id"])
+    deployment = _deploy(driver, body)
+    wrote = _write_past_the_bound(_get_container(docker_client, deployment.handle("main")), "/tmp")
+    assert _refused_for_want_of_space(wrote), wrote
+    assert _host_config(docker_client, deployment, "main")["StorageOpt"] == {"size": str(BOUND)}
+    limit = _observed(driver).runtime.container_disk_limit
+    assert limit is not None and limit.model_dump() == {"bytes": BOUND, "enforced": True}
+
+
+@pytest.mark.disk_bound
+def test_a_declared_volume_gives_no_place_to_write_past_the_bound(
+    docker_client: DockerClient, stand_ins: StandIns, volume_image: str, made: list[str]
+) -> None:
+    """`(h)-3`'s evidence (S6, PLAN-030, PLAN-046): a volume the image declares is no part of the
+    container's writable layer and so not under its quota. On the enforcing daemon of
+    `disk-bound`, a deploy of such an image is refused before anything exists. Where it is not, the
+    test shows what the volume gives: a write past the bound into it, beside the same write into
+    the root filesystem."""
+    driver = _enforcing_driver(docker_client, stand_ins)
+    body = _single_body(volume_image)
+    made.append(body["instance_id"])
+    since = time.time() - 1
+    try:
+        _deploy(driver, body)
+    except ProblemError as refused:
+        assert (refused.status, refused.code) == (422, "image_declares_volume")
+        assert volume_image in (refused.detail or "")
+    else:
+        container = _get_container(docker_client, _handle(body, "main"))
+        wrote = {
+            where: _write_past_the_bound(container, where) for where in ("/tmp", VOLUME_DIRECTORY)
+        }
+        pytest.fail(f"an image that declares a volume was deployed; past {BOUND} bytes: {wrote}")
+    _nothing_was_created(docker_client, since, body)
+
+
+@pytest.mark.parametrize("role", ["main", "companion"])
+def test_an_image_that_declares_a_volume_is_refused_before_anything_is_created(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    fixture_images: FixtureImages,
+    volume_image: str,
+    made: list[str],
+    role: str,
+) -> None:
+    # S6 on every daemon, whatever its quota: the refusal is the deploy's own (contract §5.1, before
+    # step 3), and the companion's image is read before the main container is made.
+    body = _pair_body(fixture_images, **{role: volume_image})
+    made.append(body["instance_id"])
+    since = time.time() - 1
+    with pytest.raises(ProblemError) as refused:
+        _deploy(_driver(docker_client, stand_ins), body)
+    assert (refused.value.status, refused.value.code) == (422, "image_declares_volume")
+    assert volume_image in (refused.value.detail or "")
+    _nothing_was_created(docker_client, since, body)
+
+
+@pytest.mark.parametrize("probed", [False, True], ids=["never-probed", "probe-saw-no-quota"])
+def test_a_game_container_is_refused_while_a_bound_is_set_and_the_probe_did_not_see_it_enforced(
+    docker_client: DockerClient,
+    stand_ins: StandIns,
+    monkeypatch: pytest.MonkeyPatch,
+    made: list[str],
+    probed: bool,
+) -> None:
+    """CODE-034, which replaces PLAN-041's deploy without the option: an agent restarted between
+    a run's preflight and its start, whose probe then saw no quota enforced, must not deploy
+    unbounded. The deploy is refused, permanently, and says why; nothing is created, by the
+    daemon's own record; the observed state says the bound is not enforced."""
+    ensure_present(docker_client, MAIN_IMAGE)
+    driver = _bounded_driver(docker_client, stand_ins)
+    if probed:
+        # A daemon that refuses the option, whichever this one is: the probe's finding is the
+        # premise, not the daemon.
+        _watch_the_probe_creations(monkeypatch, refuse=True)
+        assert not driver.probe_disk_bound(PYTHON_IMAGE).enforced
+    limit = _observed(driver).runtime.container_disk_limit
+    assert limit is not None and limit.model_dump() == {"bytes": BOUND, "enforced": False}
+    body = _single_body(MAIN_IMAGE)
+    made.append(body["instance_id"])
+    since = time.time() - 1
+    with pytest.raises(ProblemError) as refused:
+        _deploy(driver, body)
+    assert (refused.value.status, refused.value.code) == (422, "disk_bound_not_enforced")
+    detail = refused.value.detail or ""
+    assert "GF_AGENT_CONTAINER_DISK_LIMIT" in detail and str(BOUND) in detail, detail
+    assert "probe" in detail and "not" in detail, detail
+    _nothing_was_created(docker_client, since, body)
+    limit = _observed(driver).runtime.container_disk_limit
+    assert limit is not None and limit.model_dump() == {"bytes": BOUND, "enforced": False}
+    # The probe took its own container with it.
+    assert docker_client.containers.list(all=True, filters={"label": "gf.probe"}) == []
+
+
+def test_an_instance_that_is_complete_is_not_refused_for_a_bound_not_enforced(
+    docker_client: DockerClient, stand_ins: StandIns, made: list[str]
+) -> None:
+    # CODE-034 refuses to create a game container; a repeat of a complete deploy creates none
+    # (contract §5.1), so a start job resumed after the agent's restart still finds its instance.
+    ensure_present(docker_client, MAIN_IMAGE)
+    body = _single_body(MAIN_IMAGE)
+    made.append(body["instance_id"])
+    first = _deploy(_driver(docker_client, stand_ins), body)
+    assert first.response.already_deployed is False
+    again = _deploy(_bounded_driver(docker_client, stand_ins), body)
+    assert again.response.already_deployed is True
+
+
 PROBE = """
 import sys, urllib.error, urllib.request
 method, url, token, body = sys.argv[1:5]
@@ -1257,18 +1768,6 @@ def _lifecycle(client: DockerClient, since: float, names: set[str]) -> dict[str,
     return seen
 
 
-def _volume_lifecycle(client: DockerClient, since: float) -> dict[str, list[str]]:
-    """What the event log says happened to each volume since a moment: anonymous volumes carry
-    no label, so they are found by when they appeared."""
-    seen: dict[str, list[str]] = {}
-    events = client.events(
-        since=since, until=int(time.time()) + 1, decode=True, filters={"type": ["volume"]}
-    )
-    for event in events:
-        seen.setdefault(event["Actor"]["ID"], []).append(event["Action"])
-    return seen
-
-
 @pytest.mark.parametrize("failing", ["companion", "main"])
 @pytest.mark.parametrize(("fixture", "code"), FAILURES)
 def test_a_two_container_deploy_where_one_container_cannot_start_leaves_nothing(
@@ -1309,12 +1808,6 @@ def test_a_two_container_deploy_where_one_container_cannot_start_leaves_nothing(
     for name, actions in history.items():
         assert "create" in actions, f"{name} was never created: {actions}"
         assert "destroy" in actions, f"{name} was never destroyed: {actions}"
-    # The failing fixture declares an anonymous volume. It was made with its container, and it
-    # went with it.
-    volumes = _volume_lifecycle(docker_client, started)
-    assert volumes, "no volume was created, so none could be left behind"
-    for volume, actions in volumes.items():
-        assert "destroy" in actions, f"volume {volume} was left behind: {actions}"
     label: Filters = {"label": f"gf.instance={instance_id}"}
     assert docker_client.containers.list(all=True, filters=label) == []
     assert docker_client.networks.list(filters=label) == []
@@ -2085,28 +2578,67 @@ def test_remove_takes_everything_of_an_instance_and_nothing_of_another(
     _deploy(driver, other)
     untouched = _snapshot(docker_client, other)
     handles = [_handle(body, role) for role in ("main", "companion")]
-    volumes = [v for h in handles for v in _volumes_of(_get_container(docker_client, h))]
     held = _instance_networks(docker_client, body["instance_id"])
     networks = [str(n.name) for n in held.values()]
-    # The instance has what the removal has to take: a volume per container, and the peers on
-    # the networks beside its own containers.
-    assert len(volumes) == 2
+    # The instance has what the removal has to take: the peers on the networks beside its own
+    # containers.
     assert stand_ins.name("worker") in _members(_held(held, "mgmt"))
     answer = _command(driver, "remove_instance", _on(body["instance_id"]))
     assert answer.already_absent is False
     assert sorted(answer.removed.containers) == sorted(handles)
     assert sorted(answer.removed.networks) == sorted(networks)
-    # The daemon, asked: no container, no network, no volume of it is left.
+    # The daemon, asked: no container and no network of it is left.
     assert _held_by(docker_client, body["instance_id"]) == ([], [])
-    for volume in volumes:
-        with pytest.raises(NotFound):
-            docker_client.volumes.get(volume)
     hex_id = body["instance_id"].replace("-", "")
     for peer in stand_ins.containers.values():
         peer.reload()
         assert peer.status == "running"
         assert [n for n in peer.attrs["NetworkSettings"]["Networks"] if hex_id in n] == []
     assert _snapshot(docker_client, other) == untouched
+
+
+def test_remove_takes_a_containers_anonymous_volume_with_it(
+    docker_client: DockerClient, stand_ins: StandIns, made: list[str]
+) -> None:
+    # S6: no image the agent deploys declares a volume, and the removal still takes a container's
+    # anonymous volumes with it (contract §3.4, §5.2). The container is the test's own, made with
+    # the daemon's client and labelled as an instance's, as no deploy can make one any more.
+    ensure_present(docker_client, MAIN_IMAGE)
+    instance_id = str(uuid.uuid4())
+    made.append(instance_id)
+    handle = f"gf-{instance_id.replace('-', '')}-main"
+    api: Any = docker_client.api
+    api.create_container(
+        image=MAIN_IMAGE,
+        name=handle,
+        volumes=[VOLUME_DIRECTORY],
+        labels={
+            "gf.managed": "1",
+            "gf.contract": "1",
+            "gf.instance": instance_id,
+            "gf.run": str(uuid.uuid4()),
+            "gf.minigame": "fixture-game",
+            "gf.role": "main",
+            "gf.roles": "main",
+        },
+    )
+    [volume] = _volumes_of(_get_container(docker_client, handle))
+    try:
+        answer = _command(_driver(docker_client, stand_ins), "remove_instance", _on(instance_id))
+        assert answer.removed.containers == [handle]
+        assert _held_by(docker_client, instance_id) == ([], [])
+        with pytest.raises(NotFound):
+            docker_client.volumes.get(volume)
+    finally:
+        # A removal that left the volume behind leaves nothing behind it here.
+        _try_removing_volume(docker_client, volume)
+
+
+def _try_removing_volume(client: DockerClient, name: str) -> None:
+    try:
+        client.volumes.get(name).remove(force=True)
+    except NotFound:
+        pass
 
 
 def test_remove_of_an_instance_with_nothing_left_is_a_success(

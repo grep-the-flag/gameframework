@@ -20,6 +20,13 @@ NetworkName = ContainerName
 INSTANCE_NETWORK_PREFIX = 28
 DEFAULT_INSTANCE_NETWORK_POOL = ipaddress.IPv4Network("10.213.128.0/17")
 
+# Contract §3.4 and §11 (M3 Task 20, item (h), ruled Q7): the size every game container may write,
+# as the composition's default gives it, and Docker's notation for a size: a whole number of bytes
+# with an optional unit, binary multiples, as `--storage-opt size=1g` reads it.
+DEFAULT_CONTAINER_DISK_LIMIT = 1024**3
+_SIZE = re.compile(r"(\d+)([kmgt]?)", re.IGNORECASE)
+_SIZE_UNITS = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+
 
 class Settings(BaseSettings):
     # `hide_input_in_errors`: a secret refused for its length or its characters is the failing
@@ -62,6 +69,11 @@ class Settings(BaseSettings):
     # backend also reads. IPv4 and no narrower than a /28, with no host bits: any other value holds
     # no network of the ruled size and is refused here (Daniel's ruling, PR 2).
     instance_network_pool: ipaddress.IPv4Network = DEFAULT_INSTANCE_NETWORK_POOL
+    # Contract §3.4 and §11 (M3 Task 20, item (h), ruled Q7): the storage driver's quota on every
+    # game container, in bytes, applied only where the agent's probe at its start saw a quota
+    # enforced. Unset, the composition's default; an empty variable switches the bound off (None),
+    # and is the only value that does.
+    container_disk_limit: Annotated[int, Field(ge=1)] | None = DEFAULT_CONTAINER_DISK_LIMIT
     # Contract §5.1 step 8: how long a started container is watched before the deploy counts it
     # as started. The contract's default; `nan` and `inf` would never settle or never watch.
     settle_seconds: float = Field(default=3.0, ge=0, allow_inf_nan=False)
@@ -116,6 +128,22 @@ class Settings(BaseSettings):
     ) -> ipaddress.IPv4Network:
         if value.prefixlen > INSTANCE_NETWORK_PREFIX:
             raise ValueError(f"must be no narrower than a /{INSTANCE_NETWORK_PREFIX}")
+        return value
+
+    @field_validator("container_disk_limit", mode="before")
+    @classmethod
+    def _container_disk_limit_is_a_size(cls, value: Any) -> Any:
+        if value is None or value == "":
+            return None
+        if isinstance(value, str):
+            found = _SIZE.fullmatch(value)
+            size = int(found[1]) * _SIZE_UNITS[found[2].lower()] if found else 0
+            if size < 1:
+                raise ValueError(
+                    "must be a size of at least one byte, a whole number with an optional unit "
+                    "k, m, g or t, or empty to switch the bound off"
+                )
+            return size
         return value
 
     @field_validator("listen_host")

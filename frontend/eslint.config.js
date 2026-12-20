@@ -78,9 +78,9 @@ export default tseslint.config(
     },
   },
   {
-    // The sink ban reaches every file under src/. The generated components get this block and
-    // nothing else of the lint, so it names the parser they would otherwise lack.
-    files: ["src/**/*.{ts,tsx}"],
+    // The sink ban reaches every file under src/, whatever its language. The generated components
+    // get this block and nothing else of the lint, so it names the parser they would otherwise lack.
+    files: ["src/**/*.{js,jsx,mjs,cjs,ts,tsx}"],
     languageOptions: { parser: tseslint.parser },
     rules: {
       "no-eval": "error",

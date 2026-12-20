@@ -80,13 +80,14 @@ def workflow_majors() -> dict[str, int]:
     return majors
 
 
-def readme_majors() -> dict[str, int]:
+def readme_majors(readmes: tuple[Path, ...] = READMES) -> dict[str, int]:
     """Every 'Node <major>' a README states, as `file:line` -> major."""
     majors: dict[str, int] = {}
-    for readme in READMES:
+    for readme in readmes:
+        place = readme.relative_to(REPO) if readme.is_relative_to(REPO) else readme.name
         for number, line in enumerate(readme.read_text().splitlines(), start=1):
-            for match in README_NODE.finditer(line):
-                majors[f"{readme.relative_to(REPO)}:{number}"] = int(match["major"])
+            for index, match in enumerate(README_NODE.finditer(line), start=1):
+                majors[f"{place}:{number}#{index}"] = int(match["major"])
     return majors
 
 
@@ -145,3 +146,10 @@ def test_lock_file_carries_the_manifest_declarations() -> None:
         f"package-lock.json resolves @types/node {resolved}, "
         f"the manifest asks for major {types_node_major()}"
     )
+
+
+def test_readme_majors_keeps_every_major_of_a_line(tmp_path: Path) -> None:
+    """Two majors on one line are two places, so a disagreement within a line is seen."""
+    readme = tmp_path / "README.md"
+    readme.write_text("Runs on Node 22, or on Node 26.\n")
+    assert sorted(readme_majors((readme,)).values()) == [22, 26]

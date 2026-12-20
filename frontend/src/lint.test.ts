@@ -208,6 +208,24 @@ const sinkClean: Clean[] = SINK_PATHS.map(({ where, ts }) => ({
   code: inFunction("el.textContent = value;\n  document.title = value;\n  JSON.parse(value);"),
 }));
 
+// The ban is by directory, not by language: a JavaScript file under src/ is under it too.
+const javascriptRefused: Refused[] = [
+  {
+    name: "eval in a JavaScript file",
+    path: "src/lib/sink.js",
+    code: "export const run = (value) => {\n  eval(value);\n};\n",
+    rules: ["no-eval"],
+    mention: "eval",
+  },
+];
+const javascriptClean: Clean[] = [
+  {
+    name: "textContent in a JavaScript file",
+    path: "src/lib/sink.js",
+    code: "export const run = (el, value) => {\n  el.textContent = value;\n};\n",
+  },
+];
+
 // The ban reaches the generated components and nothing else of the lint does: the key lint and
 // the project's other rules stay off them.
 const generatedClean: Clean[] = [
@@ -229,7 +247,7 @@ describe("a literal user-facing string is refused", () => {
 });
 
 describe("the sinks of markup and code are refused everywhere under src/", () => {
-  test.each(sinkRefused)("$name", async (sample) => {
+  test.each([...sinkRefused, ...javascriptRefused])("$name", async (sample) => {
     const messages = await lint(sample.path, sample.code);
     expect(messages.map((m) => `${m.ruleId}: ${m.message}`)).toHaveLength(1);
     expect(sample.rules).toContain(messages[0].ruleId);
@@ -239,7 +257,7 @@ describe("the sinks of markup and code are refused everywhere under src/", () =>
 });
 
 describe("the clean counterparts are accepted, and are linted", () => {
-  test.each([...textClean, ...attributeClean, ...sinkClean, ...generatedClean])(
+  test.each([...textClean, ...attributeClean, ...sinkClean, ...javascriptClean, ...generatedClean])(
     "$name",
     async (sample) => {
       const messages = await lint(sample.path, sample.code);

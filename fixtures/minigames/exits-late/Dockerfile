@@ -1,3 +1,3 @@
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # Runs for two seconds and then exits: inside a long settle period, past a short one.
 CMD ["sh", "-c", "sleep 2; exit 3"]

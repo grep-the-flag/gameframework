@@ -183,8 +183,8 @@ print('{"status": 200}', flush=True)
 
 
 def test_the_moment_of_asking_is_after_the_login_and_before_the_answer() -> None:
-    """PLAN-025: a start-up and a login take a second, and a session that ended meanwhile would have
-    been counted as ended by the router."""
+    """M3 Task 18, the measurement's protocol: a start-up and a login take a second, and a session
+    that ended meanwhile would have been counted as ended by the router."""
     began = time.monotonic()
     with OnWord([sys.executable, "-c", SLOW]) as asking:
         assert time.monotonic() - began >= 0.4  # it is ready, and nothing has been asked yet

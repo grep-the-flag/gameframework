@@ -574,8 +574,8 @@ def set_run_status(stack: Stack, run_id: str, status: str) -> None:
 # prints every response: status, every header in order, the body. Run as `python - <proxy address>`
 # with the requests as JSON on stdin: [{"method", "host", "path", "headers": [[name, value]],
 # "body"?}]. The Host header is the request's `host`, verbatim — a spelling the client chose, never
-# normalized. A `body`, if there is one, is sent as UTF-8 with its Content-Length (M3 Task 20,
-# PLAN-037). No SNI: the address is an IP, and every router uses the default TLS options.
+# normalized. A `body`, if there is one, is sent as UTF-8 with its Content-Length. No SNI: the
+# address is an IP, and every router uses the default TLS options.
 REQUEST = """\
 import base64, http.client, json, ssl, sys
 

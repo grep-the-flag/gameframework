@@ -1,4 +1,4 @@
-"""M3 Task 20, PR 4 review, CODE-013: api-surface.md §2.17's rule says of a staff route that changes
+"""M3 Task 20, item (f): api-surface.md §2.17's rule says of a staff route that changes
 another person's data that it is audited, and its users row says `PATCH /users/{id}` and
 `POST /users/{id}/deactivate` are, a change of `role` among them (`installation` scope as ever),
 and the two reads are not.

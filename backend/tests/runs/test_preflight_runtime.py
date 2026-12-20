@@ -588,7 +588,7 @@ def test_where_the_agent_did_not_answer_there_is_nothing_to_warn_of(
 
 
 # ---------------------------------------------------------------------------
-# the disk bound (orchestrator-agent-contract.md §3.4, §6; M3 Task 20, item (h), Q7, Q16, S2)
+# the disk bound (orchestrator-agent-contract.md §3.4, §6; M3 Task 20, item (h))
 # ---------------------------------------------------------------------------
 
 NO_DISK_BOUND = (
@@ -607,7 +607,7 @@ def _not_enforced(size: int) -> str:
 def test_a_configured_bound_the_daemon_does_not_enforce_fails_the_preflight(
     client: TestClient, db_session: Session, agent: FakeAgent
 ) -> None:
-    # S2: a High does not stand behind a warning. With a bound configured and no quota enforced,
+    # A High does not stand behind a warning. With a bound configured and no quota enforced,
     # the agent gives no game container the bound, and the run does not start.
     game = Game("mini-solo")
     _stock(agent, game)
@@ -628,7 +628,7 @@ def test_a_configured_bound_the_daemon_does_not_enforce_fails_the_preflight(
 def test_a_bound_switched_off_is_a_warning(
     client: TestClient, db_session: Session, agent: FakeAgent
 ) -> None:
-    # Q16, `(h)-2`: an operator may switch the bound off, and the preflight names it at every run.
+    # `(h)-2`: an operator may switch the bound off, and the preflight names it at every run.
     game = Game("mini-solo")
     _stock(agent, game)
     agent.script_runtime(

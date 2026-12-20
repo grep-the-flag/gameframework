@@ -334,7 +334,7 @@ def resolve_staff_write_target(
     role must not get confirmed about one specific account. A no-op for an
     admin caller, whose object scope is `any` (§2.17).
 
-    The target is read under the account's lock (`lock_account`, CODE-020), so a promotion that
+    The target is read under the account's lock (`lock_account`), so a promotion that
     commits first is the role this reads and refuses, and the lock is held until the write commits.
     `with_run` where the write's audit row refers to the target's run: that run, locked, comes back
     with it.

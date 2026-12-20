@@ -86,7 +86,8 @@ def _ordinary_end(stack: Stack, prepared: dict[str, Any]) -> str | None:
 def _put_in_order(stack: Stack, prepared: dict[str, Any]) -> list[str]:
     """The worker at work again, and the framework given the time to find the instances gone: the
     finish job, or the sweep for a run that never started, clears the credentials it holds. All of
-    it within `ORDER_SECONDS` (Q14): each call gets what is left, and no more."""
+    it within `ORDER_SECONDS` (M3 Task 18, Clearing up): each call gets what is left, and no
+    more."""
     run: str = prepared["run_id"]
     deadline = time.monotonic() + ORDER_SECONDS
 

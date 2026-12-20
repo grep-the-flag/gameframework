@@ -397,7 +397,7 @@ def test_a_bind_address_that_is_not_an_address_is_refused(
     assert [error["loc"] for error in excinfo.value.errors()] == [("proxy_bind_address",)]
 
 
-# M3 Task 20, item (n), ruled (Q13, N3): every per-instance network is a /28 of one pool, default
+# M3 Task 20, item (n): every per-instance network is a /28 of one pool, default
 # 10.213.128.0/17, the composition's GF_INSTANCE_NETWORK_POOL under the agent's own prefix (Daniel's
 # ruling, PR 2).
 
@@ -431,7 +431,7 @@ def test_an_instance_network_pool_that_holds_no_ipv4_28_is_refused_at_startup(
     assert [error["loc"] for error in excinfo.value.errors()] == [("instance_network_pool",)]
 
 
-# Contract §3.4 and §11 (M3 Task 20, item (h), ruled Q7): one size for the installation, the storage
+# Contract §3.4 and §11 (M3 Task 20, item (h)): one size for the installation, the storage
 # driver's quota on every game container. Unset, the composition's default; empty, no bound.
 
 

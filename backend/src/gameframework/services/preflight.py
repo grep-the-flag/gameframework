@@ -326,7 +326,7 @@ VAULT_KEY_MISSING = "the vault key is not configured (GF_VAULT_KEY)"
 NO_USER_NAMESPACE = "the container runtime reports no user-namespace remap and is not rootless"
 NO_MANDATORY_ACCESS = "the container runtime reports neither AppArmor nor SELinux"
 # What an installation may switch off without failing one (agent contract §3.4, §6; M3 Task 20,
-# item (h), ruled Q16 and S2): named at every run, since one player with a shell can then fill the
+# item (h)): named at every run, since one player with a shell can then fill the
 # host's disk.
 NO_DISK_BOUND = (
     "the disk bound is switched off (GF_AGENT_CONTAINER_DISK_LIMIT is empty): a game can fill the "
@@ -376,7 +376,7 @@ def _confinement(security_options: list[str]) -> tuple[list[str], list[str]]:
 def _disk_bound(limit: ContainerDiskLimit | None) -> tuple[list[str], list[str]]:
     """Errors and warnings from what the agent says of the disk bound (agent contract §3.4, §6;
     M3 Task 20, item (h)). A bound configured and not enforced fails: the agent then gives no game
-    container the bound, and a High does not stand behind a warning (S2). A bound switched off is
+    container the bound, and a High does not stand behind a warning. A bound switched off is
     the operator's choice, and is warned of."""
     if limit is None:
         return [], [NO_DISK_BOUND]

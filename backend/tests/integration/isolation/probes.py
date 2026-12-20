@@ -31,7 +31,8 @@ CONNECT_SECONDS = 3.0
 SPEAK_SECONDS = 1.5
 ANSWER_SECONDS = 3.0
 
-# Everything that is sent outside on purpose, and how often at most (M3-Task-18-Plan.md §11).
+# Everything that is sent outside on purpose, and how often at most (M3-Task-Plan.md, Task 18,
+# "What leaves the machine").
 OUTSIDE: dict[str, Any] = {
     "tcp": [["1.1.1.1", 443], ["8.8.8.8", 443], ["9.9.9.9", 443]],
     "dns": ["1.1.1.1", "8.8.8.8"],

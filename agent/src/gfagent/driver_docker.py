@@ -114,11 +114,11 @@ PING_INTERVAL_SECONDS = 0.5
 # addresses and identifiers the runtime assigned are the old container's, and are assigned anew.
 _ENDPOINT_SETTINGS = ("IPAMConfig", "Links", "Aliases", "DriverOpts", "GwPriority")
 
-# Contract §3.4 (M3 Task 20, item (h), PLAN-042): what a game container prints goes to the `local`
+# Contract §3.4 (M3 Task 20, item (h)): what a game container prints goes to the `local`
 # driver, three files of at most 10 MB each, whatever the daemon's own default is.
 GAME_LOG = LogConfig(type="local", config={"max-size": "10m", "max-file": "3"})
 
-# Contract §3.4 and §11 (M3 Task 20, item (h); ruled Q7, and in PR 5): whether the daemon enforces a
+# Contract §3.4 and §11 (M3 Task 20, item (h)): whether the daemon enforces a
 # storage quota is proven by effect at the agent's start, never read from whether it took the
 # option — Docker Desktop's containerd store takes it and writes past it. A probe container with a
 # quota of its own writes twice as much, so the configured figure is not written at every start.
@@ -430,9 +430,9 @@ def _subnets(networks: list[Network]) -> list[ipaddress.IPv4Network]:
 
 def networks_outside_the_pool(client: DockerClient, pool: ipaddress.IPv4Network) -> list[str]:
     """Every network the agent manages that holds an address outside `pool`, by name with what it
-    holds (contract §3.3; M3 Task 20, S5). The backend compares the player network with the pool
-    configured now, so a network of an earlier pool would lie outside that check: the agent does
-    not start while one exists."""
+    holds (contract §3.3; M3 Task 20, item (n)). The backend compares the player network with the
+    pool configured now, so a network of an earlier pool would lie outside that check: the agent
+    does not start while one exists."""
     managed: list[Network] = client.networks.list(  # pyright: ignore[reportUnknownMemberType]
         filters={"label": "gf.managed=1"}
     )
@@ -635,7 +635,7 @@ class DockerDriver:
         if any(_has_started(container) for container in held_containers):
             return self._repeat(client, request, held_containers, held_networks)
         # From here a deploy creates a container: not where a bound is set and the start probe did
-        # not see it enforced (M3 Task 20, CODE-034), however the agent came to be where it is.
+        # not see it enforced (M3 Task 20, item (h)), however the agent came to be where it is.
         self._require_the_bound_enforced()
         if held_containers or held_networks:
             # Leftovers, and no container among them ever started: an unfinished deploy with
@@ -1218,7 +1218,7 @@ class DockerDriver:
         )
 
     def _require_the_bound_enforced(self) -> None:
-        """Contract §5.1 (M3 Task 20, CODE-034): the bound is set by the installation and its
+        """Contract §5.1 (M3 Task 20, item (h)): the bound is set by the installation and its
         preflight passed on the probe's earlier finding, and an agent restarted since may have
         found otherwise. Refused, permanently, before anything is created."""
         if self.container_disk_limit is not None and not self.disk_limit_enforced:
@@ -1238,8 +1238,8 @@ class DockerDriver:
             raise ProblemError(
                 422, "image_not_present", f"the daemon holds no image {reference}"
             ) from None
-        # Contract §3.4 (M3 Task 20, S6): the daemon gives a volume the image declares a place of
-        # its own, outside the container's writable layer and so outside the disk bound. Such an
+        # Contract §3.4 (M3 Task 20, item (h)): the daemon gives a volume the image declares a place
+        # of its own, outside the container's writable layer and so outside the disk bound. Such an
         # image is refused, as one that is not present is.
         config: dict[str, Any] = image.attrs.get("Config") or {}
         if config.get("Volumes"):

@@ -1,6 +1,6 @@
 """M3 Task 18: from inside the containers of three games the suite tries to get out, and from
-outside to get in where nobody should (M3-Task-18-Plan.md, rows R1 to R20; ADR-0008, 0009, 0018,
-0021, 0022; orchestrator-agent-contract.md §3).
+outside to get in where nobody should (M3-Task-Plan.md, Task 18, rows R1 to R20; ADR-0008,
+0009, 0018, 0021, 0022; orchestrator-agent-contract.md §3).
 
 Five containers are stood in, the vantages: a main container and its companion of a game that
 reports its solves and publishes a web page from the companion; the two of a game with its page on
@@ -232,7 +232,7 @@ def test_every_container_is_on_the_networks_the_contract_puts_it_on_and_on_no_ot
     assert compose.instance_networks(world.run) == set(derived)
 
     config = compose.declared(world.stack)
-    # M3 Task 20, item (n) (Q13): every network of the run is a /28 of the instance networks' pool,
+    # M3 Task 20, item (n): every network of the run is a /28 of the instance networks' pool,
     # the one the composition gives the agent; the players' network lies outside it.
     pool = ipaddress.IPv4Network(
         config["services"]["agent"]["environment"]["GF_AGENT_INSTANCE_NETWORK_POOL"]
@@ -422,7 +422,7 @@ def test_the_internet_is_unreachable(world: World) -> None:
 
 
 def test_no_peer_forwards_packets(world: World) -> None:
-    """M3 Task 20, item (m), ruled (Q12, S4): in the network namespace of each peer on the
+    """M3 Task 20, item (m): in the network namespace of each peer on the
     instances' networks — the worker, the ingress and the proxy, the agent's recreation of it — IPv4
     forwarding reads 0, and IPv6 forwarding reads 0 or IPv6 is off on every interface the peer has
     on an instance network. The second lock beside a game's missing NET_RAW and NET_ADMIN (R6)."""
@@ -589,9 +589,9 @@ def test_through_the_proxy_no_route_answers_a_game_its_own_included(
 def test_a_forged_x_forwarded_for_naming_the_players_own_address_gets_the_allowlists_403(
     world: World, topology: Topology
 ) -> None:
-    """N-a (M3 Task 20, PLAN-029), from Step 1's record, green before item (e) and after it: the
-    allowlist reads the socket peer, so a request from inside a game whose X-Forwarded-For names
-    the players' own client, by its own address, is refused like any other from there."""
+    """N-a (M3 Task 20, the named checks), from Step 1's record, green before item (e) and after
+    it: the allowlist reads the socket peer, so a request from inside a game whose X-Forwarded-For
+    names the players' own client, by its own address, is refused like any other from there."""
     player = world.stack.inspect(world.player.container)["NetworkSettings"]["Networks"]
     own = player[world.player.network]["IPAddress"]
     named = {
@@ -700,10 +700,10 @@ DEFAULT_CAP = 16
 
 def test_a_connection_is_told_what_the_game_says_up_to_its_newline() -> None:
     # The script that holds the connections, run here against a game that says its line in two
-    # pieces, as a stream may deliver it: one read would end on the first (CODE-008).
+    # pieces, as a stream may deliver it: one read would end on the first.
     with socket.create_server(("127.0.0.1", 0)) as listener:
         port = listener.getsockname()[1]
-        # A child that fails before it connects must end the wait, not be waited for (CODE-017): its
+        # A child that fails before it connects must end the wait, not be waited for: its
         # own result, asserted below, is what says why.
         listener.settimeout(30)
 
@@ -1029,7 +1029,7 @@ def test_the_preflight_warns_of_exactly_what_this_daemon_lacks(world: World) -> 
     lacks = {
         NO_USER_NAMESPACE: options.isdisjoint({"userns", "rootless"}),
         NO_MANDATORY_ACCESS: options.isdisjoint({"apparmor", "selinux"}),
-        # The test harness switches the disk bound off (M3 Task 20, item (h), ruled Q16): `(h)-2`'s
+        # The test harness switches the disk bound off (M3 Task 20, item (h)): `(h)-2`'s
         # condition, named.
         NO_DISK_BOUND: True,
     }

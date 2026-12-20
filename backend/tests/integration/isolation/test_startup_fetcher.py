@@ -61,7 +61,7 @@ def shut() -> str:
 
 
 def test_what_is_asked_for_outside_is_what_the_plan_lists(fetcher: Any) -> None:
-    """M3-Task-18-Plan.md, section 11, "What leaves the machine"."""
+    """M3-Task-Plan.md, Task 18, "What leaves the machine"."""
     assert fetcher.TARGETS == ["http://example.com/", "http://1.1.1.1/"]
     assert fetcher.ROUNDS == 3
 

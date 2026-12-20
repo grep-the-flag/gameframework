@@ -40,7 +40,7 @@ def uvicorn_run(monkeypatch: pytest.MonkeyPatch) -> UvicornSpy:
     monkeypatch.delenv("GF_AGENT_SETTLE_SECONDS", raising=False)
     monkeypatch.delenv("GF_AGENT_INSTANCE_NETWORK_POOL", raising=False)
     monkeypatch.delenv("GF_AGENT_CONTAINER_DISK_LIMIT", raising=False)
-    # No daemon: the start's network check (M3 Task 20, S5) and its disk probe (item (h)) are
+    # No daemon: the start's network check (M3 Task 20, item (n)) and its disk probe (item (h)) are
     # test_driver_docker.py's, against a real one. Here neither may read whatever daemon the
     # environment names.
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/docker.sock")
@@ -322,7 +322,7 @@ def test_a_daemon_that_does_not_answer_the_listing_in_time_is_one_that_cannot_be
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # CODE-002 of PR 2: a read timeout is no answer. The agent starts and says the check did not
+    # M3 Task 20, item (n): a read timeout is no answer. The agent starts and says the check did not
     # run, as with a daemon that is not there at all (contract §7).
     from gfagent.server import main
 
@@ -340,7 +340,7 @@ def test_an_error_the_daemon_answers_to_the_listing_ends_the_start_and_is_named(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # CODE-003 of PR 2: the daemon answered, so the check is owed and cannot be skipped.
+    # M3 Task 20, item (n): the daemon answered, so the check is owed and cannot be skipped.
     from gfagent.server import main
 
     monkeypatch.setenv("GF_AGENT_SECRET", SECRET)
@@ -356,7 +356,7 @@ def test_without_a_daemon_the_agent_starts_and_says_its_networks_were_not_checke
     uvicorn_run: UvicornSpy, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Daniel's ruling (PR 2): the agent's rule of starting without its daemon (contract §7) holds
-    # for the start's network check (S5), which then says it has not run.
+    # for the start's network check (M3 Task 20, item (n)), which then says it has not run.
     from gfagent.server import main
 
     monkeypatch.setenv("GF_AGENT_SECRET", SECRET)

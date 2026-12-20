@@ -206,7 +206,8 @@ def test_the_logs_are_collected_once_where_the_end_fails_too(world: World) -> No
 
 
 def test_the_whole_of_putting_the_stack_in_order_keeps_within_its_time(world: World) -> None:
-    """Q14: sixty seconds more, the worker made anew included, and not sixty for the last look."""
+    """M3 Task 18, Clearing up: sixty seconds more, the worker made anew included, and not sixty
+    for the last look."""
     world.worker, world.finish_ends_in, world.recreate_takes = False, "pending", 50.0
     with pytest.raises(AssertionError, match="finish job is pending"):
         end_run(STACK, PREPARED)

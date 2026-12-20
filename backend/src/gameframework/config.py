@@ -30,7 +30,7 @@ _SHARED_SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
 # GF_EVENT_DOMAIN (Task 8) and GF_PLAYER_TCP_HOST (M3 Task 11): labels of [a-z0-9-], none empty,
 # so no leading or trailing dot.
 _LOWERCASE_DNS_NAME_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
-# M3 Task 20, item (n), ruled (Q13): every per-instance network is a /28 of the pool.
+# M3 Task 20, item (n): every per-instance network is a /28 of the pool.
 _INSTANCE_NETWORK_PREFIX = 28
 
 
@@ -143,14 +143,14 @@ class Settings(BaseSettings):
     # silently coerced, and so is the blank form (`GF_TCP_PORT_RANGE=`),
     # which is a value and not an absence.
     tcp_port_range: Annotated[tuple[int, int], NoDecode]
-    # M3 Task 20, item (n), ruled (Q13, N3): the pool the agent carves every per-instance network
+    # M3 Task 20, item (n): the pool the agent carves every per-instance network
     # from, a /28 each (orchestrator-agent-contract.md §3.3), read here only to refuse a player
     # network that overlaps it (below). The composition passes the agent the same variable. Ruled
     # default; strict like `player_network_cidr`, and IPv4 no narrower than a /28 (Daniel's ruling,
     # PR 2): any other pool holds no network of the ruled size. Declared before
     # `player_network_cidr`, whose validator reads it.
     instance_network_pool: ipaddress.IPv4Network = ipaddress.IPv4Network("10.213.128.0/17")
-    # M3 Task 20, item (i), ruled (Q8): how many TCP connections one source holds at once on one
+    # M3 Task 20, item (i): how many TCP connections one source holds at once on one
     # published game port, rendered into every TCP router. 16 is enough for one person's terminals
     # and copies and a fraction of what an SSH game keeps for connections that have not logged in;
     # a site that arrives from one address raises it. None below one: it would admit nobody. None

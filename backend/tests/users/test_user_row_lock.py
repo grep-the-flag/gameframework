@@ -1,4 +1,4 @@
-"""M3 Task 20, PR 4 review, CODE-010 and CODE-011: the invariant "staff hold no participations"
+"""M3 Task 20, item (f): the invariant "staff hold no participations"
 (data-model.md §6) is checked by three writers that each read the account and then write: the
 import adds a participation to an account it has read as a `player`, the role change gives an
 account it has read as holding none a staff role, and the login issues a session to an account it
@@ -221,7 +221,7 @@ def test_a_password_change_is_not_followed_by_a_session_that_a_demotion_could_no
     others: ThreadPoolExecutor,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CODE-019. The password change has deleted the sessions the account held and is about to issue
+    """The password change has deleted the sessions the account held and is about to issue
     the one it answers with. A demotion that arrives now finds nothing to revoke when the change has
     committed in between, and the account ends the demotion holding a session. Revoking and issuing
     are one transaction under the account's row: the demotion waits, then revokes the new one."""
@@ -264,7 +264,7 @@ def test_a_password_change_whose_session_a_demotion_has_revoked_is_refused(
     others: ThreadPoolExecutor,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CODE-019. The demotion has revoked the session the request stands on and has not committed.
+    """The demotion has revoked the session the request stands on and has not committed.
     The request that waits for the account's row finds it gone, and is refused as any request of a
     revoked session is: no new password, no new session."""
     _log_in_as_admin(client, db_session)
@@ -303,7 +303,7 @@ def test_a_gameadmins_write_to_an_account_an_admin_has_just_promoted_is_refused(
     monkeypatch: pytest.MonkeyPatch,
     write: str,
 ) -> None:
-    """CODE-020. A gameadmin's user write reaches participant accounts only, and the account is read
+    """A gameadmin's user write reaches participant accounts only, and the account is read
     for that under the lock the promotion holds: it waits, and reads the staff account the promotion
     leaves, answered `404` as any staff target is. Unlocked, it authorizes the player it was."""
     _log_in_as_admin(client, db_session)
@@ -336,7 +336,7 @@ def test_a_participant_write_and_an_import_into_the_same_run_do_not_wait_for_eac
     others: ThreadPoolExecutor,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CODE-021. The audit row of a write to a participant refers to the run, and the import holds
+    """The audit row of a write to a participant refers to the run, and the import holds
     the run's row while it waits for the account's. Whoever takes the account's row first and the
     run's second waits for the other for ever, and PostgreSQL ends one of them. The run's row comes
     first for both: the import waits for the write, and then refuses the participant it finds."""
@@ -364,7 +364,7 @@ def test_a_participant_write_holds_nothing_when_it_goes_for_the_run(
     others: ThreadPoolExecutor,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CODE-021, the order itself. The write is held where it is about to take the run's row. It
+    """The order itself. The write is held where it is about to take the run's row. It
     holds the account's row there if it took it first, and the import that takes the run's row in
     the meantime waits for it, while the write waits for the import: PostgreSQL ends one of them.
     The run's row is the first it takes, so it holds nothing, and the import passes."""
@@ -400,7 +400,7 @@ def test_two_admins_changing_each_others_roles_do_not_wait_for_each_other(
     others: ThreadPoolExecutor,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CODE-022. Each role change holds its target's row and writes an audit row that refers to its
+    """Each role change holds its target's row and writes an audit row that refers to its
     actor's, which the other holds. `FOR NO KEY UPDATE` serializes the writers of an account and
     lets a row refer to it, so neither waits: both succeed. Both are held where they hold their
     target and have not written, so that neither can finish first."""

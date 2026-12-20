@@ -1,5 +1,5 @@
 """M3 Task 18: what a pause does on the TCP tier, and what becomes of a session that was open when
-the router went (M3-Task-18-Plan.md section 6, rows P1 to P7, and R21; ADR-0018, ADR-0008;
+the router went (M3-Task-Plan.md, Task 18, rows P1 to P7 and R21; ADR-0018, ADR-0008;
 data-model.md §3.9).
 
 A run of its own with four teams: two in a game with a web surface, each following a stream of its

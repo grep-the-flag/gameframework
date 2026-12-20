@@ -15,7 +15,7 @@ from gfagent.main import create_app
 
 
 def _refuse_networks_outside_the_pool(settings: Settings) -> None:
-    """M3 Task 20, S5: no start while a network the agent manages lies outside the pool, each
+    """M3 Task 20, item (n): no start while a network the agent manages lies outside the pool, each
     named. A daemon that cannot be reached is no reason not to start (contract §7), and then the
     check has not run, which is said (Daniel's ruling, PR 2): only a misconfiguration keeps the
     daemon away at start, and the restart that corrects it runs the check. A listing that times
@@ -59,7 +59,7 @@ def _probe_the_disk_bound(driver: DockerDriver) -> None:
     its daemon enforces a storage quota, with the image of its own container, found by its
     hostname. Whatever keeps the probe from an answer — no daemon, no container of its own, a
     daemon that refuses the option — leaves the bound not enforced: no game container is created
-    while one is configured (CODE-034), and the preflight fails. The agent says which, and starts;
+    while one is configured (item (h)), and the preflight fails. The agent says which, and starts;
     its next start probes again."""
     limit = driver.container_disk_limit
     if limit is None:

@@ -274,7 +274,7 @@ def test_a_player_network_that_is_not_one_cidr_is_refused_at_startup(
 
 
 # --- M3 Task 20, item (n): the instance networks' pool -------------------------------------------
-# Ruled (Q13, N3): every per-instance network is a /28 out of GF_INSTANCE_NETWORK_POOL, default
+# M3 Task 20, item (n): every per-instance network is a /28 out of GF_INSTANCE_NETWORK_POOL, default
 # 10.213.128.0/17, and the backend refuses to start with a player network that overlaps the pool,
 # 0.0.0.0/0 included — with one, rule 7's allowlist would admit a game's own address.
 

@@ -199,7 +199,7 @@ def patch_user(
         if target.id == auth.user.id:
             forbidden("self_role_change_denied")
         if body.role != target.role:
-            # M3 Task 20, item (f), ruled (Q6): data-model.md §6, staff hold no participations. A
+            # M3 Task 20, item (f): data-model.md §6, staff hold no participations. A
             # change to `player` stays allowed — the account cannot log in until a run's roster
             # holds it, which is how a former member of staff becomes a participant.
             if body.role in _STAFF_ROLES and _holds_a_participation(db, target):

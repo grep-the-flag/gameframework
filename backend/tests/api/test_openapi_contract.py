@@ -89,7 +89,7 @@ def test_no_documentation_or_schema_route_is_served(client: TestClient, path: st
     """M3 Task 20, O-a-1: the application serves no interactive documentation and no schema route,
     in any composition. The contract above reads the schema from the application object, which
     stays: nothing reads it over HTTP. Asked of the application every route test is asked of, by
-    the shared client (CODE-016)."""
+    the shared client."""
     # The control: the schema is still there to be read from the object the client serves.
     assert client.app.openapi()["paths"]  # type: ignore[attr-defined]
 

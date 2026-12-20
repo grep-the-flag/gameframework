@@ -15,12 +15,12 @@ _SECRET_RE = re.compile(r"[\x20-\x7e]{32,}")
 ContainerName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")]
 NetworkName = ContainerName
 
-# Contract §3.3 (M3 Task 20, item (n), ruled Q13): the size of every per-instance network, and the
+# Contract §3.3 (M3 Task 20, item (n)): the size of every per-instance network, and the
 # pool they are carved from unless the deployment names another.
 INSTANCE_NETWORK_PREFIX = 28
 DEFAULT_INSTANCE_NETWORK_POOL = ipaddress.IPv4Network("10.213.128.0/17")
 
-# Contract §3.4 and §11 (M3 Task 20, item (h), ruled Q7): the size every game container may write,
+# Contract §3.4 and §11 (M3 Task 20, item (h)): the size every game container may write,
 # as the composition's default gives it, and Docker's notation for a size: a whole number of bytes
 # with an optional unit, binary multiples, as `--storage-opt size=1g` reads it.
 DEFAULT_CONTAINER_DISK_LIMIT = 1024**3
@@ -63,13 +63,13 @@ class Settings(BaseSettings):
     # Contract §5.6 and §11: the host address a run's entrypoint ports are published on, default
     # every interface — Docker's blank host address, as the stack's own unqualified ports carry.
     proxy_bind_address: str = ""
-    # Contract §3.3 and §11 (M3 Task 20, item (n), ruled Q13): the pool every per-instance network
+    # Contract §3.3 and §11 (M3 Task 20, item (n)): the pool every per-instance network
     # is created out of, a /28 each, so that a player network that holds none of it keeps every
     # game outside the proxy's allowlist. The composition's GF_INSTANCE_NETWORK_POOL, which the
     # backend also reads. IPv4 and no narrower than a /28, with no host bits: any other value holds
     # no network of the ruled size and is refused here (Daniel's ruling, PR 2).
     instance_network_pool: ipaddress.IPv4Network = DEFAULT_INSTANCE_NETWORK_POOL
-    # Contract §3.4 and §11 (M3 Task 20, item (h), ruled Q7): the storage driver's quota on every
+    # Contract §3.4 and §11 (M3 Task 20, item (h)): the storage driver's quota on every
     # game container, in bytes, applied only where the agent's probe at its start saw a quota
     # enforced. Unset, the composition's default; an empty variable switches the bound off (None),
     # and is the only value that does.

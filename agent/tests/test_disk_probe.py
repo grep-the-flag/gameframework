@@ -1,4 +1,4 @@
-"""What the disk bound's start probe found, read (M3 Task 20, item (h); ruled Q7, and in PR 5: the
+"""What the disk bound's start probe found, read (M3 Task 20, item (h): the
 probe container has a quota of 16 MiB of its own and writes 32 MiB).
 
 The quota is enforced where the write was refused for want of space once it had come near the
@@ -63,7 +63,7 @@ def test_a_file_system_size_within_one_fragment_of_the_quota_is_the_quota(off: i
 
 
 def test_a_refusal_inside_the_window_on_a_disk_of_its_own_size_is_not_a_quota() -> None:
-    # CODE-033: a daemon that took the option and enforced nothing, on a host disk with just room
+    # A daemon that took the option and enforced nothing, on a host disk with just room
     # for 12 MiB more. The write is refused inside the window, and the file system under it is the
     # host's, which is how it differs from a quota.
     said = _said(12 * 1024**2, "ENOSPC", size=50 * 1024**3)
@@ -83,7 +83,7 @@ def test_a_file_system_size_further_than_a_fragment_from_the_quota_is_not_the_qu
 def test_the_probe_script_reports_the_size_and_the_fragment_of_the_file_system_it_writes_on(
     tmp_path: Path,
 ) -> None:
-    # CODE-033: the verdict reads two numbers the script has to print. It writes into the
+    # The verdict reads two numbers the script has to print. It writes into the
     # temporary directory, which here is a directory of this test's own.
     ran = subprocess.run(
         [sys.executable, "-c", _DISK_PROBE],

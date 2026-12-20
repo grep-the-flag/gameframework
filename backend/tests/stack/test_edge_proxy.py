@@ -218,7 +218,7 @@ def test_the_recreated_proxy_keeps_its_fixed_edge_address(
 ) -> None:
     # M3 Task 20, item (e): the API trusts the proxy's fixed address on `edge` alone, so the
     # recreation must keep it (contract §5.6: the network attachments carried over). The project
-    # sets it as compose.yaml does, in a range of its own (PLAN-032).
+    # sets it as compose.yaml does, in a range of its own.
     assert applied[0] == 200
     attached = stack.inspect_proxy()["NetworkSettings"]["Networks"][f"{stack.project}_edge"]
     assert attached["IPAddress"] == stack.edge_address

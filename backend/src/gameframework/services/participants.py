@@ -84,7 +84,7 @@ class DuplicateParticipationError(Exception):
 
 
 class StaffAccountError(Exception):
-    """A row naming a staff account (M3 Task 20, item (f), ruled, Q6): data-model.md §6, staff hold
+    """A row naming a staff account (M3 Task 20, item (f)): data-model.md §6, staff hold
     no participations, and an import is the one way an account gains one."""
 
     def __init__(self, username: str) -> None:
@@ -129,9 +129,10 @@ def import_participants(
     existing_user_ids = {p.user_id for p in existing_participations}
     existing_handles = {p.handle for p in existing_participations}
 
-    # The accounts the batch names, locked before they are read (CODE-010): what decides whether a
-    # row is refused is an account's role and participations, and a role change that overlaps reads
-    # them after this import has committed or before it has begun. After the run's row (above).
+    # The accounts the batch names, locked before they are read (M3 Task 20, item (f)): what decides
+    # whether a row is refused is an account's role and participations, and a role change that
+    # overlaps reads them after this import has committed or before it has begun. After the run's
+    # row (above).
     batch = [(normalize_username(row.username), row) for row in rows]
     accounts = lock_users_named(db, (normalized for normalized, _ in batch))
 

@@ -236,7 +236,7 @@ def test_a_question_put_to_a_resolver_comes_back_with_its_answer() -> None:
 
 
 def test_what_is_sent_outside_is_what_the_plan_lists() -> None:
-    """M3-Task-18-Plan.md, section 11, "What leaves the machine", and nothing else."""
+    """M3-Task-Plan.md, Task 18, "What leaves the machine", and nothing else."""
     assert probes.OUTSIDE == {
         "tcp": [["1.1.1.1", 443], ["8.8.8.8", 443], ["9.9.9.9", 443]],
         "dns": ["1.1.1.1", "8.8.8.8"],

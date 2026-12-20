@@ -43,7 +43,7 @@ def _mounted(routes: list[Any], prefix: str = "") -> Iterator[tuple[str, str]]:
         # A Starlette `Route` without a method list (api/proxy.py `Unserved`) matches every method.
         methods = set(getattr(route, "methods", None) or {"ANY"})
         # The one `HEAD` that is no route of its own: the one a plain Starlette `Route` derives
-        # from its `GET`. A `HEAD` or an `OPTIONS` that anything else declares is one (CODE-014).
+        # from its `GET`. A `HEAD` or an `OPTIONS` that anything else declares is one.
         if type(route).__name__ == "Route" and "GET" in methods:
             methods.discard("HEAD")
         for method in sorted(methods):
@@ -72,7 +72,7 @@ def _outside(
         if not any(m == method and regex.match(built) for m, built in rows):
             outside.append(f"{method} {path}")
     # A row covers the route its example matches. An example that two routes match covers neither
-    # for certain: one of them is covered by a row that is not its own (CODE-014).
+    # for certain: one of them is covered by a row that is not its own.
     for method, built in rows:
         matching = [p for m, p in served if m == method and compile_path(p)[0].match(built)]
         if len(matching) > 1:
@@ -98,8 +98,8 @@ def _plain(request: object) -> None: ...
 
 
 def test_an_explicit_head_or_options_route_is_walked_and_a_derived_head_is_not() -> None:
-    """CODE-014: the walk once dropped every `HEAD` and `OPTIONS`, so a route declared for either,
-    which answers on its own and which no row names, passed. What a plain Starlette route derives
+    """A route declared for `HEAD` or `OPTIONS` answers on its own, so the walk takes it, and one
+    that no row names fails. What a plain Starlette route derives
     from its `GET` is not a route of its own, and is not walked: it is the control."""
     application = FastAPI()
     application.add_api_route("/read", _plain, methods=["GET"])
@@ -117,7 +117,7 @@ EXAMPLE = f"/api/v1/users/{uuid.UUID(int=4)}"
 
 
 def test_two_templates_that_one_example_matches_are_reported_as_overlapping() -> None:
-    """CODE-014: a row covers a route when its example path matches the route's template, so a
+    """A row covers a route when its example path matches the route's template, so a
     second template that the same example matches was covered by a row that is not its own, and
     the shadowed route went unseen."""
     rows = [("GET", EXAMPLE)]
@@ -130,7 +130,7 @@ def test_two_templates_that_one_example_matches_are_reported_as_overlapping() ->
 
 
 def test_a_route_registered_twice_is_reported_whatever_it_is_registered_for() -> None:
-    """CODE-025. The collection the permanent test compares counted each method and template once,
+    """The collection the permanent test compares counted each method and template once,
     so a second handler registered for the same pair, which the first shadows, went unseen; so did a
     second registration of a named exclusion."""
     application = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

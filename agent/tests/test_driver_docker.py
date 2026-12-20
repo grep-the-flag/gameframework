@@ -67,7 +67,7 @@ Filters = dict[str, str | list[str] | bool]
 MAIN_REPOSITORY = "nginxinc/nginx-unprivileged"
 MAIN_DIGEST = "sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 # Its `alpine-slim` variant: like every image a game may be, it declares no volume (contract §3.4;
-# M3 Task 20, S6 and PLAN-048).
+# M3 Task 20, item (h)).
 COMPANION_REPOSITORY = "nginxinc/nginx-unprivileged"
 COMPANION_DIGEST = "sha256:021f32b23e2bfc8610ccdec499b709625dcee1369884d7a51bd8a23a3accb301"
 MAIN_IMAGE = f"{MAIN_REPOSITORY}@{MAIN_DIGEST}"
@@ -455,7 +455,7 @@ def test_a_container_has_no_host_path_mount(
     container = _get_container(docker_client, deployed[name].handle(role))
     assert not container.attrs["HostConfig"]["Binds"]
     # Nor any mount the daemon made of its own: an image that declares a volume is refused
-    # (contract §3.4; M3 Task 20, S6), and no mount a container has is a host path.
+    # (contract §3.4; M3 Task 20, item (h)), and no mount a container has is a host path.
     assert [m for m in container.attrs["Mounts"] if m["Type"] == "bind"] == []
 
 
@@ -514,7 +514,7 @@ def test_a_containers_pid_limit_is_the_requests(
 def test_every_game_container_has_a_bounded_log(
     docker_client: DockerClient, deployed: dict[str, Deployed], name: str, role: str
 ) -> None:
-    # Contract §3.4 (M3 Task 20, item (h), PLAN-042): what a container prints is a second way onto
+    # Contract §3.4 (M3 Task 20, item (h)): what a container prints is a second way onto
     # the host's disk. The `local` driver, three files of at most 10 MB each, whatever the daemon's
     # own default.
     assert _host_config(docker_client, deployed[name], role)["LogConfig"] == {
@@ -628,7 +628,7 @@ def test_the_host_holds_no_address_on_any_network(
     assert [entry.get("Gateway") for entry in config] == [None] * len(config)
 
 
-# M3 Task 20, item (n), ruled (Q13, N3): every per-instance network is a /28 of the configured pool,
+# M3 Task 20, item (n): every per-instance network is a /28 of the configured pool,
 # so that a player network outside the pool holds no game's address and rule 7's allowlist admits
 # none (ADR-0008). The module's driver runs on the pool's default.
 
@@ -710,8 +710,8 @@ def test_the_agent_refuses_to_start_while_a_network_it_manages_lies_outside_the_
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Ruled (S5): the backend compares the player network with the configured pool, so a network
-    # of an earlier pool would lie outside that check; the agent refuses to start while one
+    # M3 Task 20, item (n): the backend compares the player network with the configured pool, so a
+    # network of an earlier pool would lie outside that check; the agent refuses to start while one
     # exists, and names it. The control first: the module's own networks lie inside the pool.
     assert len(_start_the_agent(monkeypatch)) == 1, capsys.readouterr().err
     suffix = secrets.token_hex(4)
@@ -791,7 +791,7 @@ def test_at_its_start_the_agent_probes_the_bound_with_its_own_image(
     # container, found by its hostname; what the probe found is said, and kept for every deploy.
     # A stand-in's container stands where the agent's own would. The probe is asked for with the
     # image whatever the daemon makes of it (a daemon that refuses the option makes no container,
-    # CODE-036): the events of a container are asserted where one was made.
+    # item (h)): the events of a container are asserted where one was made.
     own = stand_ins.containers["worker"]
     monkeypatch.setattr("socket.gethostname", lambda: str(own.name))
     monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "64m")
@@ -819,7 +819,7 @@ def test_where_the_daemon_refuses_the_probe_its_container_the_agent_starts_and_s
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # CODE-036: the other non-enforcing daemon, one that refuses the option outright. The probe is
+    # The other non-enforcing daemon, one that refuses the option outright. The probe is
     # asked for with the agent's own image, nothing is made, the agent starts and says why.
     own = stand_ins.containers["worker"]
     monkeypatch.setattr("socket.gethostname", lambda: str(own.name))
@@ -837,9 +837,9 @@ def test_where_the_daemon_refuses_the_probe_its_container_the_agent_starts_and_s
 
 
 # What a daemon's answer can be while the probe waits for its container or reads what it said, and
-# is not what the SDK takes for an answer (CODE-035): a body that is not JSON, a connection that
-# ends in the middle of a chunk, a body that is JSON and has no `StatusCode` or none that is a
-# number.
+# is not what the SDK takes for an answer (M3 Task 20, item (h)): a body that is not JSON, a
+# connection that ends in the middle of a chunk, a body that is JSON and has no `StatusCode` or none
+# that is a number.
 MALFORMED_ANSWERS: dict[str, tuple[str, Callable[..., Any]]] = {
     "wait-not-json": ("wait", lambda *_, **__: _raise(JSONDecodeError("Expecting value", "", 0))),
     "wait-cut-short": (
@@ -867,7 +867,7 @@ def test_a_malformed_answer_of_the_daemon_during_the_probe_is_a_quota_not_enforc
     call: str,
     answer: Callable[..., Any],
 ) -> None:
-    # CODE-035: whatever keeps the probe from an answer leaves the bound not enforced, and the
+    # Whatever keeps the probe from an answer leaves the bound not enforced, and the
     # container it made is taken away.
     monkeypatch.setattr(docker.APIClient, call, answer)
     driver = _bounded_driver(docker_client, stand_ins)
@@ -882,7 +882,7 @@ def test_the_agent_starts_and_says_why_where_the_daemon_answers_the_probe_malfor
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # CODE-035: the agent does not fail to start for a daemon that answered the probe badly.
+    # The agent does not fail to start for a daemon that answered the probe badly.
     own = stand_ins.containers["worker"]
     monkeypatch.setattr("socket.gethostname", lambda: str(own.name))
     monkeypatch.setenv("GF_AGENT_CONTAINER_DISK_LIMIT", "64m")
@@ -916,7 +916,7 @@ def _take_away(client: DockerClient, ids: list[str]) -> None:
 def test_a_probe_container_the_daemon_will_not_remove_is_named(
     docker_client: DockerClient, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # CODE-037: the removal that is refused is not swallowed: the id of what is left, and what the
+    # The removal that is refused is not swallowed: the id of what is left, and what the
     # daemon said of it, are in what the probe found.
     refused: list[str] = []
     try:
@@ -935,7 +935,7 @@ def test_a_probe_container_the_daemon_will_not_remove_is_named(
 def test_a_probe_container_that_is_already_gone_is_not_named(
     docker_client: DockerClient, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # CODE-037: a removal that finds nothing to remove left nothing behind.
+    # A removal that finds nothing to remove left nothing behind.
     refused: list[str] = []
     try:
         with monkeypatch.context() as patched:
@@ -953,7 +953,7 @@ def test_the_agent_names_the_probe_container_it_could_not_remove_at_its_start(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # CODE-037: said at the start, where an operator reads it, with the id to remove by hand.
+    # Said at the start, where an operator reads it, with the id to remove by hand.
     own = stand_ins.containers["worker"]
     refused: list[str] = []
     try:
@@ -1363,9 +1363,9 @@ def made(docker_client: DockerClient) -> Iterator[list[str]]:
 
 
 # --- what a game container may write: the disk bound and a declared volume -------------------
-# (contract §3.4, §5.1, §6; M3 Task 20, item (h), ruled Q7 and Q16, S6)
+# (contract §3.4, §5.1, §6; M3 Task 20, item (h))
 
-# The tests of the bound set it themselves (ruled Q7): small, to be written past in a moment, and
+# The tests of the bound set it themselves: small, to be written past in a moment, and
 # far above what an image's first start writes. The write past it is half as much again.
 BOUND = 64 * 1024**2
 PAST_THE_BOUND_MIB = 96
@@ -1431,7 +1431,7 @@ def _refused_for_want_of_space(wrote: dict[str, Any]) -> bool:
 
 
 def _nothing_was_created(client: DockerClient, since: float, body: dict[str, Any]) -> None:
-    """By the daemon's own record (PLAN-046), and by what it holds now: no container and no
+    """By the daemon's own record, and by what it holds now: no container and no
     network of the instance was ever made."""
     hex_id = body["instance_id"].replace("-", "")
     names = {f"gf-{hex_id}-{role}" for role in ("main", "companion")}
@@ -1466,7 +1466,7 @@ def volume_image(
 def test_a_game_cannot_write_past_the_disk_bound(
     docker_client: DockerClient, stand_ins: StandIns, made: list[str]
 ) -> None:
-    """`(h)-1`'s evidence (ruled Q16): on a daemon that enforces a quota — the CI job
+    """`(h)-1`'s evidence (M3 Task 20, item (h)): on a daemon that enforces a quota — the CI job
     `disk-bound`'s, a data root on XFS with project quotas under the classic `overlay2` driver — a
     game container writes up to the configured bound and no further. Never skipped: on a daemon
     whose probe sees no quota enforced this fails, and says so."""
@@ -1486,7 +1486,7 @@ def test_a_game_cannot_write_past_the_disk_bound(
 def test_a_declared_volume_gives_no_place_to_write_past_the_bound(
     docker_client: DockerClient, stand_ins: StandIns, volume_image: str, made: list[str]
 ) -> None:
-    """`(h)-3`'s evidence (S6, PLAN-030, PLAN-046): a volume the image declares is no part of the
+    """`(h)-3`'s evidence (M3 Task 20, item (h)): a volume the image declares is no part of the
     container's writable layer and so not under its quota. On the enforcing daemon of
     `disk-bound`, a deploy of such an image is refused before anything exists. Where it is not, the
     test shows what the volume gives: a write past the bound into it, beside the same write into
@@ -1518,7 +1518,7 @@ def test_an_image_that_declares_a_volume_is_refused_before_anything_is_created(
     made: list[str],
     role: str,
 ) -> None:
-    # S6 on every daemon, whatever its quota: the refusal is the deploy's own (contract §5.1, before
+    # On every daemon, whatever its quota: the refusal is the deploy's own (contract §5.1, before
     # step 3), and the companion's image is read before the main container is made.
     body = _pair_body(fixture_images, **{role: volume_image})
     made.append(body["instance_id"])
@@ -1538,7 +1538,7 @@ def test_a_game_container_is_refused_while_a_bound_is_set_and_the_probe_did_not_
     made: list[str],
     probed: bool,
 ) -> None:
-    """CODE-034, which replaces PLAN-041's deploy without the option: an agent restarted between
+    """M3 Task 20, item (h): an agent restarted between
     a run's preflight and its start, whose probe then saw no quota enforced, must not deploy
     unbounded. The deploy is refused, permanently, and says why; nothing is created, by the
     daemon's own record; the observed state says the bound is not enforced."""
@@ -1570,7 +1570,7 @@ def test_a_game_container_is_refused_while_a_bound_is_set_and_the_probe_did_not_
 def test_an_instance_that_is_complete_is_not_refused_for_a_bound_not_enforced(
     docker_client: DockerClient, stand_ins: StandIns, made: list[str]
 ) -> None:
-    # CODE-034 refuses to create a game container; a repeat of a complete deploy creates none
+    # The agent refuses to create a game container; a repeat of a complete deploy creates none
     # (contract §5.1), so a start job resumed after the agent's restart still finds its instance.
     ensure_present(docker_client, MAIN_IMAGE)
     body = _single_body(MAIN_IMAGE)
@@ -2600,9 +2600,10 @@ def test_remove_takes_everything_of_an_instance_and_nothing_of_another(
 def test_remove_takes_a_containers_anonymous_volume_with_it(
     docker_client: DockerClient, stand_ins: StandIns, made: list[str]
 ) -> None:
-    # S6: no image the agent deploys declares a volume, and the removal still takes a container's
-    # anonymous volumes with it (contract §3.4, §5.2). The container is the test's own, made with
-    # the daemon's client and labelled as an instance's, as no deploy can make one any more.
+    # M3 Task 20, item (h): no image the agent deploys declares a volume, and the removal still
+    # takes a container's anonymous volumes with it (contract §3.4, §5.2). The container is the
+    # test's own, made with the daemon's client and labelled as an instance's, as no deploy can make
+    # one any more.
     ensure_present(docker_client, MAIN_IMAGE)
     instance_id = str(uuid.uuid4())
     made.append(instance_id)

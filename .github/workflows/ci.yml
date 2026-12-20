@@ -169,7 +169,7 @@ jobs:
       - run: uv sync
       - run: uv run pytest
 
-  # M3 Task 20, item (h), ruled Q16: the agent's tests of the disk bound, on a daemon that enforces a
+  # M3 Task 20, item (h): the agent's tests of the disk bound, on a daemon that enforces a
   # storage quota. The runner's daemon is given a data root on XFS mounted with project quotas, a
   # loop device made inside the job, under the classic overlay2 driver with the containerd image
   # store off. A runner that cannot be prepared fails the job and says which step; the tests never

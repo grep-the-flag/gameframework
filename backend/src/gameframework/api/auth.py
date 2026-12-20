@@ -97,9 +97,9 @@ def login(
     except InvalidCsrfToken as exc:
         raise ProblemError(403, "csrf_token_invalid") from exc
 
-    # The account's row `FOR UPDATE`, until the login commits or answers (CODE-011): the role, the
-    # participations and the active flag it is judged on are read under it, so a login that
-    # overlaps a demotion, an import or a deactivation reads what that left, and cannot issue a
+    # The account's row `FOR UPDATE`, until the login commits or answers (M3 Task 20, item (f)): the
+    # role, the participations and the active flag it is judged on are read under it, so a login
+    # that overlaps a demotion, an import or a deactivation reads what that left, and cannot issue a
     # session after the revocation that ended the others.
     username = normalize_username(body.username)
     user = lock_users_named(db, [username]).get(username)
@@ -142,7 +142,7 @@ def login(
         # lookup here would answer this refusal from whichever run a
         # query happened to return first.
         run = resolve_current_run(db, user)
-        # M3 Task 20, item (f), ruled (Q6, S7): a player with no participation resolves no run,
+        # M3 Task 20, item (f): a player with no participation resolves no run,
         # and is answered here too, with the same code and no start to announce — the account
         # belongs to no run's roster, a former member of staff changed to `player`, and has
         # nothing to log in to until an import gives it one. No new code: the answer is the
@@ -327,7 +327,7 @@ def change_password(
 ) -> PasswordChangeResponse:
     source = normalize_source(resolve_client_address(request, settings))
 
-    # The account's row, until the new session is committed with the deletion of the old (CODE-019):
+    # The account's row, until the new session is committed with the deletion of the old:
     # a demotion or a deactivation that overlaps either revoked the session this request stands on
     # first, and is refused here like any request of a revoked session, or revokes the new one.
     locked = lock_user(db, auth.user.id)

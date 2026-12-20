@@ -86,7 +86,7 @@ def request(
     data: str | None = None,
 ) -> dict[str, Any]:
     # `binding` is host-only at the framework's host: a browser sends it there and to no game.
-    # `data` is the body, sent with its length (M3 Task 20, PLAN-037).
+    # `data` is the body, sent with its length.
     sent = [(REQUEST_ID_HEADER, request_id), *(headers or [])]
     pairs = [(SESSION_COOKIE_NAME, token), (BINDING_COOKIE_NAME, binding)]
     cookies = [f"{name}={value}" for name, value in pairs if value is not None]
@@ -759,7 +759,7 @@ def test_forward_auth_p95_over_1000_sequential_calls_is_under_50_ms(
 
 
 # --- 11. M3 Task 20, item (e): the client's own address, behind the proxy ---------------------
-# Ruled (Q5, S8; Daniel's ruling, PR 2): the API trusts the proxy's fixed address on `edge` alone
+# M3 Task 20, item (e): the API trusts the proxy's fixed address on `edge` alone
 # and reads the one X-Forwarded-For entry the proxy wrote, the entrypoints having dropped the
 # client's own (they trust no forwarded header). Five failures then block the client that made them
 # (ADR-0007), and nobody else. Last in the module: a block lasts 15 minutes, and its clients'
@@ -1022,7 +1022,7 @@ def test_a_page_left_open_cannot_post_to_the_teams_next_game(
         LEFT_OPEN,
     )
 
-    # The control of the whole case: the first game served the page that is left open (CODE-009).
+    # The control of the whole case: the first game served the page that is left open.
     # A page the proxy refused would still have loaded, and the two answers below would be the
     # refusal of a page with no origin of the game's.
     assert "GET /?by=first-page" in game_log(deployed, "ahab")

@@ -382,17 +382,18 @@ def test_the_player_network_reaches_every_backend_process(cidr: str) -> None:
 
 # --- M3 Task 20, item (e): the one peer the API trusts --------------------------------------------
 
-# Ruled (Q5): the edge network and the proxy's address on it, beside the control plane's
+# M3 Task 20, item (e): the edge network and the proxy's address on it, beside the control plane's
 # 10.213.0.0/24. The production values, asserted here; the further Compose projects of
-# test_edge_proxy.py and test_traefik_plugin.py override them with a free range (PLAN-032).
+# test_edge_proxy.py and test_traefik_plugin.py override them with a free range.
 EDGE_SUBNET = "10.213.1.0/24"
 PROXY_EDGE_ADDRESS = "10.213.1.10"
 
 
 def test_the_api_trusts_exactly_the_proxys_fixed_edge_address(stack: dict[str, Any]) -> None:
-    # S8: the API trusts one peer, the proxy's fixed address on `edge`, as one /32 written in the
-    # composition like GF_AGENT_URL — the stack's own address, not an operator's choice. Settings
-    # reads the list as JSON. The frontend and the API are the only other members of `edge`.
+    # Item (e): the API trusts one peer, the proxy's fixed address on `edge`, as one /32 written in
+    # the composition like GF_AGENT_URL — the stack's own address, not an operator's choice.
+    # Settings reads the list as JSON. The frontend and the API are the only other members of
+    # `edge`.
     assert stack["networks"]["edge"]["ipam"]["config"] == [{"subnet": EDGE_SUBNET}]
     assert service(stack, "traefik")["networks"]["edge"]["ipv4_address"] == PROXY_EDGE_ADDRESS
     for name in ("backend", "worker", "migrate"):
@@ -409,7 +410,7 @@ def test_the_api_trusts_exactly_the_proxys_fixed_edge_address(stack: dict[str, A
 
 
 def test_the_development_overlay_keeps_the_trusted_peer(dev_stack: dict[str, Any]) -> None:
-    # S8: the overlay's direct port to the API stays an untrusted peer; nothing widens the set.
+    # Item (e): the overlay's direct port to the API stays untrusted; nothing widens the set.
     trusted = json.loads(environment(dev_stack, "backend")["GF_TRUSTED_PROXIES"])
     assert trusted == [f"{PROXY_EDGE_ADDRESS}/32"]
 
@@ -421,8 +422,8 @@ RULED_POOL = "10.213.128.0/17"
 
 @pytest.mark.parametrize("pool", [None, "10.99.0.0/16", "172.30.4.0/28"])
 def test_one_instance_network_pool_reaches_the_backend_and_the_agent(pool: str | None) -> None:
-    # Ruled (Q13): one composition variable, read by the backend (its player-network check) and
-    # the agent (the networks it creates and its check at start, under its own prefix: Daniel's
+    # M3 Task 20, item (n): one composition variable, read by the backend (its player-network check)
+    # and the agent (the networks it creates and its check at start, under its own prefix: Daniel's
     # ruling, PR 2); its default when unset.
     stack = config() if pool is None else config(GF_INSTANCE_NETWORK_POOL=pool)
     expected = pool or RULED_POOL
@@ -443,7 +444,7 @@ def test_the_tcp_connection_cap_reaches_the_backend(cap: str | None) -> None:
 def test_the_disk_bound_reaches_the_agent_and_an_empty_value_stays_empty(
     value: str | None, expected: str
 ) -> None:
-    # M3 Task 20, item (h), ruled Q7: the composition's default is 1g, and an empty value switches
+    # M3 Task 20, item (h): the composition's default is 1g, and an empty value switches
     # the bound off, so the composition keeps it empty rather than filling in the default.
     stack = config() if value is None else config(GF_AGENT_CONTAINER_DISK_LIMIT=value)
     assert environment(stack, "agent")["GF_AGENT_CONTAINER_DISK_LIMIT"] == expected
@@ -742,7 +743,7 @@ def test_the_ingress_defines_a_healthcheck(stack: dict[str, Any]) -> None:
 def test_the_ingress_may_bind_port_80_unprivileged(stack: dict[str, Any]) -> None:
     # The games' callback URL is http://callback.<event_domain>/... (api-surface.md §2.9): port
     # 80, from an image that runs as an unprivileged user. Stated, not left to a daemon default.
-    # M3 Task 20, item (m): beside it, forwarding off (PLAN-040).
+    # M3 Task 20, item (m): beside it, forwarding off.
     sysctls = service(stack, "callback-ingress").get("sysctls")
     assert sysctls == {"net.ipv4.ip_unprivileged_port_start": "0", "net.ipv4.ip_forward": "0"}
 
@@ -751,8 +752,8 @@ def test_the_ingress_may_bind_port_80_unprivileged(stack: dict[str, Any]) -> Non
 
 
 def test_the_worker_and_the_proxy_forward_no_ipv4_packets(stack: dict[str, Any]) -> None:
-    # Ruled (Q12, M1): the peers proxy through sockets and route for no one. The ingress carries
-    # the same key beside its port key (above).
+    # M3 Task 20, item (m): the peers proxy through sockets and route for no one. The ingress
+    # carries the same key beside its port key (above).
     for name in ("worker", "traefik"):
         assert service(stack, name).get("sysctls") == {"net.ipv4.ip_forward": "0"}, name
 
@@ -761,7 +762,7 @@ def test_the_worker_and_the_proxy_forward_no_ipv4_packets(stack: dict[str, Any])
 def test_no_service_sets_an_ipv6_key(
     stack: dict[str, Any], dev_stack: dict[str, Any], composition: str
 ) -> None:
-    # Ruled (S4): on a host whose kernel has IPv6 switched off the key does not exist, and a
+    # Item (m): on a host whose kernel has IPv6 switched off the key does not exist, and a
     # container that sets it does not start. The isolation suite reads the effect instead.
     chosen = stack if composition == "production" else dev_stack
     keys = {

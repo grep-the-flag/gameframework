@@ -75,9 +75,8 @@ the credentials file, and clears all address blocks.
 # backend (from backend/, requires uv: https://docs.astral.sh/uv/)
 uv run pytest
 
-# frontend (from frontend/, requires Node 22)
-npm ci
-npm run test
+# frontend: Node 26, which runs in the image frontend/Dockerfile pins and is never installed on
+# the host; the commands are in frontend/README.md
 ```
 
 ## License and support

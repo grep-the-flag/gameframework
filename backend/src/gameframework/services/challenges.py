@@ -153,7 +153,9 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
     Writes `provisioning` and the `provision` job row in the same
     transaction (data-model.md §3.24); the worker's `services.provisioning`
     handler consumes the row and moves the challenge on to `active` or
-    `provision_failed`.
+    `provision_failed`. The occupancy and offer checks read the team's rows
+    under the team's row lock, so a teammate's start that races this one
+    is answered `team_occupied` or the replay, never written over.
     """
     if run.status is not RunStatus.running:
         raise RunNotRunningError()
@@ -174,8 +176,21 @@ def start_challenge(db: Session, run: EventRun, user: User, challenge: Challenge
     # participant whose current run is `running` (guaranteed by the check
     # above) is already teamed.
     assert participation.team_id is not None
-    team = db.get(Team, participation.team_id)
-    assert team is not None
+    # The team's row `FOR UPDATE` before anything of its progress is read, as the solve takes it
+    # (data-model.md §6), and the run's row never after it. Two starts of one team meet here: the
+    # second waits until the first has committed, and then reads what the first left — so it
+    # answers from the ordinary checks below, and no start writes on a read another start made
+    # stale (M4 Task 2; api-surface.md §2.7). Nothing of the team was loaded before this point in
+    # the request, so the selects below read the rows as they are once the lock is held.
+    team = db.execute(
+        select(Team).where(Team.id == participation.team_id).with_for_update()
+    ).scalar_one()
+    # The run's status as it is now, read again without a lock: a pause or a finish that committed
+    # while this start waited for the team is the first refusal, before occupancy and the replay.
+    # Refreshed on the caller's own object, so the refusal's `run_status` is this value too.
+    db.refresh(run, attribute_names=["status"])
+    if run.status is not RunStatus.running:
+        raise RunNotRunningError()
 
     joined = db.execute(
         select(TeamChallenge, Challenge)

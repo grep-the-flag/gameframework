@@ -25,11 +25,16 @@ the domain and calls no command on the agent:
 (b) **A challenge left `provisioning` behind no live provision job.** The runner parks a job whose
     lease expired with its budget spent without running the handler, and a job can end `dead` for
     other reasons; the challenge stays `provisioning`. It is given a fresh `provision` job.
-(a) **A team the instance no longer holds.** The framework holds the challenge `active`; the
-    instance — recreated, with its volume but not its accounts, or with a companion that came back
-    empty — does not list the team in its instance-level status (SDK contract §4.4: the list "the
-    framework's reconciliation sweep compares against its own desired state"). It is given a
-    corrective `provision` job marked `repair`, which re-provisions without moving the row. An
+(a) **A team the instance no longer holds, or holds as failed.** The framework holds the challenge
+    `active`; the instance — recreated, with its volume but not its accounts, or with a companion
+    that came back empty — does not list the team in its instance-level status (SDK contract §4.4:
+    the list "the framework's reconciliation sweep compares against its own desired state"), or
+    lists it with `state: error` (a game that resumes its own records reports that when a resume
+    fails). Either is given a corrective `provision` job marked `repair`, which re-provisions
+    without moving the row. A team listed `error` is given none while its latest `provision` job is
+    dead: that is an operator's decision, and a new job every interval would take it away. A team
+    listed in any state but `error` is held, one whose state is missing or outside the contract's
+    three included, and the instance is named once in the log for the entries it lists so. An
     instance that cannot be asked is skipped and named in the log, never acted on: its silence says
     nothing about its teams.
 
@@ -51,7 +56,7 @@ minigame's own answer. An instance the runtime holds nothing of needs a removal 
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import distinct_on
@@ -84,6 +89,8 @@ _RECONCILE_KEY = "sweep"
 
 _PLAYING = (RunStatus.running, RunStatus.paused)
 _LIVE = (JobState.pending, JobState.leased)
+# SDK contract §4.4: the per-team `state` of the instance-level status.
+_LISTED_STATES = ("provisioning", "ready", "error")
 
 
 class RemovalError(Exception):
@@ -248,24 +255,37 @@ def _repair_teams_an_instance_lost(db: Session, lease: Lease, settings: Settings
         ).all()
         if not active:
             continue
-        held = _teams_held(db, lease, settings, instance, active[0][1])
-        if held is None:
+        listing = _teams_listed(db, lease, settings, instance, active[0][1])
+        if listing is None:
             continue
+        given_up: set[str] = set()
+        if listing.failed:
+            given_up = _keys_whose_latest_job_is_dead(db, jobs.PROVISION_JOB_TYPE)
         for team, challenge in active:
-            if str(team.id) not in held:
+            key = f"{challenge.minigame_id}:{team.id}"
+            lost = str(team.id) not in listing.held
+            failed = str(team.id) in listing.failed and key not in given_up
+            if lost or failed:
                 jobs.enqueue(
                     db,
                     jobs.PROVISION_JOB_TYPE,
-                    f"{challenge.minigame_id}:{team.id}",
+                    key,
                     {**_provision_payload(team, challenge), "repair": True},
                 )
 
 
-def _teams_held(
+class _Listing(NamedTuple):
+    held: set[str]  # every team the instance lists, in whatever state
+    failed: set[str]  # those it lists with `state: error`
+
+
+def _teams_listed(
     db: Session, lease: Lease, settings: Settings, instance: MinigameInstance, challenge: Challenge
-) -> set[str] | None:
-    """The ids of the teams the instance lists in its instance-level status, or `None` — with the
-    reason in the log — when it could not be asked or did not answer as the contract says."""
+) -> _Listing | None:
+    """The teams the instance lists in its instance-level status, or `None` — with the reason in the
+    log — when it could not be asked or did not answer as the contract says. Only the state `error`
+    sets a team apart: a state that is missing or none of the contract's three leaves it held, as
+    the sweep always read a listed team, and is named in the log once for the instance."""
     try:
         token = provisioning.management_token(settings, instance)
         manifest = provisioning.pinned_manifest(db, challenge)
@@ -280,10 +300,23 @@ def _teams_held(
         _skipped(instance, f"it answered {response.status_code} to its status")
         return None
     try:
-        return {str(team["team_id"]) for team in response.json()["teams"]}
+        entries = [(str(team["team_id"]), team.get("state")) for team in response.json()["teams"]]
     except (ValueError, KeyError, TypeError):
         _skipped(instance, "its status is outside the contract")
         return None
+    outside = sum(1 for _, state in entries if state not in _LISTED_STATES)
+    if outside:
+        _logger.warning(
+            "reconcile: instance %s of minigame %s lists %d team(s) in a state outside the "
+            "contract (SDK contract §4.4); each counts as held",
+            instance.id,
+            instance.minigame_id,
+            outside,
+        )
+    return _Listing(
+        held={team_id for team_id, _ in entries},
+        failed={team_id for team_id, state in entries if state == "error"},
+    )
 
 
 def _skipped(instance: MinigameInstance, reason: str) -> None:

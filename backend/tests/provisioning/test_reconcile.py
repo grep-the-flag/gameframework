@@ -35,6 +35,7 @@ from gameframework.db.models.runtime import InstanceHealth, MinigameInstance
 from gameframework.services import finish_job, jobs, reconcile
 from gameframework.services.orchestrator import AgentError
 
+from ..conftest import make_team, make_team_challenge
 from .conftest import T0, World
 
 MakeWorld = Callable[..., World]
@@ -442,6 +443,37 @@ def test_an_absent_team_is_repaired_whatever_its_last_provision_ended_as(
     assert corrective.id != world.job.id
     assert corrective.business_key == world.job.business_key
     assert corrective.payload == _repair_payload(world)
+
+
+def test_the_dead_guard_of_an_error_team_does_not_reach_an_absent_team_beside_it(
+    make_world: MakeWorld,
+) -> None:
+    """One summary, two teams whose latest provision is dead: the one listed `error` is held back,
+    the one the instance does not list is repaired (Q31: the condition is the `error` case's alone).
+    With no `error` in the summary no dead job is looked up at all, so only a summary that has both
+    can tell the two apart."""
+    world = _failed(make_world)
+    world.job.state = JobState.dead
+    absent = make_team(world.db, world.run)
+    make_team_challenge(world.db, absent, world.challenge, state=State.active)
+    key = f"{world.challenge.minigame_id}:{absent.id}"
+    payload = {**_repair_payload(world), "team_id": str(absent.id)}
+    world.db.add(
+        Job(
+            job_type=jobs.PROVISION_JOB_TYPE,
+            business_key=key,
+            payload=payload,
+            state=JobState.dead,
+            next_attempt_at=T0,
+        )
+    )
+    world.db.commit()
+
+    _sweep(world)
+
+    [corrective] = _enqueued(world, jobs.PROVISION_JOB_TYPE)  # the absent team's, and no other
+    assert corrective.business_key == key
+    assert corrective.payload == payload
 
 
 # ---------------------------------------------- (a) a listed state outside the contract

@@ -218,6 +218,42 @@ def test_a_queued_status_answers_ahead_of_the_team_with_its_detail(game: FakeMin
     assert second == {"team_id": TEAM, "state": "ready"}
 
 
+def _listed(game: FakeMinigame) -> list[dict[str, str]]:
+    teams: list[dict[str, str]] = _status(game, None).json()["teams"]
+    return teams
+
+
+def test_a_failed_team_stays_error_on_both_statuses_until_it_is_provisioned_again(
+    game: FakeMinigame,
+) -> None:
+    _provision(game)
+    game.fail(TEAM)
+
+    # Reads do not consume it, unlike a queued status, and the instance summary lists it too.
+    assert _status(game).json() == {"team_id": TEAM, "state": "error"}
+    assert _status(game).json() == {"team_id": TEAM, "state": "error"}
+    assert _listed(game) == [{"team_id": TEAM, "state": "error"}]
+
+    assert _provision(game).status_code == 202  # the repeat provision converges on the payload ...
+
+    assert _status(game).json() == {"team_id": TEAM, "state": "ready"}  # ... and clears the failure
+    assert _listed(game) == [{"team_id": TEAM, "state": "ready"}]
+
+
+def test_a_provision_the_game_refuses_does_not_clear_a_failed_team(game: FakeMinigame) -> None:
+    _provision(game)
+    game.fail(TEAM)
+
+    assert _provision(game, body=_body(team_handle="")).status_code == 400
+
+    assert _status(game).json()["state"] == "error"
+
+
+def test_only_a_team_the_instance_holds_can_be_failed(game: FakeMinigame) -> None:
+    with pytest.raises(KeyError):
+        game.fail(TEAM)
+
+
 def test_a_forgotten_team_is_404_on_status(game: FakeMinigame) -> None:
     _provision(game)
     game.forget(TEAM)

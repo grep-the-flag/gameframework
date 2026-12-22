@@ -20,8 +20,10 @@ under `/internal/`, on the contract's terms:
 What a test scripts is **how the minigame misbehaves**: `respond` makes the next calls to an
 endpoint answer any status of §4.6 (`400`, `401`, `404`, `409`, `422`, any `5xx`),
 `transport_fault` makes the next calls end in a timeout or a refused connection before they reach
-the app, `queue_status` puts answers ahead of a team's own, and `forget` is a container that was
-recreated and lost its team.
+the app, `queue_status` puts answers ahead of a team's own, `forget` is a container that was
+recreated and lost its team, and `fail` is a team whose provisioning or resume failed: it answers
+`error` on both status endpoints, whatever number of times it is asked, until it is provisioned
+again.
 
 This is a **unit** double for the framework's handler logic. It does not stand in for the real
 container's controls — the network, the runtime profile, the token file's mode: the wire truth is
@@ -75,6 +77,7 @@ class _Scripted:
 class _Team:
     handle: str
     polls: int = 0
+    failed: bool = False
     # What provisioning created, in the order it was created: the convergence a test reads.
     players: dict[str, str] = field(default_factory=dict)
     rewards: set[str] = field(default_factory=set)
@@ -138,6 +141,11 @@ class FakeMinigame:
     def forget(self, team_id: str) -> None:
         """A container recreated with its volume but not its accounts: the team is unknown."""
         self.teams.pop(team_id, None)
+
+    def fail(self, team_id: str) -> None:
+        """A team the instance holds whose provisioning (or resume) failed: `error` on every status
+        until a provision converges on it again. `KeyError` for a team it does not hold."""
+        self.teams[team_id].failed = True
 
     # ------------------------------------------------------------------ the client
 
@@ -224,6 +232,7 @@ class FakeMinigame:
         if problem is not None:
             return JSONResponse({"error": problem}, status_code=400)
         team = self.teams.setdefault(body["team_id"], _Team(handle=body["team_handle"]))
+        team.failed = False
         for player in body["players"]:
             if player["user_id"] not in team.players:
                 team.players[player["user_id"]] = player["handle"]
@@ -295,6 +304,8 @@ class FakeMinigame:
         detail: dict[str, Any] | None = None
         if self._queued_status:
             state, detail = self._queued_status.popleft()
+        elif team.failed:
+            state = "error"
         elif team.polls < self.polls_before_ready:
             team.polls += 1
             state = "provisioning"
@@ -306,6 +317,8 @@ class FakeMinigame:
         return JSONResponse(answer)
 
     def _peek(self, team: _Team) -> str:
+        if team.failed:
+            return "error"
         return "provisioning" if team.polls < self.polls_before_ready else "ready"
 
     # §4.5 -------------------------------------------------------------------

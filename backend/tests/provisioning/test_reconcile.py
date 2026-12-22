@@ -4,7 +4,8 @@ SDK contract §4.4, §4.6; orchestrator-agent-contract.md §3.4).
 The sweep compares what the database wants with what the world holds and **enqueues corrective
 jobs**; it never mutates from the sweep. Three findings, each with its own cases:
 
-(a) a team the framework holds `active` that its instance no longer holds -> a corrective provision;
+(a) a team the framework holds `active` that its instance no longer holds, or lists as `error` ->
+    a corrective provision (the latter not while the team's latest provision job is dead);
 (b) a challenge left `provisioning` behind no live provision job -> a corrective provision;
 (c) a `created` run with instances whose credentials are stored and no live start job -> the
     removal of each, as a job of its own, unless that removal already ended dead;
@@ -17,6 +18,7 @@ and (b), (c) and (e) are the database alone. The sweep is itself a recurring job
 
 import logging
 import threading
+import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -33,6 +35,7 @@ from gameframework.db.models.runtime import InstanceHealth, MinigameInstance
 from gameframework.services import finish_job, jobs, reconcile
 from gameframework.services.orchestrator import AgentError
 
+from ..conftest import make_team, make_team_challenge
 from .conftest import T0, World
 
 MakeWorld = Callable[..., World]
@@ -251,6 +254,278 @@ def test_the_same_finding_twice_is_one_job(make_world: MakeWorld) -> None:
     _sweep(world)
 
     assert len(_enqueued(world, jobs.PROVISION_JOB_TYPE)) == 1
+
+
+def _repair_payload(world: World) -> dict[str, Any]:
+    return {
+        "event_run_id": str(world.run.id),
+        "team_id": str(world.team.id),
+        "challenge_id": str(world.challenge.id),
+        "repair": True,
+    }
+
+
+def _list(world: World, *entries: dict[str, Any]) -> None:
+    """The instance's next summary lists exactly `entries`, whatever it holds."""
+    world.game.respond("status", 200, body={"state": "ok", "teams": list(entries)})
+
+
+def _listed_as(world: World, state: str) -> None:
+    _list(world, {"team_id": str(world.team.id), "state": state})
+
+
+def _failed(make_world: MakeWorld) -> World:
+    """The framework holds the team `active`, and its game reports it `error`."""
+    world = make_world()
+    world.provisioned()
+    world.game.fail(str(world.team.id))
+    return world
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+# ---------------------------------------------- (a) a team the instance lists as `error`
+
+
+def test_a_team_reported_error_gets_a_repair_provision(make_world: MakeWorld) -> None:
+    world = _failed(make_world)
+    assert world.row.state is State.active  # the framework holds it playable ...
+    before = _snapshot(world)
+
+    job = _sweep(world)
+
+    assert job.state is JobState.succeeded
+    [corrective] = _enqueued(world, jobs.PROVISION_JOB_TYPE)  # ... and its game says it failed
+    assert corrective.business_key == f"{world.challenge.minigame_id}:{world.team.id}"
+    assert corrective.payload == _repair_payload(world)
+    assert _snapshot(world) == before  # it enqueued, and changed nothing else
+    assert len(world.calls("provision")) == 1  # and provisioned nothing itself
+
+
+def test_the_repair_provisions_a_team_reported_error_again_and_it_is_ready(
+    make_world: MakeWorld,
+) -> None:
+    """Step 4's case at unit level (H3), named as such: no H4 fixture game can answer `error` for a
+    team it holds, so the claim over the real wire is not made here."""
+    world = _failed(make_world)
+    first = world.body()
+    _sweep(world)
+    assert world.game.teams[str(world.team.id)].failed  # nothing but a provision clears it
+
+    repaired = world.tick(SWEEP_AT + timedelta(minutes=1))
+
+    assert repaired.state is JobState.succeeded
+    assert len(world.calls("provision")) == 2  # the repair ran: it did not return as a no-op
+    assert world.body() == first  # the same payload, the same values
+    assert not world.game.teams[str(world.team.id)].failed
+    assert world.row.state is State.active
+    world.db.execute(delete(Job).where(Job.job_type == jobs.RECONCILE_JOB_TYPE))
+    world.db.commit()
+    _sweep(world)
+    assert _enqueued(world, jobs.PROVISION_JOB_TYPE) == []  # the next sweep finds it ready
+
+
+def test_a_team_reported_ready_gets_none(
+    make_world: MakeWorld, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = make_world()
+    world.provisioned()
+    _listed_as(world, "ready")
+    caplog.set_level(logging.DEBUG)
+
+    _sweep(world)
+
+    assert _enqueued(world, jobs.PROVISION_JOB_TYPE) == []
+    assert _warnings(caplog) == []
+
+
+def test_a_team_reported_provisioning_gets_none(
+    make_world: MakeWorld, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = make_world()
+    world.provisioned()
+    _listed_as(world, "provisioning")
+    caplog.set_level(logging.DEBUG)
+
+    _sweep(world)
+
+    assert _enqueued(world, jobs.PROVISION_JOB_TYPE) == []
+    assert _warnings(caplog) == []
+
+
+def test_no_repair_of_an_error_while_the_latest_provision_is_dead(make_world: MakeWorld) -> None:
+    """The runner gave up on the team and only an operator can decide about it (`POST /jobs/{id}
+    /retry`): a new job every interval would take that decision away."""
+    world = _failed(make_world)
+    world.job.state = JobState.dead
+    world.db.commit()
+
+    _sweep(world)
+
+    assert len(world.calls("status")) > 1  # the instance was asked, and listed the team `error`
+    assert _enqueued(world, jobs.PROVISION_JOB_TYPE) == []
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "repaired"),
+    [
+        (JobState.succeeded, JobState.dead, False),
+        (JobState.dead, JobState.succeeded, True),
+    ],
+    ids=["the-latest-is-dead", "an-earlier-one-was-dead"],
+)
+def test_the_latest_provision_decides_not_one_that_died_earlier(
+    make_world: MakeWorld, older: JobState, newer: JobState, repaired: bool
+) -> None:
+    world = _failed(make_world)
+    first = world.job
+    first.state = older
+    first.created_at = T0
+    second = Job(
+        job_type=first.job_type,
+        business_key=first.business_key,
+        payload=dict(first.payload),
+        state=newer,
+        next_attempt_at=T0,
+        created_at=T0 + timedelta(hours=1),  # distinct: the test transaction stamps one `now()`
+    )
+    world.db.add(second)
+    world.db.commit()
+
+    _sweep(world)
+
+    pending = _enqueued(world, jobs.PROVISION_JOB_TYPE)
+    if not repaired:
+        assert pending == []
+        return
+    [corrective] = pending
+    assert corrective.id not in (first.id, second.id)
+    assert corrective.business_key == first.business_key
+    assert corrective.payload == _repair_payload(world)
+
+
+# ---------------------------------------------- (a) a team the instance does not list, as before
+
+
+@pytest.mark.parametrize("live", [JobState.pending, JobState.leased])
+def test_an_absent_teams_live_provision_is_left_as_it_is(
+    make_world: MakeWorld, live: JobState
+) -> None:
+    world = make_world(row_state=State.active)
+    world.job.state = live
+    world.db.commit()
+    payload = dict(world.job.payload)
+
+    _sweep(world, leave_provision_job=True)
+
+    assert len(world.calls("status")) == 1  # the instance was asked, and does not hold the team
+    provisions = world.db.execute(
+        select(Job).where(Job.job_type == jobs.PROVISION_JOB_TYPE)
+    ).scalars()
+    assert list(provisions) == [world.job]  # no second one, and the live one untouched
+    assert world.job.payload == payload
+
+
+@pytest.mark.parametrize("ended", [JobState.succeeded, JobState.dead])
+def test_an_absent_team_is_repaired_whatever_its_last_provision_ended_as(
+    make_world: MakeWorld, ended: JobState
+) -> None:
+    """Q31: "not while the latest one is dead" holds for the `error` case alone."""
+    world = make_world(row_state=State.active)
+    world.job.state = ended
+    world.db.commit()
+
+    _sweep(world)
+
+    [corrective] = _enqueued(world, jobs.PROVISION_JOB_TYPE)
+    assert corrective.id != world.job.id
+    assert corrective.business_key == world.job.business_key
+    assert corrective.payload == _repair_payload(world)
+
+
+def test_the_dead_guard_of_an_error_team_does_not_reach_an_absent_team_beside_it(
+    make_world: MakeWorld,
+) -> None:
+    """One summary, two teams whose latest provision is dead: the one listed `error` is held back,
+    the one the instance does not list is repaired (Q31: the condition is the `error` case's alone).
+    With no `error` in the summary no dead job is looked up at all, so only a summary that has both
+    can tell the two apart."""
+    world = _failed(make_world)
+    world.job.state = JobState.dead
+    absent = make_team(world.db, world.run)
+    make_team_challenge(world.db, absent, world.challenge, state=State.active)
+    key = f"{world.challenge.minigame_id}:{absent.id}"
+    payload = {**_repair_payload(world), "team_id": str(absent.id)}
+    world.db.add(
+        Job(
+            job_type=jobs.PROVISION_JOB_TYPE,
+            business_key=key,
+            payload=payload,
+            state=JobState.dead,
+            next_attempt_at=T0,
+        )
+    )
+    world.db.commit()
+
+    _sweep(world)
+
+    [corrective] = _enqueued(world, jobs.PROVISION_JOB_TYPE)  # the absent team's, and no other
+    assert corrective.business_key == key
+    assert corrective.payload == payload
+
+
+# ---------------------------------------------- (a) a listed state outside the contract
+
+_NO_STATE = object()
+
+
+@pytest.mark.parametrize(
+    "state",
+    [_NO_STATE, None, "bogus", "Error", "", 7, ["error"]],
+    ids=["missing", "null", "unknown", "case", "empty", "number", "list"],
+)
+def test_a_team_listed_in_a_state_outside_the_contract_counts_as_held_and_is_logged_once(
+    make_world: MakeWorld, caplog: pytest.LogCaptureFixture, state: object
+) -> None:
+    world = make_world()
+    world.provisioned()
+    entry: dict[str, Any] = {"team_id": str(world.team.id)}
+    if state is not _NO_STATE:
+        entry["state"] = state
+    _list(world, entry)
+    caplog.set_level(logging.DEBUG)
+
+    job = _sweep(world)
+
+    assert job.state is JobState.succeeded
+    assert _enqueued(world, jobs.PROVISION_JOB_TYPE) == []  # held, as today
+    [warning] = _warnings(caplog)
+    assert "outside the contract" in warning.getMessage()
+    assert str(world.instance.id) in warning.getMessage()
+    assert "bogus" not in warning.getMessage()  # what the game wrote is not echoed to the log
+
+
+def test_entries_outside_the_contract_neither_hide_an_absent_team_nor_repeat_the_warning(
+    make_world: MakeWorld, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = make_world()
+    world.provisioned()
+    _list(
+        world,
+        {"team_id": str(uuid.uuid4()), "state": "bogus"},
+        {"team_id": str(uuid.uuid4())},
+    )
+    caplog.set_level(logging.DEBUG)
+
+    job = _sweep(world)
+
+    assert job.state is JobState.succeeded  # the instance is not skipped over them ...
+    [corrective] = _enqueued(world, jobs.PROVISION_JOB_TYPE)  # ... so its absent team is repaired
+    assert corrective.payload == _repair_payload(world)
+    [warning] = _warnings(caplog)  # one warning for the instance, not one per entry
+    assert "outside the contract" in warning.getMessage()
 
 
 # ======================================================== (b) provisioning behind no live job

@@ -37,6 +37,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import jwt
@@ -45,6 +46,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 from sqlalchemy.orm import ORMExecuteState, Session
 
+from gameframework.api import auth as auth_api
 from gameframework.api import users as users_api
 from gameframework.config import get_settings
 from gameframework.db.models.authoring import DefinitionStatus
@@ -382,6 +384,29 @@ def test_a_refusal_before_the_renewal_sets_no_cookie(
     _assert_no_session_cookies(response)
 
 
+def test_a_renewal_whose_cookies_cannot_be_built_is_not_committed(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CODE-002: the renewal's cookies are built before its commit. Where building them fails, as
+    a key that cannot be read makes it fail, the request ends in a `500` and the session keeps the
+    expiry its cookie carries, not a renewal the browser never hears of."""
+    presented = _present(client, db_session, hours_left=_NEAR)
+    ran: list[bool] = []
+
+    def failing_set_session_cookie(*args: object, **kwargs: object) -> None:
+        ran.append(True)
+        raise OSError("the key cannot be read")
+
+    monkeypatch.setattr("gameframework.api.deps.set_session_cookie", failing_set_session_cookie)
+    with _own_client(client) as own_client:
+        response = own_client.get("/api/v1/auth/session")
+
+    assert ran == [True]
+    _assert_problem(response, 500, "internal_error")
+    _assert_no_session_cookies(response)
+    assert _committed_expires_at(db_session, presented.sid) == presented.expires_at
+
+
 # -- a route that ends or replaces the caller's own session, or acts on another's ---------------
 
 
@@ -571,6 +596,47 @@ def test_a_password_change_failing_before_its_commit_answers_with_the_original_r
 
     assert ran == [True]
     _assert_problem(response, 500, "internal_error")
+    committed = _assert_moved(db_session, presented)
+    _assert_renewed_session_cookie(response, presented, committed)
+    _assert_renewed_binding(response, presented)
+
+
+def test_a_password_change_whose_commit_fails_answers_with_the_original_renewal(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CODE-004: the new session is issued and the commit itself fails. Nothing of the change
+    stands, the original session lives on with its renewal committed at position (8), and the `500`
+    carries that renewal; a drop placed before this commit would send none."""
+    presented = _present(
+        client, db_session, hours_left=_NEAR, password_hash=hash_password(_PASSWORD)
+    )
+    issued: list[bool] = []
+    real_issue_session = auth_api.issue_session
+
+    def issuing(db: Session, *args: Any, **kwargs: Any) -> Any:
+        result = real_issue_session(db, *args, **kwargs)
+        issued.append(True)
+        return result
+
+    def fail_once_issued(session: Session) -> None:
+        if issued:
+            raise RuntimeError("the password change's commit fails")
+
+    monkeypatch.setattr("gameframework.api.auth.issue_session", issuing)
+    event.listen(db_session, "before_commit", fail_once_issued)
+    try:
+        with _own_client(client) as own_client:
+            response = own_client.post(
+                "/api/v1/auth/password",
+                json={"old_password": _PASSWORD, "new_password": _NEW_PASSWORD},
+                headers=_csrf_headers(own_client),
+            )
+    finally:
+        event.remove(db_session, "before_commit", fail_once_issued)
+
+    assert issued == [True]
+    _assert_problem(response, 500, "internal_error")
+    assert _committed_sessions_of(db_session, presented.user_id) == [presented.sid]
     committed = _assert_moved(db_session, presented)
     _assert_renewed_session_cookie(response, presented, committed)
     _assert_renewed_binding(response, presented)

@@ -160,20 +160,23 @@ def set_session_cookie(response: Response, token: str, sid: uuid.UUID, settings:
     )
 
 
-def record_session_renewal(
-    request: Request, token: str, sid: uuid.UUID, settings: Settings
-) -> None:
+def build_session_renewal(token: str, sid: uuid.UUID, settings: Settings) -> SessionRenewal:
+    """A sliding renewal's cookies, built by `set_session_cookie` before the renewal commits: where
+    building them fails, the renewal is rolled back with the request, not left committed for a
+    browser that never hears of it."""
+    built = Response()
+    set_session_cookie(built, token, sid, settings)
+    return SessionRenewal(
+        token=token, sid=sid, set_cookie=tuple(built.headers.getlist("set-cookie"))
+    )
+
+
+def record_session_renewal(request: Request, renewal: SessionRenewal) -> None:
     """Records a committed sliding renewal on the request. `SessionRenewalMiddleware` applies it
     to whichever response leaves, and `errors.internal_error_handler` to the `500` of an unhandled
     exception: a response the dependency injects reaches neither a response the route builds
-    itself nor any error handler's. The cookies are built here, by `set_session_cookie`."""
-    built = Response()
-    set_session_cookie(built, token, sid, settings)
-    setattr(
-        request.state,
-        SESSION_RENEWAL_STATE_KEY,
-        SessionRenewal(token=token, sid=sid, set_cookie=tuple(built.headers.getlist("set-cookie"))),
-    )
+    itself nor any error handler's."""
+    setattr(request.state, SESSION_RENEWAL_STATE_KEY, renewal)
 
 
 def drop_session_renewal(request: Request) -> None:
@@ -441,14 +444,15 @@ def current_session(*roles: Role) -> Callable[..., AuthContext]:
         # (7) the route's object-scope resolution — no-op, Task 18.
         _resolve_object_scope(auth, request)
 
-        # (8) sliding renewal, only once every check above has passed: committed here, before the
-        # route runs, and recorded on the request for whichever response the request ends in.
+        # (8) sliding renewal, only once every check above has passed: its cookies built, then
+        # committed here, before the route runs, and recorded on the request for whichever response
+        # the request ends in.
         now = datetime.now(UTC)
         if session_row.expires_at - now < RENEWAL_THRESHOLD:
-            sid = session_row.id
             new_token = renew_token(user, session_row, settings)
+            renewal = build_session_renewal(new_token, session_row.id, settings)
             db.commit()
-            record_session_renewal(request, new_token, sid, settings)
+            record_session_renewal(request, renewal)
 
         return auth
 

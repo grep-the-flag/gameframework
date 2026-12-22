@@ -14,13 +14,14 @@ second waits for the first. Nothing here sleeps for a time.
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Event
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from gameframework.api import auth, users
@@ -328,6 +329,57 @@ def test_a_gameadmins_write_to_an_account_an_admin_has_just_promoted_is_refused(
     db_session.expire_all()
     assert (target.role, target.display_name, target.is_active) == (Role.admin, "Before", True)
     assert waited == [True], "the gameadmin's write was never seen waiting for the promotion"
+
+
+def test_a_renewing_admin_demoted_while_waiting_for_the_target_is_refused(
+    client: TestClient,
+    raw_client: TestClient,
+    db_session: Session,
+    others: ThreadPoolExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4 Task 3, CODE-006: the caller's session renews before the route runs, and the renewal's
+    commit leaves the caller's row to be read again. The gameadmin-target rule reads it under the
+    target's lock: a demotion to gameadmin that commits while the deactivation waits for that lock
+    is the role it reads, and the staff target answers `404`. Read before the lock, the deactivation
+    goes ahead as the admin the caller no longer is. Without the renewal the role is read before the
+    lock either way, so this passes only on the renewing path."""
+    _log_in_as_admin(client, db_session)
+    target = _staff(db_session, Role.gameadmin, TARGET_PASSWORD)
+    sign_in_directly(raw_client, db_session, target)
+    targets_sessions = select(SessionModel.id).where(SessionModel.user_id == target.id)
+    before = db_session.scalars(targets_sessions).all()
+    caller = _staff(db_session, Role.admin, ADMIN_PASSWORD)
+    sign_in_directly(raw_client, db_session, caller)
+    token = raw_client.get("/api/v1/auth/csrf").json()["csrf_token"]
+    near_its_end = datetime.now(UTC) + timedelta(hours=1)
+    db_session.execute(
+        update(SessionModel)
+        .where(SessionModel.user_id == caller.id)
+        .values(expires_at=near_its_end)
+    )
+    db_session.commit()
+    on_sessions_of_their_own(monkeypatch, db_session)
+
+    with Session(db_session.get_bind()) as holds:
+        holds.execute(select(User).where(User.id == target.id).with_for_update())
+        deactivates = others.submit(
+            raw_client.post,
+            f"/api/v1/users/{target.id}/deactivate",
+            headers={"X-CSRF-Token": token},
+        )
+        waited = await_waiting(holds, backend_of(holds))
+        demotes = client.patch(f"/api/v1/users/{caller.id}", json={"role": "gameadmin"})
+        holds.rollback()
+
+    assert demotes.status_code == 200
+    answer = deactivates.result(WAIT_SECONDS)
+    assert (answer.status_code, answer.json().get("code")) == (404, "object_not_found")
+    db_session.expire_all()
+    assert (caller.role, target.is_active) == (Role.gameadmin, True)
+    assert before != []
+    assert db_session.scalars(targets_sessions).all() == before
+    assert waited, "the deactivation was never seen waiting for the target's row"
 
 
 def test_a_participant_write_and_an_import_into_the_same_run_do_not_wait_for_each_other(

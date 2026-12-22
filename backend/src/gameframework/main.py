@@ -23,7 +23,11 @@ from gameframework.api.forward_auth import router as forward_auth_router
 from gameframework.api.health import router as health_router
 from gameframework.api.info import router as info_router
 from gameframework.api.jobs import router as jobs_router
-from gameframework.api.middleware import NoStoreMiddleware, RequestIdMiddleware
+from gameframework.api.middleware import (
+    NoStoreMiddleware,
+    RequestIdMiddleware,
+    SessionRenewalMiddleware,
+)
 from gameframework.api.minigames import router as minigames_router
 from gameframework.api.participants import router as participants_router
 from gameframework.api.proxy import router as proxy_router
@@ -82,6 +86,7 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(RequestIdMiddleware)
     app.add_middleware(NoStoreMiddleware)
+    app.add_middleware(SessionRenewalMiddleware)
     app.add_exception_handler(ProblemError, problem_error_handler)
     app.add_exception_handler(RequestValidationError, request_validation_handler)
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)

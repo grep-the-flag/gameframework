@@ -25,6 +25,7 @@ from gameframework.api.middleware import (
     REQUEST_ID_HEADER,
     get_request_id,
     is_api_path,
+    recorded_renewal_cookies,
     request_id_from_scope,
 )
 
@@ -243,12 +244,17 @@ async def internal_error_handler(request: Request, exc: Exception) -> JSONRespon
     """
     request_id = request_id_from_scope(request.scope)
     _logger.error("unhandled exception (request_id=%s)", request_id, exc_info=exc)
-    return _problem_response(
+    response = _problem_response(
         status=500,
         code="internal_error",
         request_id=request_id,
         headers={CACHE_CONTROL_HEADER: NO_STORE} if is_api_path(request.url.path) else None,
     )
+    # The session's sliding renewal, committed before the route raised, for the reason above:
+    # `SessionRenewalMiddleware`'s send wrapper is not in this path either (M4 Task 3).
+    for value in recorded_renewal_cookies(request.scope):
+        response.headers.append("set-cookie", value)
+    return response
 
 
 async def idempotency_key(

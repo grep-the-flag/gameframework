@@ -21,6 +21,7 @@ from fastapi import Depends, Request, Response
 from sqlalchemy.orm import Session as DbSession
 
 from gameframework.api.errors import ProblemError, forbidden, not_found
+from gameframework.api.middleware import SESSION_RENEWAL_STATE_KEY, SessionRenewal
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.identity import Session as SessionModel
@@ -157,6 +158,43 @@ def set_session_cookie(response: Response, token: str, sid: uuid.UUID, settings:
         samesite="lax",
         max_age=lifetime,
     )
+
+
+def build_session_renewal(token: str, sid: uuid.UUID, settings: Settings) -> SessionRenewal:
+    """A sliding renewal's cookies, built by `set_session_cookie` before the renewal commits: where
+    building them fails, the renewal is rolled back with the request, not left committed for a
+    browser that never hears of it."""
+    built = Response()
+    set_session_cookie(built, token, sid, settings)
+    return SessionRenewal(
+        token=token, sid=sid, set_cookie=tuple(built.headers.getlist("set-cookie"))
+    )
+
+
+def record_session_renewal(request: Request, renewal: SessionRenewal) -> None:
+    """Records a committed sliding renewal on the request. `SessionRenewalMiddleware` applies it
+    to whichever response leaves, and `errors.internal_error_handler` to the `500` of an unhandled
+    exception: a response the dependency injects reaches neither a response the route builds
+    itself nor any error handler's."""
+    setattr(request.state, SESSION_RENEWAL_STATE_KEY, renewal)
+
+
+def drop_session_renewal(request: Request) -> None:
+    """Drops the renewal `current_session` recorded for the caller's own session.
+
+    Every route that ends or replaces the caller's own session calls this, right after the commit
+    that does it and before anything else that can fail: `POST /auth/logout`, `POST
+    /auth/password`, and an admin's `POST /users/{id}/deactivate` or `DELETE /users/{id}` of their
+    own account. Its own cookies stand — the expired pair, the new session's pair, or none — and a
+    `500` after that commit carries no renewal either: the session is gone or replaced, and the
+    person signs in again. Called before the commit, a commit that fails would leave the renewed
+    session alive with its renewal dropped.
+
+    A route of that kind that forgets the call answers with a renewal of a session that no longer
+    exists, which the server refuses on the next request. A route acting on another account never
+    calls it: the caller's own renewal stands.
+    """
+    setattr(request.state, SESSION_RENEWAL_STATE_KEY, None)
 
 
 def _expire_binding_cookie(response: Response) -> None:
@@ -364,7 +402,6 @@ def current_session(*roles: Role) -> Callable[..., AuthContext]:
 
     def _dependency(
         request: Request,
-        response: Response,
         db: DbSession = Depends(get_session),
         settings: Settings = Depends(get_settings),
     ) -> AuthContext:
@@ -407,12 +444,15 @@ def current_session(*roles: Role) -> Callable[..., AuthContext]:
         # (7) the route's object-scope resolution — no-op, Task 18.
         _resolve_object_scope(auth, request)
 
-        # (8) sliding renewal, only once every check above has passed.
+        # (8) sliding renewal, only once every check above has passed: its cookies built, then
+        # committed here, before the route runs, and recorded on the request for whichever response
+        # the request ends in.
         now = datetime.now(UTC)
         if session_row.expires_at - now < RENEWAL_THRESHOLD:
             new_token = renew_token(user, session_row, settings)
+            renewal = build_session_renewal(new_token, session_row.id, settings)
             db.commit()
-            set_session_cookie(response, new_token, session_row.id, settings)
+            record_session_renewal(request, renewal)
 
         return auth
 

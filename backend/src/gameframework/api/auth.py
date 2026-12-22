@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session as DbSession
 from gameframework.api.deps import (
     check_restricted_allowlist,
     current_session,
+    drop_session_renewal,
     expire_session_cookie,
     resolve_captaincy,
     resolve_optional_session,
@@ -228,6 +229,7 @@ class LogoutResponse(BaseModel):
 
 @router.post("/logout")
 def logout(
+    request: Request,
     response: Response,
     auth: AuthContext = Depends(current_session(*_ANY_AUTHENTICATED_ROLE)),
     db: DbSession = Depends(get_session),
@@ -235,6 +237,7 @@ def logout(
 ) -> LogoutResponse:
     db.delete(auth.session)
     db.commit()
+    drop_session_renewal(request)
     expire_session_cookie(response, settings)
     return LogoutResponse()
 
@@ -381,6 +384,7 @@ def change_password(
         db.delete(session_row)
     token, new_session_row = issue_session(db, auth.user, settings, commit=False)
     db.commit()
+    drop_session_renewal(request)
 
     # data-model.md §3.3: "a completed activation or password change"
     # resets the counter too, not only an unrestricted login — deliberate

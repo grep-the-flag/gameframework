@@ -249,12 +249,15 @@ def deactivate_user(
     next login — otherwise a holder already signed in keeps working on
     the session `current_session` never reads `is_active` from.
     """
+    # Decided before the commit, which expires the caller's row too: the drop must not hang on a
+    # read after it (`drop_session_renewal`).
+    is_own_account = user_id == auth.user.id
     target, run = resolve_staff_write_target(db, auth, user_id, with_run=True)
     target.is_active = False
     revoke_sessions(db, target)
     _audit_account_write(db, auth, target, run, "user_deactivated", {})
     db.commit()
-    if user_id == auth.user.id:
+    if is_own_account:
         drop_session_renewal(request)
     return DeactivateUserResponse()
 
@@ -278,11 +281,13 @@ def delete_user(
     captain_user_id` is non-nullable and the roster freeze rules out
     removing a mid-run participation.
     """
+    # Decided before `tombstone_user` commits, for the reason given in `deactivate_user`.
+    is_own_account = user_id == auth.user.id
     target = db.get(User, user_id)
     if target is None:
         not_found("object_not_found")
     tombstone_user(db, target)
-    if user_id == auth.user.id:
+    if is_own_account:
         drop_session_renewal(request)
     write_audit(
         db,

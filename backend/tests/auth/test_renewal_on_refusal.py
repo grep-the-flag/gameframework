@@ -42,9 +42,10 @@ import httpx
 import jwt
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import event, select
+from sqlalchemy.orm import ORMExecuteState, Session
 
+from gameframework.api import users as users_api
 from gameframework.config import get_settings
 from gameframework.db.models.authoring import DefinitionStatus
 from gameframework.db.models.identity import Role, User
@@ -573,3 +574,79 @@ def test_a_password_change_failing_before_its_commit_answers_with_the_original_r
     committed = _assert_moved(db_session, presented)
     _assert_renewed_session_cookie(response, presented, committed)
     _assert_renewed_binding(response, presented)
+
+
+def _fail_reloads_once_armed(db_session: Session, armed: list[bool]) -> Callable[..., None]:
+    """Once `armed` holds a value, reloading an attribute the session expired fails. A commit
+    expires every object the session holds, the caller's own included, so this is the first read
+    of any of them after the route's commit."""
+
+    def fail_column_loads(state: ORMExecuteState) -> None:
+        if armed and state.is_column_load:
+            raise RuntimeError("the first read after the route's commit fails")
+
+    event.listen(db_session, "do_orm_execute", fail_column_loads)
+    return fail_column_loads
+
+
+def test_a_failed_read_after_an_admins_own_deactivation_committed_sends_no_renewal(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The drop must not depend on reading the caller again after the deactivation's commit."""
+    presented = _present(client, db_session, hours_left=_NEAR)
+    revoked: list[bool] = []
+    armed: list[bool] = []
+    real_revoke_sessions = users_api.revoke_sessions
+
+    def revoking(db: Session, user: User) -> None:
+        real_revoke_sessions(db, user)
+        revoked.append(True)
+
+    def arm_once_revoked(session: Session) -> None:
+        if revoked:
+            armed.append(True)
+
+    monkeypatch.setattr("gameframework.api.users.revoke_sessions", revoking)
+    event.listen(db_session, "after_commit", arm_once_revoked)
+    failing = _fail_reloads_once_armed(db_session, armed)
+    try:
+        with _own_client(client) as own_client:
+            response = own_client.post(
+                f"/api/v1/users/{presented.user_id}/deactivate",
+                headers=_csrf_headers(own_client),
+            )
+    finally:
+        event.remove(db_session, "do_orm_execute", failing)
+        event.remove(db_session, "after_commit", arm_once_revoked)
+
+    assert armed, "the deactivation's commit was not reached"
+    _assert_no_session_cookies(response)
+    assert _committed_sessions_of(db_session, presented.user_id) == []
+
+
+def test_a_failed_read_after_an_admins_own_erasure_committed_sends_no_renewal(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The drop must not depend on reading the caller again after `tombstone_user`'s commit."""
+    presented = _present(client, db_session, hours_left=_NEAR)
+    armed: list[bool] = []
+    real_tombstone_user = users_api.tombstone_user
+
+    def tombstoning(db: Session, user: User) -> None:
+        real_tombstone_user(db, user)
+        armed.append(True)
+
+    monkeypatch.setattr("gameframework.api.users.tombstone_user", tombstoning)
+    failing = _fail_reloads_once_armed(db_session, armed)
+    try:
+        with _own_client(client) as own_client:
+            response = own_client.delete(
+                f"/api/v1/users/{presented.user_id}", headers=_csrf_headers(own_client)
+            )
+    finally:
+        event.remove(db_session, "do_orm_execute", failing)
+
+    assert armed == [True]
+    _assert_problem(response, 500, "internal_error")
+    assert _committed_deleted_at(db_session, presented.user_id) is not None
+    _assert_no_session_cookies(response)

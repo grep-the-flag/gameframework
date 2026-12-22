@@ -129,6 +129,26 @@ jobs:
       - run: uv sync
       - run: uv run pytest -m isolation --no-cov -v -rP --durations=10
 
+  # H8 (M4-Task-Plan.md Task 11): a real Chromium from the pinned browser image, on the players'
+  # network, driven by the Playwright client of the backend's dev group over the production stack
+  # with a fixture game, which H7's operator prepares over the routes (backend/tests/browser/).
+  # Nothing of a walk is uploaded, no trace, screenshot or video: a walk holds passwords, codes and
+  # keys, and the repository is public.
+  browser:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: docker version
+      - run: docker compose version
+      - run: uv sync
+      - run: uv run pytest -m browser --no-cov -v
+
   # The owned Traefik plugin (ADR-0008; M3-Task-Plan.md Task 7): standard library only, formatted,
   # vetted and tested in the toolchain stage of deploy/traefik-plugin/Dockerfile — the Go release
   # the pinned Traefik is built with, pinned there where Dependabot tracks it — run through docker

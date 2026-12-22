@@ -6,12 +6,17 @@
 import uuid
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
-from gameframework.api.deps import current_session, require_role, resolve_staff_write_target
+from gameframework.api.deps import (
+    current_session,
+    drop_session_renewal,
+    require_role,
+    resolve_staff_write_target,
+)
 from gameframework.api.errors import ProblemError, forbidden, not_found
 from gameframework.api.pagination import paginate
 from gameframework.db.models.feedback import AuditScope
@@ -233,6 +238,7 @@ class DeactivateUserResponse(BaseModel):
 
 @router.post("/users/{user_id}/deactivate")
 def deactivate_user(
+    request: Request,
     user_id: uuid.UUID,
     auth: AuthContext = Depends(current_session(*_STAFF_ROLES)),
     db: DbSession = Depends(get_session),
@@ -248,6 +254,8 @@ def deactivate_user(
     revoke_sessions(db, target)
     _audit_account_write(db, auth, target, run, "user_deactivated", {})
     db.commit()
+    if user_id == auth.user.id:
+        drop_session_renewal(request)
     return DeactivateUserResponse()
 
 
@@ -257,6 +265,7 @@ class DeleteUserResponse(BaseModel):
 
 @router.delete("/users/{user_id}")
 def delete_user(
+    request: Request,
     user_id: uuid.UUID,
     auth: AuthContext = Depends(current_session(Role.admin)),
     db: DbSession = Depends(get_session),
@@ -273,6 +282,8 @@ def delete_user(
     if target is None:
         not_found("object_not_found")
     tombstone_user(db, target)
+    if user_id == auth.user.id:
+        drop_session_renewal(request)
     write_audit(
         db,
         actor_user_id=auth.user.id,

@@ -482,6 +482,11 @@ def _apply_draft_document_fields(
     resolution for any minigame reference this write sets or changes
     (sdk-contract-v1.md §3.4), recording fresh pins on success. Raises
     `DefinitionValidationError` and persists nothing on failure.
+
+    `theme` is the one key only an import supplies (the definition PATCH
+    body has no such field). It is written here, after validation, so a
+    theme outside the SDK's grammar never reaches the session; a theme the
+    row already holds is not part of `provided`, so it is never revalidated.
     """
     current = build_document(definition, existing_challenges_document(db, definition))
     merged = {**current, **provided}
@@ -500,6 +505,8 @@ def _apply_draft_document_fields(
         definition.scoring_mode = ScoringMode(provided["scoring"])
     if "participation_mode" in provided:
         definition.participation_mode = ParticipationMode(provided["participation_mode"])
+    if "theme" in provided:
+        definition.theme_ref = provided["theme"]
 
     if "challenges" in provided:
         _persist_challenges(db, definition, provided["challenges"], pins)

@@ -56,6 +56,7 @@ _DOCUMENT_FIELD_NAMES = (
     "scoring",
     "participation_mode",
     "challenges",
+    "theme",
 )
 
 
@@ -107,7 +108,6 @@ def import_definition(
         unlock_mode=UnlockMode(document["unlock_mode"]),
         scoring_mode=ScoringMode(document["scoring"]),
         participation_mode=ParticipationMode(document.get("participation_mode", "teams")),
-        theme_ref=document.get("theme"),
         language_default=_default_language(document["name"]),
         contract_version=document["contract"],
         source=source,

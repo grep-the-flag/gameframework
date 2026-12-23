@@ -12,12 +12,15 @@ touched by this task; only mutation-tested and reverted (see the Step 2
 report).
 """
 
+import json
 import uuid
+from importlib.resources import files
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,6 +28,7 @@ from gameframework.api.runs import PatchRunRequest
 from gameframework.db.models.feedback import AuditLog
 from gameframework.db.models.identity import Role, User
 from gameframework.db.models.runs import EventRun, RunStatus
+from gameframework.main import create_app
 from gameframework.services.passwords import hash_password
 from gameframework.services.runs import PATCH_WHITELIST_FIELDS, FieldNotWhitelistedError, patch_run
 
@@ -336,3 +340,166 @@ def test_patch_run_service_still_accepts_every_whitelisted_field(db_session: Ses
 
     db_session.refresh(run)
     assert run.theme_ref == "midnight-heist"
+
+
+# ---------------------------------------------------------------------------
+# M4 Task 5 (Q29): `theme_ref` is validated where it is written, with the
+# framework's ordinary validation answer and no code of its own
+# ---------------------------------------------------------------------------
+
+_WELL_FORMED_THEMES = ["default", "midnight-heist", "ab", "ab-", "a" * 63, "1ab", "9-9"]
+_MALFORMED_THEMES = [
+    "Bad Theme",
+    "",
+    "default\n",
+    "default\r\n",
+    " default",
+    "default ",
+    "midnight\x00blue",
+    "x",
+    "-ab",
+    "UPPER",
+    "a" * 64,
+    "thème",
+    "under_score",
+    "٠٠",  # Arabic-Indic digits: `\d` would admit them, the grammar's `[0-9]` does not
+    "ａｂ",  # fullwidth letters
+]
+_NOT_A_STRING = [123, 1.5, True, ["default"], {"en": "default"}]
+
+
+def _stored_theme(db_session: Session, run_id: uuid.UUID) -> str | None:
+    db_session.expire_all()
+    run = db_session.get(EventRun, run_id)
+    assert run is not None
+    return run.theme_ref
+
+
+@pytest.mark.parametrize("theme", _WELL_FORMED_THEMES)
+def test_patch_writes_a_well_formed_theme_ref_and_reads_it_back(
+    client: TestClient, db_session: Session, theme: str
+) -> None:
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session)
+
+    response = _patch(client, str(run.id), {"theme_ref": theme})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["theme_ref"] == theme
+    assert _stored_theme(db_session, run.id) == theme
+
+
+@pytest.mark.parametrize("theme", _MALFORMED_THEMES)
+def test_patch_refuses_a_theme_ref_outside_the_grammar_and_writes_nothing(
+    client: TestClient, db_session: Session, theme: str
+) -> None:
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, theme_ref="midnight")
+
+    response = _patch(client, str(run.id), {"theme_ref": theme})
+
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert body["code"] == "request_invalid"
+    assert [entry["field"] for entry in body["fields"]] == ["body.theme_ref"]
+    assert _stored_theme(db_session, run.id) == "midnight"
+    assert _audit_rows(db_session, run.id, "event_run_patched") == []
+
+
+def test_patch_refuses_the_spelling_theme_as_field_not_writable(
+    client: TestClient, db_session: Session
+) -> None:
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, theme_ref="midnight")
+
+    response = _patch(client, str(run.id), {"theme": "default"})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "field_not_writable"
+    assert "theme" in response.text
+    assert _stored_theme(db_session, run.id) == "midnight"
+
+
+def test_patch_with_a_null_theme_ref_leaves_the_stored_theme_and_still_audits(
+    client: TestClient, db_session: Session
+) -> None:
+    """Null is accepted and writes no theme (PLAN-007): the stored value is
+    unchanged, and the audit row the operational `PATCH` always writes stands."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, theme_ref="midnight")
+
+    response = _patch(client, str(run.id), {"theme_ref": None})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["theme_ref"] == "midnight"
+    assert _stored_theme(db_session, run.id) == "midnight"
+    assert len(_audit_rows(db_session, run.id, "event_run_patched")) == 1
+
+
+def test_an_unrelated_patch_leaves_a_stored_theme_outside_the_grammar_alone(
+    client: TestClient, db_session: Session
+) -> None:
+    """A value stored before the grammar existed is not validated again: the
+    response model reads it and a `PATCH` that does not name it keeps it."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, theme_ref="Old Theme")
+
+    response = _patch(client, str(run.id), {"otp_lifetime_minutes": 42})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["theme_ref"] == "Old Theme"
+    assert _stored_theme(db_session, run.id) == "Old Theme"
+
+
+@pytest.mark.parametrize("theme", _NOT_A_STRING, ids=[repr(theme) for theme in _NOT_A_STRING])
+def test_patch_refuses_a_theme_ref_that_is_not_a_string_and_writes_nothing(
+    client: TestClient, db_session: Session, theme: object
+) -> None:
+    """No coercion turns a number, a boolean, a list or a mapping into a theme."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, theme_ref="midnight")
+
+    response = _patch(client, str(run.id), {"theme_ref": theme})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "request_invalid"
+    assert [entry["field"] for entry in response.json()["fields"]] == ["body.theme_ref"]
+    assert _stored_theme(db_session, run.id) == "midnight"
+    assert _audit_rows(db_session, run.id, "event_run_patched") == []
+
+
+# The generated schema is the API contract (ADR-0004, api-surface.md §1), so a
+# client that validates a body against it must judge a theme as the route does.
+# Python's `re` and ECMAScript read `\z` differently from pydantic's engine, so
+# the schema publishes the SDK's own pattern, strict at the end of the text.
+
+
+def _published_theme_ref_schema() -> dict[str, Any]:
+    schema = create_app().openapi()["components"]["schemas"]["PatchRunRequest"]
+    return schema["properties"]["theme_ref"]
+
+
+def _sdk_theme_pattern() -> str:
+    document = files("gameframework_sdk").joinpath("schemas/event.schema.json").read_text("utf-8")
+    return json.loads(document)["properties"]["theme"]["pattern"]
+
+
+def test_the_published_theme_ref_schema_carries_the_sdks_grammar_and_stays_nullable() -> None:
+    branches = _published_theme_ref_schema()["anyOf"]
+
+    assert {"type": "null"} in branches
+    strings = [branch for branch in branches if branch.get("type") == "string"]
+    assert [branch["pattern"] for branch in strings] == [_sdk_theme_pattern()]
+
+
+@pytest.mark.parametrize(
+    "theme",
+    [*_WELL_FORMED_THEMES, *_MALFORMED_THEMES, *_NOT_A_STRING, None],
+    ids=lambda theme: repr(theme),
+)
+def test_a_client_validating_against_the_published_schema_judges_a_theme_as_the_route_does(
+    theme: Any,
+) -> None:
+    validator = Draft202012Validator(_published_theme_ref_schema())
+
+    assert validator.is_valid(theme) == (theme is None or theme in _WELL_FORMED_THEMES)

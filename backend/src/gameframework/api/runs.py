@@ -5,11 +5,11 @@ M2-Task-Plan.md Task 12, 13, 14).
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StringConstraints, WithJsonSchema
 from sqlalchemy.orm import Session as DbSession
 
 from gameframework.api.deps import current_session, get_orchestrator, require_role
@@ -211,6 +211,17 @@ def transition_route(
     return _run_out(run)
 
 
+# The theme reference's grammar (sdk-contract-v1.md §3.1): the SDK's own
+# pattern, so a run can be given no theme an import would refuse. Two
+# spellings of one language. The route is checked by pydantic's regex engine,
+# which has no lookahead: there `\z` ends the text, so a trailing newline is
+# not admitted. The generated schema is the contract (ADR-0004) and is read by
+# other engines, where `\z` is no escape: it publishes the SDK's own
+# `(?![\s\S])`, which every engine reads the same way.
+_THEME_REF_PATTERN = r"^[a-z0-9][a-z0-9-]{1,62}\z"
+_THEME_REF_SCHEMA_PATTERN = r"^[a-z0-9][a-z0-9-]{1,62}(?![\s\S])"
+
+
 class PatchRunRequest(BaseModel):
     """api-surface.md §2.6's run-operational whitelist. `extra="allow"`
     lets an unrecognized key reach `model_extra` rather than being
@@ -221,7 +232,14 @@ class PatchRunRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     scheduled_end: datetime | None = None
-    theme_ref: str | None = None
+    theme_ref: (
+        Annotated[
+            str,
+            StringConstraints(pattern=_THEME_REF_PATTERN),
+            WithJsonSchema({"type": "string", "pattern": _THEME_REF_SCHEMA_PATTERN}),
+        ]
+        | None
+    ) = None
     gamemaster_enabled: bool | None = None
     gamemaster_provider: str | None = None
     gamemaster_endpoint: str | None = None

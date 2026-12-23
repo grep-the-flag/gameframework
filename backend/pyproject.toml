@@ -83,4 +83,4 @@ markers = [
 source = ["src/gameframework"]
 
 [tool.uv.sources]
-gameframework-sdk = { git = "https://github.com/grep-the-flag/gameframework-sdk.git", rev = "v0.0.4" }
+gameframework-sdk = { git = "https://github.com/grep-the-flag/gameframework-sdk.git", rev = "v0.0.5" }

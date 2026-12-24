@@ -11,6 +11,7 @@ from gameframework.api.auth import router as auth_router
 from gameframework.api.callback import router as callback_router
 from gameframework.api.catalog import router as catalog_router
 from gameframework.api.challenges import router as challenges_router
+from gameframework.api.dashboard import router as dashboard_router
 from gameframework.api.definitions import router as definitions_router
 from gameframework.api.errors import (
     PROBLEM_RESPONSES,
@@ -125,6 +126,7 @@ def create_app() -> FastAPI:
     app.include_router(runs_router, prefix="/api/v1")
     app.include_router(event_router, prefix="/api/v1")
     app.include_router(challenges_router, prefix="/api/v1")
+    app.include_router(dashboard_router, prefix="/api/v1")
     app.include_router(rewards_router, prefix="/api/v1")
     app.include_router(jobs_router, prefix="/api/v1")
     app.include_router(callback_router, prefix="/api/v1")

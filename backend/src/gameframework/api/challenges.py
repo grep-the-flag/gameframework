@@ -21,7 +21,7 @@ from gameframework.api.errors import (
 )
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import Challenge
-from gameframework.db.models.identity import Role
+from gameframework.db.models.identity import Role, User
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, Team
 from gameframework.db.models.runtime import MinigameInstance, SolveMode
@@ -100,6 +100,16 @@ def _rendered(view: ChallengeView, team: Team | None, session: PlayerSession) ->
     return view.item.model_copy(update={"text": text})
 
 
+def challenge_items(
+    db: DbSession, user: User, run: EventRun, team: Team | None
+) -> list[ChallengeItem]:
+    """The items of `GET /challenges` for `user` in `run`, whose team there is `team`: what the
+    visibility layer decided to serve, the texts rendered for the team. `GET /dashboard/player`
+    embeds these very items (§2.15)."""
+    session = PlayerSession(user, run)
+    return [_rendered(view, team, session) for view in challenge_views(db, user, run)]
+
+
 @router.get("/challenges")
 def list_challenges(
     auth: AuthContext = Depends(current_session(*_ALL_ROLES)),
@@ -109,10 +119,7 @@ def list_challenges(
     if run is None:
         not_found("object_not_found")
     team = team_in_run(db, run, auth.user.id)
-    session = PlayerSession(auth.user, run)
-    return ChallengeListResponse(
-        items=[_rendered(view, team, session) for view in challenge_views(db, auth.user, run)]
-    )
+    return ChallengeListResponse(items=challenge_items(db, auth.user, run, team))
 
 
 @router.get("/challenges/{challenge_id}")

@@ -125,6 +125,7 @@ EXPECTED_SECTION_217_ROWS = frozenset(
         "Run lifecycle, keep, legal hold, destroy (§2.6)",
         "`PATCH /runs/{id}` (run-operational whitelist, §2.6)",
         "`GET /leaderboard`, `GET /event`, `GET /challenges*`",
+        "`GET /dashboard/player` (§2.15)",
     }
 )
 
@@ -981,6 +982,22 @@ MATRIX: list[MatrixRow] = [
         roles=(Role.admin, Role.gameadmin, Role.player),
         scope=ObjectScope.OWN_RUN,
         scoped_id_field="challenge_id",
+        lifecycle=None,
+        audited=False,
+    ),
+    # The player page's one read (M4 Task 8). Captain and player, not staff: staff read the source
+    # on the two routes it embeds and hold no team to render for. The roster in its body is the one
+    # place a player reads another user's `username` and `display_name` (the sensitive-field rule
+    # at the foot of §2.17), which `test_sensitive_fields.py` knows as its single exception.
+    MatrixRow(
+        name="dashboard_player",
+        citation="api-surface.md §2.17 (§2.15)",
+        action_cell="`GET /dashboard/player` (§2.15)",
+        line=401,
+        route=Route("GET", lambda ctx: ("/dashboard/player", None)),
+        roles=(Role.player,),
+        scope=ObjectScope.OWN_TEAM,
+        scoped_id_field=None,
         lifecycle=None,
         audited=False,
     ),

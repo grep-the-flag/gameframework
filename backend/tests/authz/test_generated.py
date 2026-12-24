@@ -746,6 +746,20 @@ def _scenario_challenges_list(db: Session) -> RowScenario:
     )
 
 
+def _scenario_dashboard_player(db: Session) -> RowScenario:
+    """A captain with a teammate, so the roster holds two entries and the sensitive-field scan reads
+    a body that carries the names the dashboard is the one route to serve (§2.17)."""
+    definition = make_event_definition(db)
+    run = make_event_run(db, definition=definition, status=RunStatus.running)
+    player, player_pw = _make_actor(db, Role.player)
+    mate, _mate_pw = _make_actor(db, Role.player)
+    team = make_team(db, run=run, captain=player)
+    for member in (player, mate):
+        make_participation(db, user=member, run=run, team_id=team.id)
+    make_team_challenge(db, team, make_challenge(db, definition=definition))
+    return RowScenario(context=RouteContext(), allowed={Role.player: (player, player_pw)}, run=run)
+
+
 def _scenario_challenges_read(db: Session) -> RowScenario:
     definition_a = make_event_definition(db)
     run_a = make_event_run(db, definition=definition_a, status=RunStatus.running)
@@ -818,6 +832,7 @@ SCENARIOS = {
     "event_read": _scenario_event_read,
     "challenges_list": _scenario_challenges_list,
     "challenges_read": _scenario_challenges_read,
+    "dashboard_player": _scenario_dashboard_player,
 }
 
 assert set(SCENARIOS) == {row.name for row in ACTIVE_ROWS}, (

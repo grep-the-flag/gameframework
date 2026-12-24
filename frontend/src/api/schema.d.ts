@@ -262,6 +262,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dashboard/player": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Player Dashboard */
+        get: operations["get_player_dashboard_api_v1_dashboard_player_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/event": {
         parameters: {
             query?: never;
@@ -1254,6 +1271,15 @@ export interface components {
             /** Csrf Token */
             csrf_token: string;
         };
+        /** DashboardTeamOut */
+        DashboardTeamOut: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Roster */
+            roster: components["schemas"]["RosterEntryOut"][];
+        };
         /** DeactivateUserResponse */
         DeactivateUserResponse: Record<string, never>;
         /** DefinitionChallengeOut */
@@ -1806,6 +1832,15 @@ export interface components {
             email?: string | null;
             role?: components["schemas"]["Role"] | null;
         };
+        /** PlayerDashboardResponse */
+        PlayerDashboardResponse: {
+            /** Active Challenge Id */
+            active_challenge_id: string | null;
+            /** Challenges */
+            challenges: (components["schemas"]["ParticipantChallengeOut"] | components["schemas"]["ParticipantServedChallengeOut"] | components["schemas"]["ParticipantActiveChallengeOut"] | components["schemas"]["ParticipantSolvedChallengeOut"])[];
+            event: components["schemas"]["EventResponse"];
+            team: components["schemas"]["DashboardTeamOut"] | null;
+        };
         /**
          * PortOut
          * @description One mapping. A released row stays listed, with the instant it was released: the record of
@@ -1971,6 +2006,22 @@ export interface components {
          * @enum {string}
          */
         Role: "admin" | "gameadmin" | "player";
+        /**
+         * RosterEntryOut
+         * @description A member of the caller's team, exactly as every member of it reads them (Q2).
+         */
+        RosterEntryOut: {
+            /** Activated */
+            activated: boolean;
+            /** Display Name */
+            display_name: string | null;
+            /** Is Captain */
+            is_captain: boolean;
+            /** User Id */
+            user_id: string;
+            /** Username */
+            username: string | null;
+        };
         /** RunOut */
         RunOut: {
             /** Definition Revision */
@@ -2604,6 +2655,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StartChallengeResponse"];
+                };
+            };
+            /** @description An error answer: RFC 9457 Problem Details with a stable `code`. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_player_dashboard_api_v1_dashboard_player_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlayerDashboardResponse"];
                 };
             };
             /** @description An error answer: RFC 9457 Problem Details with a stable `code`. */

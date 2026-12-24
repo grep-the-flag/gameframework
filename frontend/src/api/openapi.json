@@ -396,6 +396,32 @@
         "title": "CsrfResponse",
         "type": "object"
       },
+      "DashboardTeamOut": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "roster": {
+            "items": {
+              "$ref": "#/components/schemas/RosterEntryOut"
+            },
+            "title": "Roster",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "roster"
+        ],
+        "title": "DashboardTeamOut",
+        "type": "object"
+      },
       "DeactivateUserResponse": {
         "properties": {},
         "title": "DeactivateUserResponse",
@@ -1950,6 +1976,62 @@
         "title": "PatchUserRequest",
         "type": "object"
       },
+      "PlayerDashboardResponse": {
+        "properties": {
+          "active_challenge_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Challenge Id"
+          },
+          "challenges": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ParticipantChallengeOut"
+                },
+                {
+                  "$ref": "#/components/schemas/ParticipantServedChallengeOut"
+                },
+                {
+                  "$ref": "#/components/schemas/ParticipantActiveChallengeOut"
+                },
+                {
+                  "$ref": "#/components/schemas/ParticipantSolvedChallengeOut"
+                }
+              ]
+            },
+            "title": "Challenges",
+            "type": "array"
+          },
+          "event": {
+            "$ref": "#/components/schemas/EventResponse"
+          },
+          "team": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DashboardTeamOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "event",
+          "challenges",
+          "team",
+          "active_challenge_id"
+        ],
+        "title": "PlayerDashboardResponse",
+        "type": "object"
+      },
       "PortOut": {
         "description": "One mapping. A released row stays listed, with the instant it was released: the record of\nwhat the players used once the port went back to the pool (data-model.md \u00a73.16).",
         "properties": {
@@ -2386,6 +2468,54 @@
         ],
         "title": "Role",
         "type": "string"
+      },
+      "RosterEntryOut": {
+        "description": "A member of the caller's team, exactly as every member of it reads them (Q2).",
+        "properties": {
+          "activated": {
+            "title": "Activated",
+            "type": "boolean"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "is_captain": {
+            "title": "Is Captain",
+            "type": "boolean"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "is_captain",
+          "activated"
+        ],
+        "title": "RosterEntryOut",
+        "type": "object"
       },
       "RunOut": {
         "properties": {
@@ -3621,6 +3751,37 @@
         "summary": "Start Challenge Route",
         "tags": [
           "challenges"
+        ]
+      }
+    },
+    "/api/v1/dashboard/player": {
+      "get": {
+        "operationId": "get_player_dashboard_api_v1_dashboard_player_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlayerDashboardResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An error answer: RFC 9457 Problem Details with a stable `code`."
+          }
+        },
+        "summary": "Get Player Dashboard",
+        "tags": [
+          "dashboard"
         ]
       }
     },

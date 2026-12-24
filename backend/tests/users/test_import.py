@@ -589,6 +589,31 @@ def test_a_json_import_body_that_cannot_be_parsed_is_422_request_invalid(
     assert db_session.execute(select(User).where(User.role == Role.player)).first() is None
 
 
+def test_a_json_import_body_that_is_not_valid_utf8_is_400_request_invalid(
+    client: TestClient, db_session: Session
+) -> None:
+    """§1: a JSON body that cannot be decoded is `400 request_invalid` with the location `body`
+    alone, the answer a typed route gives it. The route reads its body itself, so the decoding
+    error reached the handler of unhandled exceptions and answered `500` (M4 Task 6, CODE-001).
+    What was submitted is not echoed."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+    submitted = "sentinel-name-7f3a"
+    body = b'[{"username": "alice", "name": "' + submitted.encode() + b'\xff"}]'
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/users/import",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    problem = assert_is_a_problem(response, status=400, code="request_invalid")
+    assert [entry["field"] for entry in problem["fields"]] == ["body"]
+    assert problem["fields"][0]["message"]
+    assert submitted not in response.text
+    assert db_session.execute(select(User).where(User.role == Role.player)).first() is None
+
+
 def test_a_multipart_import_whose_file_part_is_text_is_422_csv_file_required(
     client: TestClient, db_session: Session
 ) -> None:

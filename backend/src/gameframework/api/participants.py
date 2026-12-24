@@ -125,6 +125,15 @@ async def import_users(
     else:
         try:
             payload = await request.json()
+        except UnicodeDecodeError as exc:
+            # A body that cannot be decoded is `400 request_invalid` with the location `body`
+            # alone, as for a typed route (api-surface.md §1; CODE-001). Nothing of the body is
+            # in the answer: the decoder's message names the bytes it met.
+            raise ProblemError(
+                400,
+                "request_invalid",
+                fields=[FieldError(field="body", message="the body is not valid UTF-8")],
+            ) from exc
         except json.JSONDecodeError as exc:
             # The framework refuses an unparseable JSON body for a typed route as `422
             # request_invalid` at the position the parser stopped (api-surface.md §1); this route

@@ -14,6 +14,8 @@ Four things are bound here, none of them by the suite that happens to raise a co
 """
 
 import ast
+import asyncio
+import json
 import subprocess
 import sys
 import uuid
@@ -27,9 +29,16 @@ from fastapi import APIRouter
 from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy.orm import Session
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 import gameframework
-from gameframework.api.errors import PROBLEM_CODES, ProblemCode, ProblemError
+from gameframework.api.errors import (
+    PROBLEM_CODES,
+    ProblemCode,
+    ProblemError,
+    problem_error_handler,
+)
 from gameframework.db.models.identity import Role
 from gameframework.main import app
 from gameframework.services.passwords import hash_password
@@ -290,8 +299,51 @@ def test_the_refusals_hold_under_python_dash_o() -> None:
     )
 
     assert done.returncode == 0, done.stderr
-    assert "refused /unlisted" in done.stdout, done.stdout + done.stderr
-    assert "refused /shadow" in done.stdout, done.stdout + done.stderr
+    refused = {
+        line.split()[1]: line for line in done.stdout.splitlines() if line.startswith("refused ")
+    }
+    # Each by its own message: any other `AssertionError` on the path is not the refusal.
+    assert "not in the Problem code vocabulary" in refused.get("/unlisted", ""), done.stdout
+    assert "reserved Problem Details member" in refused.get("/shadow", ""), done.stdout
+
+
+def _render(exc: ProblemError) -> JSONResponse:
+    """The handler every raised `ProblemError` goes through, called directly: the checks are held
+    at the one place the body is built, and a test that sets a value on an error already built
+    reaches that place and not the constructor (CODE-003)."""
+    return asyncio.run(problem_error_handler(Request({"type": "http", "headers": []}), exc))
+
+
+def test_the_renderer_refuses_a_code_set_after_the_error_was_built() -> None:
+    exc = ProblemError(409, "roster_frozen")
+    exc.code = "not_a_listed_code"
+
+    with pytest.raises(AssertionError, match="not in the Problem code vocabulary"):
+        _render(exc)
+
+
+@pytest.mark.parametrize("member", _RESERVED)
+def test_the_renderer_refuses_a_reserved_extension_set_after_the_error_was_built(
+    member: str,
+) -> None:
+    exc = ProblemError(409, "roster_frozen")
+    extensions: dict[str, object] = {member: "x"}
+    exc.extensions = extensions
+
+    with pytest.raises(AssertionError, match=f"reserved Problem Details member.*'{member}'"):
+        _render(exc)
+
+
+def test_the_renderer_passes_a_listed_code_and_an_ordinary_extension() -> None:
+    """The control of the three above: the same error, built the same way, renders."""
+    exc = ProblemError(409, "roster_frozen")
+    extensions: dict[str, object] = {"run_status": "paused"}
+    exc.extensions = extensions
+
+    body = json.loads(bytes(_render(exc).body))
+
+    assert body["code"] == "roster_frozen"
+    assert body["run_status"] == "paused"
 
 
 # --------------------------------------------------------------------------

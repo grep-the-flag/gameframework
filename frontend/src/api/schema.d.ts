@@ -84,6 +84,15 @@ export interface paths {
          *     denies a role the route does not list at all; a captain who captains
          *     the wrong team for this target is denied at the object level —
          *     `object_not_found` — because the route itself is one they may call.
+         *
+         *     One run decides everything, for every caller: the target's current run
+         *     (§2.6), which gives the code its lifetime (data-model.md §3.1), the
+         *     captaincy it is refused for, and the team a captain's scope is read in.
+         *     After the scope checks the route refuses with `409 otp_not_applicable`
+         *     a target who captains a team, is activated, is erased or has no current
+         *     run: a code gates the first login of a player who is no captain, and
+         *     nothing else (ADR-0007). Nothing is issued before the last of those
+         *     checks has passed, since issuing and auditing both commit.
          */
         post: operations["issue_otp_route_api_v1_auth_otp_post"];
         delete?: never;
@@ -122,7 +131,9 @@ export interface paths {
          *     `team_id` — `null` when they have none, which staff never do — and
          *     whether they captain it as `is_captain`. Both come from the one
          *     current-run derivation `resolve_captaincy` uses, so the session never
-         *     names a team the caller's authorization would not recognise.
+         *     names a team the caller's authorization would not recognise. The
+         *     caller's own `username`, `display_name` and `preferred_language` are
+         *     served beside them, a restricted session included.
          */
         get: operations["read_session_api_v1_auth_session_get"];
         put?: never;
@@ -1464,6 +1475,11 @@ export interface components {
         };
         /** IssueOtpResponse */
         IssueOtpResponse: {
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
             /** Otp */
             otp: string;
         };
@@ -1900,7 +1916,7 @@ export interface components {
          * @description Every `code` an answer can carry.
          * @enum {string}
          */
-        ProblemCode: "account_deactivated" | "activation_required" | "archive_entry_unsafe" | "archive_too_large" | "callback_token_invalid" | "captain_not_a_member" | "challenge_not_active" | "challenge_not_offered" | "content_type_unexpected" | "csrf_token_invalid" | "csv_file_required" | "definition_archived" | "definition_invalid" | "definition_not_published" | "download_too_large" | "duplicate_participation" | "event_yaml_invalid" | "event_yaml_not_found" | "event_yaml_required" | "field_not_writable" | "flag_incorrect" | "forward_auth_denied" | "idempotency_key_invalid" | "internal_error" | "invalid_credentials" | "invalid_status_transition" | "job_key_live" | "job_not_dead" | "method_not_allowed" | "object_not_found" | "otp_invalid" | "participation_held" | "participation_not_found" | "placeholder_unresolved" | "preflight_not_current" | "previous_run_not_removed" | "provision_not_failed" | "rate_limited" | "redirect_host_changed" | "redirect_limit_exceeded" | "request_invalid" | "revision_mismatch" | "role_denied" | "roster_frozen" | "route_not_found" | "run_active" | "run_destroyed" | "run_not_running" | "run_not_started" | "run_paused" | "run_references_definition" | "self_role_change_denied" | "session_cookie_ambiguous" | "session_invalid" | "session_required" | "session_restricted" | "solve_mode_mismatch" | "source_blocked" | "source_not_https" | "source_unreachable" | "staff_account" | "structural_change_rejected" | "team_occupied";
+        ProblemCode: "account_deactivated" | "activation_required" | "archive_entry_unsafe" | "archive_too_large" | "callback_token_invalid" | "captain_not_a_member" | "challenge_not_active" | "challenge_not_offered" | "content_type_unexpected" | "csrf_token_invalid" | "csv_file_required" | "definition_archived" | "definition_invalid" | "definition_not_published" | "download_too_large" | "duplicate_participation" | "event_yaml_invalid" | "event_yaml_not_found" | "event_yaml_required" | "field_not_writable" | "flag_incorrect" | "forward_auth_denied" | "idempotency_key_invalid" | "internal_error" | "invalid_credentials" | "invalid_status_transition" | "job_key_live" | "job_not_dead" | "method_not_allowed" | "object_not_found" | "otp_invalid" | "otp_not_applicable" | "participation_held" | "participation_not_found" | "placeholder_unresolved" | "preflight_not_current" | "previous_run_not_removed" | "provision_not_failed" | "rate_limited" | "redirect_host_changed" | "redirect_limit_exceeded" | "request_invalid" | "revision_mismatch" | "role_denied" | "roster_frozen" | "route_not_found" | "run_active" | "run_destroyed" | "run_not_running" | "run_not_started" | "run_paused" | "run_references_definition" | "self_role_change_denied" | "session_cookie_ambiguous" | "session_invalid" | "session_required" | "session_restricted" | "solve_mode_mismatch" | "source_blocked" | "source_not_https" | "source_unreachable" | "staff_account" | "structural_change_rejected" | "team_occupied";
         /**
          * ProblemField
          * @description One entry of a Problem's `fields`: a location and what is wrong with it.
@@ -2062,16 +2078,22 @@ export interface components {
         ScoringMode: "casual" | "challenge";
         /** SessionResponse */
         SessionResponse: {
+            /** Display Name */
+            display_name: string | null;
             /** Is Captain */
             is_captain: boolean;
             /** Must Change Password */
             must_change_password: boolean;
+            /** Preferred Language */
+            preferred_language: string;
             /** Role */
             role: string;
             /** Team Id */
             team_id: string | null;
             /** User Id */
             user_id: string;
+            /** Username */
+            username: string;
         };
         /** SetCaptainRequest */
         SetCaptainRequest: {

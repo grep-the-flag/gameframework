@@ -92,7 +92,8 @@ def _build_account(
     account = _player(db_session, must_change_password=must_change_password)
     rival_captain = _player(db_session)
     finished_teammate = _player(db_session)
-    running_teammate = _player(db_session)
+    # Not yet activated: the one state a code may be issued to (api-surface.md §2.2, M4 Task 9).
+    running_teammate = _player(db_session, must_change_password=True)
 
     finished_run = make_event_run(db_session, status=RunStatus.finished)
     running_run = make_event_run(db_session, status=RunStatus.running)

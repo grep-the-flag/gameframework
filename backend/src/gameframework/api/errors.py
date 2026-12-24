@@ -93,6 +93,7 @@ class ProblemCode(StrEnum):
     method_not_allowed = "method_not_allowed"
     object_not_found = "object_not_found"
     otp_invalid = "otp_invalid"
+    otp_not_applicable = "otp_not_applicable"
     participation_held = "participation_held"
     participation_not_found = "participation_not_found"
     placeholder_unresolved = "placeholder_unresolved"

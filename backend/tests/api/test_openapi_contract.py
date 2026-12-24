@@ -210,7 +210,7 @@ def test_problem_code_enumerates_the_vocabulary() -> None:
     assert schemas["Problem"]["properties"]["code"] == {"$ref": "#/components/schemas/ProblemCode"}
     code = schemas["ProblemCode"]
     assert code["type"] == "string"
-    assert len(code["enum"]) == len(set(code["enum"])) == 63
+    assert len(code["enum"]) == len(set(code["enum"])) == 64
     assert set(code["enum"]) == PROBLEM_CODES
 
 

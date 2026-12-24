@@ -248,6 +248,9 @@ class SessionResponse(BaseModel):
     team_id: str | None
     is_captain: bool
     must_change_password: bool
+    username: str
+    display_name: str | None
+    preferred_language: str
 
 
 @router.get("/session")
@@ -259,7 +262,9 @@ def read_session(
     `team_id` — `null` when they have none, which staff never do — and
     whether they captain it as `is_captain`. Both come from the one
     current-run derivation `resolve_captaincy` uses, so the session never
-    names a team the caller's authorization would not recognise.
+    names a team the caller's authorization would not recognise. The
+    caller's own `username`, `display_name` and `preferred_language` are
+    served beside them, a restricted session included.
     """
     team = resolve_current_team(db, auth.user)
     return SessionResponse(
@@ -268,6 +273,9 @@ def read_session(
         team_id=str(team.id) if team is not None else None,
         is_captain=team is not None and team.captain_user_id == auth.user.id,
         must_change_password=auth.user.must_change_password,
+        username=auth.user.username,
+        display_name=auth.user.display_name,
+        preferred_language=auth.user.preferred_language,
     )
 
 

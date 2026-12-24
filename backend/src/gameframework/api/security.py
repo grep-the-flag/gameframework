@@ -15,14 +15,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
 from gameframework.api.deps import current_session, resolve_captaincy
-from gameframework.api.errors import forbidden, not_found
+from gameframework.api.errors import ProblemError, forbidden, not_found
 from gameframework.db.models.feedback import AuditScope
 from gameframework.db.models.identity import BlockedAddress, Role, User
-from gameframework.db.models.runs import EventParticipation, EventRun
 from gameframework.db.session import get_session
 from gameframework.services.audit import write_audit
 from gameframework.services.otp import issue_otp
-from gameframework.services.runs import resolve_current_run
+from gameframework.services.runs import resolve_current_run, team_in_run
 from gameframework.services.sessions import AuthContext
 
 router = APIRouter(tags=["security"])
@@ -36,6 +35,7 @@ class IssueOtpRequest(BaseModel):
 
 class IssueOtpResponse(BaseModel):
     otp: str
+    expires_at: datetime
 
 
 @router.post("/auth/otp")
@@ -51,6 +51,15 @@ def issue_otp_route(
     denies a role the route does not list at all; a captain who captains
     the wrong team for this target is denied at the object level —
     `object_not_found` — because the route itself is one they may call.
+
+    One run decides everything, for every caller: the target's current run
+    (§2.6), which gives the code its lifetime (data-model.md §3.1), the
+    captaincy it is refused for, and the team a captain's scope is read in.
+    After the scope checks the route refuses with `409 otp_not_applicable`
+    a target who captains a team, is activated, is erased or has no current
+    run: a code gates the first login of a player who is no captain, and
+    nothing else (ADR-0007). Nothing is issued before the last of those
+    checks has passed, since issuing and auditing both commit.
     """
     captains_team = None
     if auth.user.role is Role.player:
@@ -62,37 +71,33 @@ def issue_otp_route(
     if target is None or target.role is not Role.player:
         not_found("object_not_found")
 
-    if captains_team is not None:
-        # api-surface.md §2.17 "players of own team": scoped to the
-        # captain's own team directly. A target who also holds a
-        # participation in another run must not have that other
-        # participation's row decide this refusal — an unscoped lookup
-        # picking whichever participation the query returns first would
-        # let it.
-        target_participation = (
-            db.execute(
-                select(EventParticipation).where(
-                    EventParticipation.user_id == target.id,
-                    EventParticipation.team_id == captains_team.id,
-                )
-            )
-            .scalars()
-            .first()
-        )
-        if target_participation is None:
-            not_found("object_not_found")
-        run = db.get(EventRun, target_participation.event_run_id)
-    else:
-        # api-surface.md §2.17 "any" scope: resolves the same tiered
-        # current-run §2.6 already defines for everyone else who reads
-        # it — a target holding participations in more than one run must
-        # not have this route decide, on its own, whichever one an
-        # unordered query returns first.
-        run = resolve_current_run(db, target)
-    if run is None:
-        not_found("object_not_found")
+    # api-surface.md §2.6, §2.17: the same tiered current run everyone else
+    # who reads it resolves — a target holding participations in more than
+    # one run must not have this route decide, on its own, whichever one an
+    # unordered query returns first.
+    run = resolve_current_run(db, target)
+    # The target's team in that run, and nowhere else: the scope, the captaincy, the lifetime and
+    # the audit row all answer for the one run selected, so a participation that lands meanwhile
+    # cannot split them across two.
+    team = team_in_run(db, run, target.id) if run is not None else None
 
-    raw_otp = issue_otp(db, target, run)
+    if captains_team is not None:
+        # §2.17 "players of own team": a member of the caller's own team in
+        # the target's current run. A participation in the caller's team
+        # that the target has since left behind for a newer run is no
+        # membership of it.
+        if team is None or team.id != captains_team.id:
+            not_found("object_not_found")
+
+    if (
+        run is None
+        or not target.must_change_password
+        or target.deleted_at is not None
+        or (team is not None and team.captain_user_id == target.id)
+    ):
+        raise ProblemError(409, "otp_not_applicable")
+
+    issued = issue_otp(db, target, run)
 
     write_audit(
         db,
@@ -105,7 +110,7 @@ def issue_otp_route(
         details={},
     )
 
-    return IssueOtpResponse(otp=raw_otp)
+    return IssueOtpResponse(otp=issued.otp, expires_at=issued.expires_at)
 
 
 class BlockedAddressOut(BaseModel):

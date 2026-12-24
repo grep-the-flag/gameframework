@@ -97,9 +97,8 @@ def _make_actor(db: Session, role: Role, **overrides: object) -> tuple[User, str
         db,
         username=username,
         role=role,
-        must_change_password=False,
         password_hash=hash_password(password),
-        **overrides,
+        **{"must_change_password": False, **overrides},
     )
     return user, password
 
@@ -291,7 +290,10 @@ def _scenario_auth_otp_issue(db: Session) -> RowScenario:
     captain_a, captain_a_pw = _make_actor(db, Role.player)
     team_a = make_team(db, run=run, captain=captain_a)
     make_participation(db, user=captain_a, run=run, team_id=team_a.id)
-    target_a, _pw = _make_actor(db, Role.player)
+    # Not yet activated: the one state a code may be issued to (api-surface.md §2.2, M4 Task 9).
+    # `target_b` below stays activated: it is out of the captain's team, and the `404` it gets is
+    # what shows the scope is checked before the `409 otp_not_applicable`.
+    target_a, _pw = _make_actor(db, Role.player, must_change_password=True)
     make_participation(db, user=target_a, run=run, team_id=team_a.id)
     team_b = make_team(db, run=run)
     target_b, _pw2 = _make_actor(db, Role.player)

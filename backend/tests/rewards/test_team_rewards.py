@@ -33,6 +33,7 @@ from gameframework.db.models.runs import EventRun, RunStatus, Team
 from gameframework.main import app
 from gameframework.services.passwords import hash_password
 from gameframework.services.rewards import Value, generate_reward
+from gameframework.services.solve import SolveOutcome, solve_challenge
 
 from ..conftest import (
     make_challenge,
@@ -83,6 +84,35 @@ def _login(client: TestClient, user: User, password: str | None = None) -> None:
 
 def _read(client: TestClient, **params: str) -> httpx.Response:
     return client.get(PATH, params=params)
+
+
+# What a failing test prints. The values here are the test database's, generated for the test, but
+# the repository and its CI logs are public: a failure shows an answer's status and its body closed
+# (`leaks.closed`), and never a value. The comparisons are made on locals first, since pytest
+# prints the arguments of a call inside a failed `assert`.
+
+
+def _safe(response: httpx.Response) -> str:
+    try:
+        body = closed(response.json())
+    except ValueError:
+        body = "<not JSON>"
+    return f"{response.status_code} {body}"
+
+
+def _answered(response: httpx.Response, status: int) -> None:
+    assert response.status_code == status, _safe(response)
+
+
+def _serves(response: httpx.Response, items: list[dict[str, Any]]) -> None:
+    """The answer is `200` and carries exactly `items`, compared closed."""
+    _answered(response, 200)
+    answered, expected = closed(response.json()), closed({"items": items})
+    assert answered == expected
+
+
+def _shows(response: httpx.Response, secret: str) -> bool:
+    return holds(response.json(), secret)
 
 
 @dataclass
@@ -182,19 +212,39 @@ def test_every_member_reads_the_produced_values_after_a_solve(
 
     response = _read(client)
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"items": [_item(challenge, reward, value["token"])]}
+    _serves(response, [_item(challenge, reward, value["token"])])
 
 
-def test_a_paused_run_still_serves_the_loot(game: Game, client: TestClient) -> None:
+@pytest.mark.parametrize("status", [RunStatus.paused, RunStatus.finished])
+def test_a_paused_or_finished_run_still_serves_the_loot(
+    game: Game, client: TestClient, status: RunStatus
+) -> None:
     challenge, reward, value = game.earn("flag")
-    game.set_status(RunStatus.paused)
+    game.set_status(status)
     _login(client, game.player)
 
     response = _read(client)
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"items": [_item(challenge, reward, value["token"])]}
+    _serves(response, [_item(challenge, reward, value["token"])])
+
+
+def test_a_run_finished_by_its_last_solve_serves_that_solves_loot(
+    game: Game, client: TestClient
+) -> None:
+    """The loot of the solve that ends the run is the team's to read afterwards (api-surface.md
+    §2.7, Q6): the challenge is `active` and its value is in the vault, nothing is served until the
+    one solve path solves it, and that solve is what finishes the run — the test does not set the
+    status itself, and shows it moved."""
+    challenge, reward, value = game.earn("flag", state=TeamChallengeState.active)
+    _login(client, game.player)
+    _serves(_read(client), [])
+
+    outcome = solve_challenge(game.db, game.run, game.team, challenge, solver=game.player)
+
+    assert outcome is SolveOutcome.solved
+    game.db.refresh(game.run)
+    assert game.run.status is RunStatus.finished
+    _serves(_read(client), [_item(challenge, reward, value["token"])])
 
 
 def test_the_loot_of_every_solved_challenge_is_served_in_challenge_order(
@@ -208,12 +258,14 @@ def test_the_loot_of_every_solved_challenge_is_served_in_challenge_order(
 
     response = _read(client)
 
-    assert response.status_code == 200, response.text
-    assert response.json()["items"] == [
-        _item(first[0], first[1], first[2]["token"]),
-        _item(second[0], extra[1], extra[2]["token"]),
-        _item(second[0], second[1], second[2]["token"]),
-    ]
+    _serves(
+        response,
+        [
+            _item(first[0], first[1], first[2]["token"]),
+            _item(second[0], extra[1], extra[2]["token"]),
+            _item(second[0], second[1], second[2]["token"]),
+        ],
+    )
 
 
 def test_a_team_with_no_solved_challenge_is_served_an_empty_set(
@@ -223,8 +275,7 @@ def test_a_team_with_no_solved_challenge_is_served_an_empty_set(
 
     response = _read(client)
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"items": []}
+    _serves(response, [])
 
 
 def test_a_solved_challenge_whose_value_is_not_in_the_vault_serves_nothing(
@@ -237,8 +288,7 @@ def test_a_solved_challenge_whose_value_is_not_in_the_vault_serves_nothing(
 
     response = _read(client)
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"items": []}
+    _serves(response, [])
 
 
 # ============================================================ absent by construction: unsolved
@@ -252,16 +302,15 @@ def test_an_unsolved_challenges_value_is_absent_though_it_is_in_the_vault(
 ) -> None:
     solved_challenge, solved_reward, solved_value = game.earn("earned")
     _challenge, _reward, hidden = game.earn("unearned", state=state)
-    assert hidden["token"] != solved_value["token"]
+    distinct = hidden["token"] != solved_value["token"]
+    assert distinct, "the two values must differ for the absence to mean anything"
     _login(client, game.player)
 
     response = _read(client)
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {
-        "items": [_item(solved_challenge, solved_reward, solved_value["token"])]
-    }
-    assert hidden["token"] not in response.text
+    _serves(response, [_item(solved_challenge, solved_reward, solved_value["token"])])
+    shown = _shows(response, hidden["token"])
+    assert not shown, "the unearned value is in the answer"
 
 
 # ================================================== absent by construction: consumer projection
@@ -271,17 +320,18 @@ def test_the_ssh_keypair_is_served_as_the_loot_it_is(game: Game, client: TestCli
     challenge, reward, value = game.earn("door", RewardType.ssh_keypair)
     _login(client, game.player)
 
-    body = _read(client).json()
+    response = _read(client)
 
-    assert body == {
-        "items": [
+    _serves(
+        response,
+        [
             _item(
                 challenge,
                 reward,
                 {"private_key": value["private_key"], "public_key": value["public_key"]},
             )
-        ]
-    }
+        ],
+    )
 
 
 def test_the_password_is_served_without_its_hash_or_scheme(game: Game, client: TestClient) -> None:
@@ -290,9 +340,11 @@ def test_the_password_is_served_without_its_hash_or_scheme(game: Game, client: T
 
     response = _read(client)
 
-    assert response.json() == {"items": [_item(challenge, reward, {"password": value["password"]})]}
-    assert value["password_hash"] not in response.text  # the verifier a consumer is given
-    assert "sha512-crypt" not in response.text
+    _serves(response, [_item(challenge, reward, {"password": value["password"]})])
+    hash_shown = _shows(response, value["password_hash"])  # the verifier a consumer is given
+    scheme_shown = _shows(response, "sha512-crypt")
+    assert not hash_shown
+    assert not scheme_shown
 
 
 def test_the_certificate_is_served_without_its_private_key(game: Game, client: TestClient) -> None:
@@ -323,9 +375,9 @@ def test_another_teams_session_is_served_an_empty_set_and_never_these_values(
 
     response = _read(client)
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"items": []}
-    assert value["token"] not in response.text
+    _serves(response, [])
+    shown = _shows(response, value["token"])
+    assert not shown, "another team's value is in the answer"
 
 
 def test_two_teams_that_solved_the_same_challenge_are_each_served_their_own_value(
@@ -333,15 +385,16 @@ def test_two_teams_that_solved_the_same_challenge_are_each_served_their_own_valu
 ) -> None:
     challenge, reward, mine = game.earn("flag")
     theirs = game.hold(reward, game.rival)
-    assert theirs["token"] != mine["token"]
+    distinct = theirs["token"] != mine["token"]
+    assert distinct, "the two values must differ for the comparison to mean anything"
 
     _login(client, game.rival_player)
     rival_response = _read(client)
     _login(client, game.player)
     own_response = _read(client)
 
-    assert rival_response.json() == {"items": [_item(challenge, reward, theirs["token"])]}
-    assert own_response.json() == {"items": [_item(challenge, reward, mine["token"])]}
+    _serves(rival_response, [_item(challenge, reward, theirs["token"])])
+    _serves(own_response, [_item(challenge, reward, mine["token"])])
 
 
 def test_a_team_holding_its_own_value_for_a_challenge_only_another_team_solved_is_served_nothing(
@@ -351,17 +404,18 @@ def test_a_team_holding_its_own_value_for_a_challenge_only_another_team_solved_i
     own value, and what is not hers to read is decided by her own row and not by the challenge."""
     challenge, reward, mine = game.earn("flag")
     theirs = game.hold(reward, game.rival, TeamChallengeState.active)
-    assert theirs["token"] != mine["token"]
+    distinct = theirs["token"] != mine["token"]
+    assert distinct, "the two values must differ for the comparison to mean anything"
 
     _login(client, game.rival_player)
     rival_response = _read(client)
     _login(client, game.player)
     own_response = _read(client)
 
-    assert rival_response.status_code == 200, rival_response.text
-    assert rival_response.json() == {"items": []}
-    assert theirs["token"] not in rival_response.text
-    assert own_response.json() == {"items": [_item(challenge, reward, mine["token"])]}
+    _serves(rival_response, [])
+    shown = _shows(rival_response, theirs["token"])
+    assert not shown, "the team's own unearned value is in the answer"
+    _serves(own_response, [_item(challenge, reward, mine["token"])])
 
 
 # ============================================================ absent by construction: a parameter
@@ -380,9 +434,9 @@ def test_no_query_parameter_selects_a_team(game: Game, client: TestClient, param
 
     response = _read(client, **{parameter: names_the_first_team[parameter]})
 
-    assert response.status_code == 200, response.text
-    assert response.json() == {"items": []}
-    assert value["token"] not in response.text
+    _serves(response, [])
+    shown = _shows(response, value["token"])
+    assert not shown, "the other team's value is in the answer"
 
 
 def test_the_route_declares_no_parameter_and_no_path_id() -> None:
@@ -401,9 +455,10 @@ def test_a_staff_session_is_refused_role_denied(game: Game, client: TestClient, 
 
     response = _read(client)
 
-    assert response.status_code == 403, response.text
+    _answered(response, 403)
     assert response.json()["code"] == "role_denied"
-    assert value["token"] not in response.text
+    shown = _shows(response, value["token"])
+    assert not shown, "the team's value is in the refusal"
 
 
 def test_no_session_is_refused(game: Game, client: TestClient) -> None:
@@ -413,22 +468,22 @@ def test_no_session_is_refused(game: Game, client: TestClient) -> None:
     assert _read(client).status_code == 401
 
 
-@pytest.mark.parametrize("status", [RunStatus.finished, RunStatus.created])
-def test_a_run_outside_running_and_paused_is_refused_run_not_running(
-    game: Game, client: TestClient, status: RunStatus
-) -> None:
+def test_a_created_run_is_refused_run_not_running(game: Game, client: TestClient) -> None:
+    """The one status left that the loot is not readable in (api-surface.md §2.7, §2.17): the run
+    has not started, so no team has earned anything."""
     _challenge, _reward, value = game.earn("flag")
     _login(client, game.player)
-    game.set_status(status)
+    game.set_status(RunStatus.created)
 
     response = _read(client)
 
-    assert response.status_code == 409, response.text
+    _answered(response, 409)
     body = response.json()
     assert body["code"] == "run_not_running"
-    assert body["run_status"] == status.value
+    assert body["run_status"] == "created"
     assert set(body) == PROBLEM_MEMBERS | {"run_status"}
-    assert value["token"] not in response.text
+    shown = _shows(response, value["token"])
+    assert not shown, "the team's value is in the refusal"
 
 
 def test_the_lifecycle_refusal_comes_before_the_team_is_resolved(
@@ -445,7 +500,7 @@ def test_the_lifecycle_refusal_comes_before_the_team_is_resolved(
 
     response = _read(client)
 
-    assert response.status_code == 409, response.text
+    _answered(response, 409)
     body = response.json()
     assert body["code"] == "run_not_running"
     assert body["run_status"] == "created"
@@ -459,7 +514,7 @@ def test_a_participant_without_a_team_in_a_running_run_is_refused_not_found(
 
     response = _read(client)
 
-    assert response.status_code == 404, response.text
+    _answered(response, 404)
     assert response.json()["code"] == "object_not_found"
 
 
@@ -473,14 +528,16 @@ def test_a_player_with_no_participation_is_refused_not_found(
 
     response = _read(client)
 
-    assert response.status_code == 404, response.text
+    _answered(response, 404)
     assert response.json()["code"] == "object_not_found"
 
 
 # ============================================================================== no audit row
 
 
-@pytest.mark.parametrize("outcome", ["served", "empty", "run_finished", "role_denied"])
+@pytest.mark.parametrize(
+    "outcome", ["served", "empty", "run_finished", "run_created", "role_denied"]
+)
 def test_reading_the_loot_writes_no_audit_row(game: Game, client: TestClient, outcome: str) -> None:
     game.earn("flag")
     if outcome == "role_denied":
@@ -489,10 +546,18 @@ def test_reading_the_loot_writes_no_audit_row(game: Game, client: TestClient, ou
         _login(client, game.rival_player if outcome == "empty" else game.player)
     if outcome == "run_finished":
         game.set_status(RunStatus.finished)
+    if outcome == "run_created":
+        game.set_status(RunStatus.created)
     before = game.audit_rows()
 
     response = _read(client)
 
-    expected = {"served": 200, "empty": 200, "run_finished": 409, "role_denied": 403}
-    assert response.status_code == expected[outcome], response.text
+    expected = {
+        "served": 200,
+        "empty": 200,
+        "run_finished": 200,
+        "run_created": 409,
+        "role_denied": 403,
+    }
+    _answered(response, expected[outcome])
     assert game.audit_rows() == before

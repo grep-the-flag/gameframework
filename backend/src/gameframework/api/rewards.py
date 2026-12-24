@@ -35,7 +35,8 @@ from gameframework.services.vault import read_vault_value
 
 router = APIRouter(tags=["rewards"])
 
-_READABLE = (RunStatus.running, RunStatus.paused)
+# Through `finished`: the loot of a run finished by its last solve stays the team's (§2.7).
+_READABLE = (RunStatus.running, RunStatus.paused, RunStatus.finished)
 
 
 class TeamRewardOut(BaseModel):

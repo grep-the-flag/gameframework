@@ -911,13 +911,19 @@
       },
       "IssueOtpResponse": {
         "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
           "otp": {
             "title": "Otp",
             "type": "string"
           }
         },
         "required": [
-          "otp"
+          "otp",
+          "expires_at"
         ],
         "title": "IssueOtpResponse",
         "type": "object"
@@ -2197,6 +2203,7 @@
           "method_not_allowed",
           "object_not_found",
           "otp_invalid",
+          "otp_not_applicable",
           "participation_held",
           "participation_not_found",
           "placeholder_unresolved",
@@ -2638,6 +2645,17 @@
       },
       "SessionResponse": {
         "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
           "is_captain": {
             "title": "Is Captain",
             "type": "boolean"
@@ -2645,6 +2663,10 @@
           "must_change_password": {
             "title": "Must Change Password",
             "type": "boolean"
+          },
+          "preferred_language": {
+            "title": "Preferred Language",
+            "type": "string"
           },
           "role": {
             "title": "Role",
@@ -2664,6 +2686,10 @@
           "user_id": {
             "title": "User Id",
             "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
           }
         },
         "required": [
@@ -2671,7 +2697,10 @@
           "role",
           "team_id",
           "is_captain",
-          "must_change_password"
+          "must_change_password",
+          "username",
+          "display_name",
+          "preferred_language"
         ],
         "title": "SessionResponse",
         "type": "object"
@@ -3380,7 +3409,7 @@
     },
     "/api/v1/auth/otp": {
       "post": {
-        "description": "api-surface.md \u00a72.17: `captain / admin, gameadmin` for role, `players\nof own team / any` for scope. `captain` is not a stored role (data-\nmodel.md \u00a73.1/\u00a73.11), so a `Role.player` caller who captains no team is\ndenied at the role level \u2014 `role_denied` \u2014 exactly as `current_session`\ndenies a role the route does not list at all; a captain who captains\nthe wrong team for this target is denied at the object level \u2014\n`object_not_found` \u2014 because the route itself is one they may call.",
+        "description": "api-surface.md \u00a72.17: `captain / admin, gameadmin` for role, `players\nof own team / any` for scope. `captain` is not a stored role (data-\nmodel.md \u00a73.1/\u00a73.11), so a `Role.player` caller who captains no team is\ndenied at the role level \u2014 `role_denied` \u2014 exactly as `current_session`\ndenies a role the route does not list at all; a captain who captains\nthe wrong team for this target is denied at the object level \u2014\n`object_not_found` \u2014 because the route itself is one they may call.\n\nOne run decides everything, for every caller: the target's current run\n(\u00a72.6), which gives the code its lifetime (data-model.md \u00a73.1), the\ncaptaincy it is refused for, and the team a captain's scope is read in.\nAfter the scope checks the route refuses with `409 otp_not_applicable`\na target who captains a team, is activated, is erased or has no current\nrun: a code gates the first login of a player who is no captain, and\nnothing else (ADR-0007). Nothing is issued before the last of those\nchecks has passed, since issuing and auditing both commit.",
         "operationId": "issue_otp_route_api_v1_auth_otp_post",
         "requestBody": {
           "content": {
@@ -3463,7 +3492,7 @@
     },
     "/api/v1/auth/session": {
       "get": {
-        "description": "api-surface.md \u00a72.2: the caller's team in their current run as\n`team_id` \u2014 `null` when they have none, which staff never do \u2014 and\nwhether they captain it as `is_captain`. Both come from the one\ncurrent-run derivation `resolve_captaincy` uses, so the session never\nnames a team the caller's authorization would not recognise.",
+        "description": "api-surface.md \u00a72.2: the caller's team in their current run as\n`team_id` \u2014 `null` when they have none, which staff never do \u2014 and\nwhether they captain it as `is_captain`. Both come from the one\ncurrent-run derivation `resolve_captaincy` uses, so the session never\nnames a team the caller's authorization would not recognise. The\ncaller's own `username`, `display_name` and `preferred_language` are\nserved beside them, a restricted session included.",
         "operationId": "read_session_api_v1_auth_session_get",
         "responses": {
           "200": {

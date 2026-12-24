@@ -3,7 +3,7 @@ Q8, PLAN-030).
 
 Four things are bound here, none of them by the suite that happens to raise a code:
 
-- the vocabulary is the ruled inventory of 63 codes, and it is what `src/` raises, read statically,
+- the vocabulary is the ruled inventory of 64 codes, and it is what `src/` raises, read statically,
   so a route raising a code that is not listed fails here and a listed code nothing raises does too;
 - a body is held to the vocabulary and to the eight reserved members where it is built, in the one
   function every Problem passes, and the refusal is an explicit `AssertionError` that survives
@@ -65,7 +65,8 @@ RULED_INVENTORY = frozenset(
         "event_yaml_invalid", "event_yaml_not_found", "event_yaml_required", "field_not_writable",
         "flag_incorrect", "forward_auth_denied", "idempotency_key_invalid", "internal_error",
         "invalid_credentials", "invalid_status_transition", "job_key_live", "job_not_dead",
-        "method_not_allowed", "object_not_found", "otp_invalid", "participation_held",
+        "method_not_allowed", "object_not_found", "otp_invalid", "otp_not_applicable",
+        "participation_held",
         "participation_not_found", "placeholder_unresolved", "preflight_not_current",
         "previous_run_not_removed", "provision_not_failed", "rate_limited",
         "redirect_host_changed", "redirect_limit_exceeded", "request_invalid", "revision_mismatch",
@@ -187,7 +188,7 @@ def _read_src() -> tuple[set[str], set[int]]:
 
 
 def test_the_vocabulary_is_the_ruled_inventory() -> None:
-    assert len(RULED_INVENTORY) == 63
+    assert len(RULED_INVENTORY) == 64
     assert {code.value for code in ProblemCode} == RULED_INVENTORY
     assert PROBLEM_CODES == RULED_INVENTORY
 

@@ -1017,7 +1017,7 @@ MATRIX: list[MatrixRow] = [
         roles=(Role.player,),
         scope=ObjectScope.OWN_TEAM,
         scoped_id_field=None,
-        lifecycle=frozenset({RunStatus.running, RunStatus.paused}),
+        lifecycle=frozenset({RunStatus.running, RunStatus.paused, RunStatus.finished}),
         audited=False,
     ),
     MatrixRow(

@@ -43,12 +43,12 @@ _router = APIRouter(prefix="/api/v1/_test")
 
 @_router.get("/problem")
 def route_problem() -> None:
-    raise ProblemError(400, "test_problem", detail="something went wrong")
+    raise ProblemError(400, "request_invalid", detail="something went wrong")
 
 
 @_router.get("/reserved-extension")
 def route_reserved_extension() -> None:
-    raise ProblemError(409, "test_conflict", extensions={"status": "conflict"})
+    raise ProblemError(409, "roster_frozen", extensions={"status": "conflict"})
 
 
 @_router.get("/forbidden")
@@ -98,7 +98,7 @@ def test_problem_error_returns_problem_json_with_code(
     assert response.status_code == 400
     assert response.headers["content-type"].startswith("application/problem+json")
     body = response.json()
-    assert body["code"] == "test_problem"
+    assert body["code"] == "request_invalid"
     assert body["detail"] == "something went wrong"
 
 
@@ -122,12 +122,12 @@ def test_healthy_response_also_carries_x_request_id(client: TestClient) -> None:
 
 
 def test_extension_reserved_member_is_refused(client: TestClient, conventions_router: None) -> None:
-    """An extension named `status` (or `type`/`title`/`detail`/`instance`)
-    would silently replace the RFC 9457 member it collides with when
-    merged into the body — a route author's mistake, not a runtime
-    condition, so the renderer refuses it outright rather than merging
-    over it (api-surface.md §1)."""
-    with pytest.raises(AssertionError):
+    """An extension named `status` (or any of the eight reserved members, `tests/api/
+    test_problem_vocabulary.py` takes them one by one) would silently replace the member it
+    collides with when merged into the body — a route author's mistake, not a runtime condition,
+    so the renderer refuses it outright rather than merging over it (api-surface.md §1). The code
+    is a listed one, and the test matches the collision's own message."""
+    with pytest.raises(AssertionError, match="reserved Problem Details member.*'status'"):
         client.get("/api/v1/_test/reserved-extension")
 
 
@@ -160,7 +160,8 @@ def test_rate_limited_carries_retry_after(client: TestClient, conventions_router
 
 
 # --------------------------------------------------------------------------
-# Idempotency-Key: format/length validated and echoed, no replay store
+# Idempotency-Key: format/length validated, never echoed by a route, no replay store (api-surface.md
+# §1). The diagnostic route returns the dependency's value only so a test can see what it accepted.
 # --------------------------------------------------------------------------
 
 
@@ -173,7 +174,9 @@ def test_malformed_idempotency_key_refused_422(
     assert response.status_code == 422
 
 
-def test_well_formed_idempotency_key_echoed(client: TestClient, conventions_router: None) -> None:
+def test_well_formed_idempotency_key_is_accepted_and_returned_by_the_dependency(
+    client: TestClient, conventions_router: None
+) -> None:
     key = "abc-123_def.456"
     response = client.post("/api/v1/_test/idempotent", headers={"Idempotency-Key": key})
     assert response.status_code == 200

@@ -55,6 +55,7 @@ from gameframework.services.passwords import hash_password
 from gameframework.services.rewards import generate_reward
 from gameframework.services.secrets import ensure_signing_key
 
+from ..api.problem_schema import assert_is_a_problem
 from ..conftest import (
     make_challenge,
     make_event_definition,
@@ -598,6 +599,14 @@ def test_a_paused_run_is_503_run_paused_and_counts_nothing(flagged: Build) -> No
     assert response.json()["code"] == "run_paused"
     assert f.row().flag_window_attempts == 0
     assert f.row().state is State.active
+
+
+def test_the_paused_run_answer_validates_against_the_declared_problem(flagged: Build) -> None:
+    """The one status `tests/api/test_problem_vocabulary.py` cannot build without this file's
+    fixtures: a real `503` held against the schema's `Problem` (M4 Task 6)."""
+    f = flagged(run_status=RunStatus.paused)
+
+    assert_is_a_problem(f.submit(f.flag), status=503, code="run_paused")
     assert f.awards() == []
 
 

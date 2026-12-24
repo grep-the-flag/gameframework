@@ -68,23 +68,56 @@ def _call(client: TestClient, row: MatrixRow, context: RouteContext) -> httpx.Re
     )
 
 
-def _find_forbidden_keys(value: object, path: str = "") -> list[str]:
+# The one exception to the rule (api-surface.md §2.17, the sensitive-field rule): the team roster of
+# `GET /dashboard/player` serves `username` and `display_name` to the team's own members, and no
+# other personal field. It is an exact place in an exact route's body: a path of typed components,
+# so a key that merely spells `team.roster` cannot stand in for the place.
+_ROSTER_ROW = "dashboard_player"
+_ROSTER_NAME_KEYS = frozenset({"username", "display_name"})
+
+_Path = tuple[str | int, ...]
+
+
+def _is_roster_name(row: str | None, path: _Path) -> bool:
+    return (
+        row == _ROSTER_ROW
+        and len(path) == 4
+        and path[0] == "team"
+        and path[1] == "roster"
+        and isinstance(path[2], int)
+        and path[3] in _ROSTER_NAME_KEYS
+    )
+
+
+def _walk(value: object, path: _Path, row: str | None) -> list[_Path]:
+    found: list[_Path] = []
+    if isinstance(value, dict):
+        for key, sub in value.items():
+            here = (*path, key)
+            if key in _FORBIDDEN_KEYS and not _is_roster_name(row, here):
+                found.append(here)
+            found.extend(_walk(sub, here, row))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(_walk(item, (*path, index), row))
+    return found
+
+
+def _printable(path: _Path) -> str:
+    text = ""
+    for part in path:
+        text += f"[{part}]" if isinstance(part, int) else (f".{part}" if text else part)
+    return text
+
+
+def _find_forbidden_keys(value: object, row: str | None = None) -> list[str]:
     """Recursively walks a JSON-decoded response body for any of
     `_FORBIDDEN_KEYS` at any nesting depth — a structural scan against
     the actual body shape, not a check against today's known route list,
     so a field nested inside a future aggregate response is caught the
-    same way a top-level one is."""
-    found: list[str] = []
-    if isinstance(value, dict):
-        for key, sub in value.items():
-            here = f"{path}.{key}" if path else key
-            if key in _FORBIDDEN_KEYS:
-                found.append(here)
-            found.extend(_find_forbidden_keys(sub, here))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            found.extend(_find_forbidden_keys(item, f"{path}[{index}]"))
-    return found
+    same way a top-level one is. `row` is the matrix row whose body this
+    is: the roster exception above applies to that row's body alone."""
+    return [_printable(path) for path in _walk(value, (), row)]
 
 
 def test_scanner_detects_pii_in_a_known_leaking_body() -> None:
@@ -111,8 +144,56 @@ def test_no_pii_served_to_non_staff(
     response = _call(client, row, scenario.context)
 
     assert response.status_code < 300, response.text
-    leaked = _find_forbidden_keys(response.json())
+    leaked = _find_forbidden_keys(response.json(), row.name)
     assert leaked == [], f"{row.name} response carries PII key(s): {leaked}"
+
+
+def _roster_body(**more: object) -> dict[str, object]:
+    entry = {"user_id": "u", "username": "anna", "display_name": "Anna A", "is_captain": True}
+    return {"team": {"id": "t", "name": "n", "roster": [dict(entry), dict(entry)]}, **more}
+
+
+def test_the_roster_names_pass_in_the_dashboards_roster_and_nowhere_else() -> None:
+    assert _find_forbidden_keys(_roster_body(), _ROSTER_ROW) == []
+
+    elsewhere = _roster_body(
+        event={"username": "x"},
+        challenges=[{"display_name": "y"}],
+        team_name={"username": "z"},
+    )
+    elsewhere["team"]["username"] = "w"  # type: ignore[index]
+    elsewhere["team"]["roster"][0]["extra"] = {"username": "v"}  # type: ignore[index]
+
+    assert set(_find_forbidden_keys(elsewhere, _ROSTER_ROW)) == {
+        "event.username",
+        "challenges[0].display_name",
+        "team_name.username",
+        "team.username",
+        "team.roster[0].extra.username",
+    }
+
+
+def test_the_same_roster_under_another_row_is_refused() -> None:
+    leaked = _find_forbidden_keys(_roster_body(), "challenges_list")
+
+    assert leaked == [
+        f"team.roster[{index}].{key}" for index in (0, 1) for key in ("username", "display_name")
+    ]
+    assert _find_forbidden_keys(_roster_body()) == leaked
+
+
+def test_a_key_that_spells_the_roster_path_is_not_the_place() -> None:
+    """Both of these print as `team.roster[0].username`, and neither is the roster."""
+    impostor = {"team.roster": [{"username": "a"}], "team": {"roster[0]": {"username": "b"}}}
+
+    assert _find_forbidden_keys(impostor, _ROSTER_ROW) == ["team.roster[0].username"] * 2
+
+
+def test_email_is_refused_in_the_roster_too() -> None:
+    body = _roster_body()
+    body["team"]["roster"][1]["email"] = "anna@example.test"  # type: ignore[index]
+
+    assert _find_forbidden_keys(body, _ROSTER_ROW) == ["team.roster[1].email"]
 
 
 def test_export_is_the_named_exception_and_does_carry_pii(

@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session as DbSession
 from gameframework.api.deps import current_session
 from gameframework.api.errors import ProblemError, not_found
 from gameframework.db.models.authoring import EventDefinition
-from gameframework.db.models.identity import Role
+from gameframework.db.models.identity import Role, User
+from gameframework.db.models.runs import EventRun, Team
 from gameframework.db.session import get_session
 from gameframework.services.runs import resolve_current_run, team_in_run
 from gameframework.services.sessions import AuthContext
@@ -52,28 +53,16 @@ class EventResponse(BaseModel):
     definition: EventDefinitionOut
 
 
-@router.get("/event")
-def get_event(
-    auth: AuthContext = Depends(current_session(Role.admin, Role.gameadmin, Role.player)),
-    db: DbSession = Depends(get_session),
-) -> EventResponse:
-    """api-surface.md §2.6: definition content plus run state; "404 when
-    no run exists". The story is always fully visible to every authorized
-    role. A participant reads it with its placeholders resolved for their
-    team, staff read the source (§2.7).
-    """
-    run = resolve_current_run(db, auth.user)
-    if run is None:
-        not_found("object_not_found")
+def event_body(db: DbSession, run: EventRun, user: User, team: Team | None) -> EventResponse:
+    """The body of `GET /event` for `user` in `run`, whose team there is `team`. The story is
+    always fully visible to every authorized role. A participant reads it with its placeholders
+    resolved for their team, staff read the source (§2.7). `GET /dashboard/player` embeds this very
+    body (§2.15)."""
     definition = _get_definition(db, run.event_definition_id)
     story = definition.story
-    if auth.user.role is Role.player:
+    if user.role is Role.player:
         try:
-            story = substitute_map(
-                story,
-                team=team_in_run(db, run, auth.user.id),
-                session=PlayerSession(auth.user, run),
-            )
+            story = substitute_map(story, team=team, session=PlayerSession(user, run))
         except UnresolvedPlaceholderError as exc:
             raise ProblemError(500, "placeholder_unresolved") from exc
     return EventResponse(
@@ -89,6 +78,23 @@ def get_event(
         ),
         definition=EventDefinitionOut(name=definition.name, story=story),
     )
+
+
+@router.get("/event")
+def get_event(
+    auth: AuthContext = Depends(current_session(Role.admin, Role.gameadmin, Role.player)),
+    db: DbSession = Depends(get_session),
+) -> EventResponse:
+    """api-surface.md §2.6: definition content plus run state; "404 when
+    no run exists". The story is always fully visible to every authorized
+    role. A participant reads it with its placeholders resolved for their
+    team, staff read the source (§2.7).
+    """
+    run = resolve_current_run(db, auth.user)
+    if run is None:
+        not_found("object_not_found")
+    team = team_in_run(db, run, auth.user.id) if auth.user.role is Role.player else None
+    return event_body(db, run, auth.user, team)
 
 
 class PrivacyNoticeResponse(BaseModel):

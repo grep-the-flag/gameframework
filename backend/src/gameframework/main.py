@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, contextmanager
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -12,10 +13,12 @@ from gameframework.api.catalog import router as catalog_router
 from gameframework.api.challenges import router as challenges_router
 from gameframework.api.definitions import router as definitions_router
 from gameframework.api.errors import (
+    PROBLEM_RESPONSES,
     ProblemError,
     http_exception_handler,
     internal_error_handler,
     problem_error_handler,
+    problem_schemas,
     request_validation_handler,
 )
 from gameframework.api.event import router as event_router
@@ -63,6 +66,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
 
+def _publish_problem_schemas(app: FastAPI) -> None:
+    """Puts the components `PROBLEM_RESPONSES` refers to into the schema `app.openapi()` builds.
+    FastAPI carries the models the routes name; the `Problem` is named by none, since it is no
+    route's body but every route's failure."""
+    build = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        schema = build()
+        schema["components"]["schemas"].update(problem_schemas())
+        return schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     log_trusted_proxies_model(settings)
@@ -76,7 +93,12 @@ def create_app() -> FastAPI:
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        # M4 Task 6: every operation declares its failure answer, the one `Problem`, as `default`.
+        # Declaring any error answer also keeps FastAPI from adding its own `422` of
+        # `HTTPValidationError`, which no answer of this application matches.
+        responses=PROBLEM_RESPONSES,
     )
+    _publish_problem_schemas(app)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[settings.frontend_origin],

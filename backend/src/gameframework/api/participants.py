@@ -6,6 +6,7 @@ Task 12, so this module only ever reads `EventRun.status`, never writes it.
 
 import csv
 import io
+import json
 import uuid
 from typing import NoReturn
 
@@ -16,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from gameframework.api.deps import current_session
-from gameframework.api.errors import ProblemError, not_found
+from gameframework.api.errors import FieldError, ProblemError, not_found
 from gameframework.db.models.identity import Role
 from gameframework.db.models.runs import EventRun
 from gameframework.db.session import get_session
@@ -115,13 +116,25 @@ async def import_users(
     content_type = request.headers.get("content-type", "")
     if content_type.startswith("multipart/form-data"):
         form = await request.form()
-        upload = form["file"]
+        # `form["file"]` raised `KeyError`, a `500`, for a body with no such part (M4 Task 6).
+        upload = form.get("file")
         if not isinstance(upload, UploadFile):
             raise ProblemError(422, "csv_file_required")
         raw = (await upload.read()).decode("utf-8")
         rows = _parse_csv_rows(raw)
     else:
-        rows = _parse_json_rows(await request.json())
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError as exc:
+            # The framework refuses an unparseable JSON body for a typed route as `422
+            # request_invalid` at the position the parser stopped (api-surface.md §1); this route
+            # reads its body itself, so it says the same (M4 Task 6, PLAN-019).
+            raise ProblemError(
+                422,
+                "request_invalid",
+                fields=[FieldError(field=f"body.{exc.pos}", message=exc.msg)],
+            ) from exc
+        rows = _parse_json_rows(payload)
 
     try:
         # Off the event loop: the import waits for the run's row, and whoever holds that may need

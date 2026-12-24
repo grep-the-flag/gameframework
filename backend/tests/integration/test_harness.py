@@ -274,3 +274,92 @@ def test_a_port_that_does_not_answer_is_asked_once_more(
         )  # fmt: skip
     assert json.loads(done.stdout) == ([["127.0.0.1", port]] if found else [])
     assert done.stderr.split() == ["try"] * tries
+
+
+# ---------------------------------------------------------------- a statement psql refuses
+
+PSQL_REFUSAL = (
+    'ERROR:  relation "no_such_table" does not exist\nLINE 1: select * from no_such_table'
+)
+
+
+def runs(returncode: int, stdout: str = "", stderr: str = "") -> Any:
+    """`subprocess.run` as `docker` calls it, answering as the process would: with `check`, a
+    non-zero status raises, carrying what the process printed."""
+
+    def run(command: list[str], *, check: bool, **_: Any) -> subprocess.CompletedProcess[str]:
+        done = subprocess.CompletedProcess(command, returncode, stdout, stderr)
+        if check and returncode:
+            raise subprocess.CalledProcessError(returncode, command, stdout, stderr)
+        return done
+
+    return run
+
+
+def test_a_statement_psql_refuses_raises_with_what_psql_said(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`CalledProcessError` keeps the process's stderr in an attribute its message leaves out, so a
+    failed statement read "returned non-zero exit status 1" and nothing of why. The error raised
+    is still one: the callers that catch `CalledProcessError` and read `.stderr` keep working."""
+    monkeypatch.setattr(harness.subprocess, "run", runs(1, stderr=PSQL_REFUSAL))
+
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        harness.sql(stack(), "select * from no_such_table")
+
+    assert isinstance(raised.value, harness.PsqlError)
+    assert raised.value.returncode == 1
+    assert raised.value.stderr == PSQL_REFUSAL
+    assert PSQL_REFUSAL in str(raised.value)
+
+
+def test_a_statement_psql_accepts_returns_its_rows_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(harness.subprocess, "run", runs(0, stdout="42\n"))
+
+    assert harness.sql(stack(), "select 42") == "42"
+
+
+def test_the_read_only_option_and_the_timeout_are_still_passed_to_psql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[list[str], float]] = []
+
+    def run(command: list[str], *, timeout: float, **_: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((command, timeout))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+
+    harness.sql(stack(), "select 1", read_only=True, timeout=7)
+
+    [(command, timeout)] = seen
+    assert timeout == 7
+    assert "PGOPTIONS=-c default_transaction_read_only=on" in command
+
+
+def test_a_psql_that_outlasts_its_timeout_raises_the_timeout_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(command, 7)
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        harness.sql(stack(), "select pg_sleep(60)", timeout=7)
+
+
+def test_another_docker_command_that_fails_stays_a_plain_error_without_stderr_in_its_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the psql path says what the command printed: another command's stderr can carry what
+    was passed to it, and the repository's CI logs are public."""
+    monkeypatch.setattr(harness.subprocess, "run", runs(1, stderr="secret-looking output"))
+
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        harness.docker("exec", "somewhere", "true")
+
+    assert type(raised.value) is subprocess.CalledProcessError
+    assert "secret-looking output" not in str(raised.value)

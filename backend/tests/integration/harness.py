@@ -106,6 +106,17 @@ def docker(
     )
 
 
+class PsqlError(subprocess.CalledProcessError):
+    """A statement `psql` refused. A `CalledProcessError` keeps what the process printed in
+    `.stderr` and leaves it out of its message, so a failed statement read "returned non-zero exit
+    status 1" and nothing of why. This one is the same error, caught and read as before, whose
+    message says what psql said. Only `sql()` raises it: another command's stderr can carry what
+    was passed to it, and the repository's CI logs are public."""
+
+    def __str__(self) -> str:
+        return f"{super().__str__()}\npsql said: {(self.stderr or '').strip()}"
+
+
 def compose_version() -> tuple[int, ...]:
     short = docker("compose", "version", "--short").stdout.strip()
     return tuple(int(part) for part in re.findall(r"\d+", short)[:3])
@@ -1415,12 +1426,15 @@ def sql(stack: Stack, statement: str, *, read_only: bool = False, timeout: float
     a test outside the stack sees them, with no application in between. With `read_only` the
     database itself refuses a statement that would write."""
     session = ["--env", "PGOPTIONS=-c default_transaction_read_only=on"] if read_only else []
-    return docker(
+    done = docker(
         "exec", *session, f"{stack.project}-db-1",
         "psql", "--username", "gameframework", "--dbname", "gameframework",
         "--no-align", "--tuples-only", "--command", statement,
-        timeout=timeout,
-    ).stdout.strip()  # fmt: skip
+        check=False, timeout=timeout,
+    )  # fmt: skip
+    if done.returncode:
+        raise PsqlError(done.returncode, done.args, done.stdout, done.stderr)
+    return done.stdout.strip()
 
 
 SNAPSHOT = """

@@ -35,6 +35,7 @@ from gameframework.db.models.runs import EventParticipation, RunStatus
 from gameframework.services.otp import issue_otp
 from gameframework.services.passwords import hash_password
 
+from ..api.problem_schema import assert_is_a_problem
 from ..conftest import make_event_run, make_participation, make_user
 
 ADMIN_PASSWORD = "Admin-Passw0rd!"
@@ -543,3 +544,63 @@ def test_duplicate_participation_detection_is_case_insensitive(
 
     assert response.status_code == 409
     assert response.json()["code"] == "duplicate_participation"
+
+
+def test_a_multipart_import_with_no_file_part_is_422_csv_file_required(
+    client: TestClient, db_session: Session
+) -> None:
+    """api-surface.md §1 names `csv_file_required` for "no `file` part, or one that is not a file".
+    A multipart body whose only part is named `other` has no `file` at all: the route read it with
+    `form["file"]` and answered the `500` of a `KeyError` (M4 Task 6, PLAN-010)."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/users/import",
+        files={"other": ("roster.csv", "username\r\nalice\r\n")},
+    )
+
+    assert_is_a_problem(response, status=422, code="csv_file_required")
+    assert db_session.execute(select(User).where(User.username == "alice")).first() is None
+
+
+@pytest.mark.parametrize(
+    ("body", "location"), [(b"{", "body.1"), (b"", "body.0")], ids=["unclosed-object", "empty"]
+)
+def test_a_json_import_body_that_cannot_be_parsed_is_422_request_invalid(
+    client: TestClient, db_session: Session, body: bytes, location: str
+) -> None:
+    """The JSON half of the import reads its body itself, so the framework's own refusal never
+    sees it: `request.json()` raised and the route answered `500`. §1: a JSON body that cannot be
+    parsed is `422 request_invalid`, its entry at the location the parser stopped (M4 Task 6,
+    PLAN-019) — the same location a typed route reports for the same body."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/users/import",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    problem = assert_is_a_problem(response, status=422, code="request_invalid")
+    assert [entry["field"] for entry in problem["fields"]] == [location]
+    assert problem["fields"][0]["message"]
+    assert db_session.execute(select(User).where(User.role == Role.player)).first() is None
+
+
+def test_a_multipart_import_whose_file_part_is_text_is_422_csv_file_required(
+    client: TestClient, db_session: Session
+) -> None:
+    """The other half of the same code: a part named `file` that is a form field, not an upload."""
+    _login_as_admin(client, db_session)
+    run = make_event_run(db_session, status=RunStatus.created)
+
+    response = client.post(
+        f"/api/v1/runs/{run.id}/users/import",
+        data={"file": "username\r\nalice\r\n"},
+        files={"unrelated": ("x.txt", "x")},
+    )
+
+    assert_is_a_problem(response, status=422, code="csv_file_required")
+    assert db_session.execute(select(User).where(User.username == "alice")).first() is None

@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, WithJsonSchema
 from sqlalchemy.orm import Session as DbSession
 
 from gameframework.api.deps import current_session, get_orchestrator, require_role
-from gameframework.api.errors import ProblemError, not_found
+from gameframework.api.errors import FieldError, ProblemError, not_found
 from gameframework.config import Settings, get_settings
 from gameframework.db.models.authoring import EventDefinition
 from gameframework.db.models.identity import Role
@@ -260,8 +260,15 @@ def patch_run_route(
     with the rest of this whitelist."""
     run = _get_run(db, run_id)
     if body.model_extra:
+        # The Problem's own `fields`, one `{field, message}` per refused name (api-surface.md §2.6),
+        # and no extension member of that name: `fields` is reserved.
         raise ProblemError(
-            422, "field_not_writable", extensions={"fields": sorted(body.model_extra)}
+            422,
+            "field_not_writable",
+            fields=[
+                FieldError(field=name, message="not a field a run's operational PATCH accepts")
+                for name in sorted(body.model_extra)
+            ],
         )
     fields = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
     if "grace_period_days" in fields:

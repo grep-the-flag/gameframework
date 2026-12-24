@@ -1,20 +1,28 @@
 """RFC 9457 Problem Details and the small set of §1 conventions built on top
 of it (api-surface.md §1): the denial split (`forbidden`/`not_found`), the
 single 429 + Retry-After shape (`too_many_requests`), and the
-`Idempotency-Key` dependency — validated and echoed, format and length only,
-because replay safety comes from each route's own natural business key
-rather than a replay store.
+`Idempotency-Key` dependency — validated, format and length only, and never
+echoed by a route: replay safety comes from each route's own natural business
+key rather than a replay store.
+
+The code vocabulary (`ProblemCode`), the `Problem` model the schema publishes
+and the one place a body is built (`_problem_response`) are here too: a body
+whose code is not in the vocabulary, or whose extension names a reserved
+member, is refused there (M4 Task 6, Q8).
 """
 
 import logging
 import re
 from collections.abc import Mapping, Sequence
+from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, NoReturn, TypedDict
+from typing import Annotated, Any, NoReturn, TypedDict
 
 from fastapi import Header
 from fastapi.exception_handlers import http_exception_handler as default_http_exception_handler
 from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -35,17 +43,152 @@ _logger = logging.getLogger(__name__)
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._~-]{1,255}$")
 
-# RFC 9457 fixes the meaning of these five members; an extension carrying
-# one of their names would silently replace it when merged into the body
-# (api-surface.md §1) — `status: "paused"` where a client expects the
-# integer `409` is worse than no extension at all. Guarded once, here,
-# rather than left to the discipline of each route that adds a member.
-_RESERVED_PROBLEM_MEMBERS = frozenset({"type", "title", "status", "detail", "instance"})
+# RFC 9457 fixes the meaning of the first five, and api-surface.md §1 fixes the other three beside
+# them. An extension carrying one of their names would silently replace it when merged into the
+# body — `status: "paused"` where a client expects the integer `409` is worse than no extension at
+# all. Guarded once, here, rather than left to the discipline of each route that adds a member.
+_RESERVED_PROBLEM_MEMBERS = frozenset(
+    {"type", "title", "status", "detail", "instance", "code", "request_id", "fields"}
+)
+
+
+# The vocabulary: every `code` an answer can carry (api-surface.md §1, "Errors", and the sections
+# that name each). The schema enumerates it, the client's types are generated from that
+# enumeration, and a body whose code is not a member is refused where the body is built. A route
+# passes its code as a string; a member is added here, in the document and in
+# `tests/api/test_problem_vocabulary.py`'s ruled inventory in one change, never renamed without a
+# ruling (M4 Q8). The docstrings below are what the published schema says of each model, so they
+# say what a client needs and no more.
+class ProblemCode(StrEnum):
+    """Every `code` an answer can carry."""
+
+    account_deactivated = "account_deactivated"
+    activation_required = "activation_required"
+    archive_entry_unsafe = "archive_entry_unsafe"
+    archive_too_large = "archive_too_large"
+    callback_token_invalid = "callback_token_invalid"
+    captain_not_a_member = "captain_not_a_member"
+    challenge_not_active = "challenge_not_active"
+    challenge_not_offered = "challenge_not_offered"
+    content_type_unexpected = "content_type_unexpected"
+    csrf_token_invalid = "csrf_token_invalid"
+    csv_file_required = "csv_file_required"
+    definition_archived = "definition_archived"
+    definition_invalid = "definition_invalid"
+    definition_not_published = "definition_not_published"
+    download_too_large = "download_too_large"
+    duplicate_participation = "duplicate_participation"
+    event_yaml_invalid = "event_yaml_invalid"
+    event_yaml_not_found = "event_yaml_not_found"
+    event_yaml_required = "event_yaml_required"
+    field_not_writable = "field_not_writable"
+    flag_incorrect = "flag_incorrect"
+    forward_auth_denied = "forward_auth_denied"
+    idempotency_key_invalid = "idempotency_key_invalid"
+    internal_error = "internal_error"
+    invalid_credentials = "invalid_credentials"
+    invalid_status_transition = "invalid_status_transition"
+    job_key_live = "job_key_live"
+    job_not_dead = "job_not_dead"
+    method_not_allowed = "method_not_allowed"
+    object_not_found = "object_not_found"
+    otp_invalid = "otp_invalid"
+    participation_held = "participation_held"
+    participation_not_found = "participation_not_found"
+    placeholder_unresolved = "placeholder_unresolved"
+    preflight_not_current = "preflight_not_current"
+    previous_run_not_removed = "previous_run_not_removed"
+    provision_not_failed = "provision_not_failed"
+    rate_limited = "rate_limited"
+    redirect_host_changed = "redirect_host_changed"
+    redirect_limit_exceeded = "redirect_limit_exceeded"
+    request_invalid = "request_invalid"
+    revision_mismatch = "revision_mismatch"
+    role_denied = "role_denied"
+    roster_frozen = "roster_frozen"
+    route_not_found = "route_not_found"
+    run_active = "run_active"
+    run_destroyed = "run_destroyed"
+    run_not_running = "run_not_running"
+    run_not_started = "run_not_started"
+    run_paused = "run_paused"
+    run_references_definition = "run_references_definition"
+    self_role_change_denied = "self_role_change_denied"
+    session_cookie_ambiguous = "session_cookie_ambiguous"
+    session_invalid = "session_invalid"
+    session_required = "session_required"
+    session_restricted = "session_restricted"
+    solve_mode_mismatch = "solve_mode_mismatch"
+    source_blocked = "source_blocked"
+    source_not_https = "source_not_https"
+    source_unreachable = "source_unreachable"
+    staff_account = "staff_account"
+    structural_change_rejected = "structural_change_rejected"
+    team_occupied = "team_occupied"
+
+
+PROBLEM_CODES: frozenset[str] = frozenset(code.value for code in ProblemCode)
 
 
 class FieldError(TypedDict):
     field: str
     message: str
+
+
+class ProblemField(BaseModel):
+    """One entry of a Problem's `fields`: a location and what is wrong with it."""
+
+    field: str
+    message: str
+
+
+def _absent_not_null(schema: dict[str, Any]) -> None:
+    """An optional member is absent when the answer has none; the schema must not say its default is
+    `null`, which its type does not admit."""
+    schema.pop("default", None)
+
+
+# A model for the schema alone: bodies are built by `_problem_response`, which this does not
+# replace, and an answer is held against this model by `tests/api/test_openapi_contract.py` and
+# `tests/api/test_problem_vocabulary.py`. `detail` and `fields` are absent when the answer has
+# none, never `null`, hence `SkipJsonSchema` on their `None`. An extension member is allowed
+# (`extra="allow"`), named for what it carries and never one of the eight reserved members.
+class Problem(BaseModel):
+    """An error answer: RFC 9457 Problem Details with a stable, machine-readable `code`."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: str
+    title: str
+    status: int
+    code: ProblemCode
+    request_id: str
+    detail: str | SkipJsonSchema[None] = Field(default=None, json_schema_extra=_absent_not_null)
+    fields: list[ProblemField] | SkipJsonSchema[None] = Field(
+        default=None, json_schema_extra=_absent_not_null
+    )
+
+
+# What every operation declares for a failure: `default`, because a failure's status is the
+# route's and the framework's to choose, and the body is always the one `Problem`. A model is not
+# named here: FastAPI would publish it under the route's own media type as well, and the contract
+# is `application/problem+json` alone.
+PROBLEM_RESPONSES: dict[int | str, dict[str, Any]] = {
+    "default": {
+        "description": "An error answer: RFC 9457 Problem Details with a stable `code`.",
+        "content": {PROBLEM_CONTENT_TYPE: {"schema": {"$ref": "#/components/schemas/Problem"}}},
+    }
+}
+
+
+def problem_schemas() -> dict[str, dict[str, Any]]:
+    """The components `PROBLEM_RESPONSES` refers to — `Problem`, `ProblemCode`, `ProblemField` —
+    for the schema to carry beside the models the routes name."""
+    schema = Problem.model_json_schema(
+        ref_template="#/components/schemas/{model}", mode="serialization"
+    )
+    definitions: dict[str, dict[str, Any]] = schema.pop("$defs", {})
+    return {"Problem": schema, **definitions}
 
 
 class ProblemError(Exception):
@@ -114,8 +257,18 @@ def _problem_response(
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
     """The one place a problem body is built (api-surface.md §1), whether a
-    route raised the error or the framework did.
+    route raised the error or the framework did — so the one place the contract is held: the code
+    is in the vocabulary, and no extension member carries a reserved name. Both refusals are
+    explicit raises and not `assert` statements, which `python -O` strips (Working Agreement:
+    enforce a contract by an unconditional check); each carries a message of its own, so a test can
+    tell which one refused.
     """
+    if code not in PROBLEM_CODES:
+        raise AssertionError(
+            f"Problem code {code!r} is not in the Problem code vocabulary (api-surface.md §1) — "
+            f"add it to ProblemCode, to the document and to the ruled inventory, or correct the "
+            f"raise site"
+        )
     body: dict[str, object] = {
         "type": "about:blank",
         "title": HTTPStatus(status).phrase,

@@ -3,9 +3,12 @@
 // One successful fetch of a token. A request keeps the acquisition it sent, not only the string:
 // two fetches within a second can return the same string, and a late refusal must tell the token
 // it was sent with from one fetched after it (M4 Task 12, PLAN-019).
-export type Acquisition = { readonly value: string };
+// It carries the user the token is bound to, null for a pre-session token (api-surface.md §2.2,
+// M4 Task 13), which the session owner compares before the send.
+export type Token = { readonly value: string; readonly userId: string | null };
+export type Acquisition = Token;
 
-export function createCsrf(fetchToken: () => Promise<string>) {
+export function createCsrf(fetchToken: () => Promise<Token>) {
   let held: Acquisition | null = null;
   let inFlight: Promise<Acquisition> | null = null;
   // Counts the resets: a fetch that began before one does not hold its token, since the session
@@ -18,8 +21,8 @@ export function createCsrf(fetchToken: () => Promise<string>) {
     if (held !== null) return Promise.resolve(held);
     if (inFlight !== null) return inFlight;
     const began = epoch;
-    const fetching = fetchToken().then((value) => {
-      const acquisition: Acquisition = { value };
+    const fetching = fetchToken().then(({ value, userId }) => {
+      const acquisition: Acquisition = { value, userId };
       if (epoch === began) held = acquisition;
       return acquisition;
     });

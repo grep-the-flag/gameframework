@@ -384,14 +384,27 @@
         "type": "object"
       },
       "CsrfResponse": {
+        "description": "`user_id` is the session's user the token is bound to, null for a pre-session token\n(api-surface.md \u00a72.2), so a page that shows one account never sends a mutation for another.",
         "properties": {
           "csrf_token": {
             "title": "Csrf Token",
             "type": "string"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
           }
         },
         "required": [
-          "csrf_token"
+          "csrf_token",
+          "user_id"
         ],
         "title": "CsrfResponse",
         "type": "object"

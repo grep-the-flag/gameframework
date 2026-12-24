@@ -15,7 +15,7 @@ describe("the module", () => {
 
   test("the two code unions: the server's, the client's own, disjoint, and together the code of a problem", () => {
     expectTypeOf<ProblemCode>().toEqualTypeOf<components["schemas"]["Problem"]["code"]>();
-    expectTypeOf<ClientCode>().toEqualTypeOf<"no_answer" | "not_a_problem" | "csrf_unavailable">();
+    expectTypeOf<ClientCode>().toEqualTypeOf<"no_answer" | "not_a_problem" | "csrf_unavailable" | "session_held">();
     expectTypeOf<Extract<ProblemCode, ClientCode>>().toEqualTypeOf<never>();
     expectTypeOf<ApiProblem["code"]>().toEqualTypeOf<ProblemCode | ClientCode>();
     // A real code is a member and an invented one is not: a union widened to `string` fails here.

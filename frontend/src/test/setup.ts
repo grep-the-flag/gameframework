@@ -12,11 +12,26 @@ const guard = createFetchGuard();
 // `fetch` it finds when it is loaded finds the guard, not the real one.
 vi.stubGlobal("fetch", guard.fetch);
 
+// jsdom has no `matchMedia`: the system setting is the light one unless a test says otherwise.
+function systemSetting() {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(prefers-color-scheme: light)",
+    media: query,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  }));
+}
+systemSetting();
+
 afterEach(() => {
+  // The mode of the page and what it remembered do not outlive the test.
+  document.documentElement.className = "";
+  localStorage.clear();
   // The guard is back whatever the test put in its place. What it recorded, a call made while the
   // test file was being loaded included, is checked now and cleared for the next test.
   vi.unstubAllGlobals();
   vi.stubGlobal("fetch", guard.fetch);
+  systemSetting();
   const calls = guard.calls.splice(0);
   expect(calls, "a test called the real fetch").toEqual([]);
 });

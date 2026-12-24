@@ -18,6 +18,9 @@ const RENAME = `PATCH ${API}/teams/t1`;
 
 const ok = answer.json({});
 const csrfRefused = answer.problem(403, "csrf_token_invalid");
+// Task 12's tests build their client with no session owner, whose default check admits every send,
+// so the user a token names decides nothing here; the session owner's tests bind it.
+const tokenFor = (token: string) => answer.csrf(token, "u-1");
 
 function harness(routes: Record<string, Answer[]>) {
   const fake = createFakeFetch(routes);
@@ -51,7 +54,7 @@ describe("the token of a mutating request", () => {
   });
 
   test("a POST fetches one token first and carries it", async () => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-a1")], [START]: [ok] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-a1")], [START]: [ok] });
     await request("POST", "/challenges/c1/start");
     expect(fake.requests.map((r) => `${r.method} ${r.url}`)).toEqual([CSRF, START]);
     expect(token(fake, START)).toBe("tok-a1");
@@ -60,7 +63,7 @@ describe("the token of a mutating request", () => {
 
   test("the token is held: a second POST fetches none", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-a1"), answer.csrf("tok-a2")],
+      [CSRF]: [tokenFor("tok-a1"), tokenFor("tok-a2")],
       [START]: [ok],
       [START_2]: [ok],
     });
@@ -76,7 +79,7 @@ describe("the token of a mutating request", () => {
     ["PATCH", RENAME, "/teams/t1"],
     ["DELETE", `DELETE ${API}/users/u1`, "/users/u1"],
   ] as const)("a %s carries the token", async (method, route, path) => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-b1")], [route]: [ok] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-b1")], [route]: [ok] });
     await request(method, path);
     expect(token(fake, route)).toBe("tok-b1");
   });
@@ -89,7 +92,7 @@ describe("the token of a mutating request", () => {
     "after a %s answered with success the token is dropped, not fetched anew, and the next POST fetches first",
     async (_name, route, path, body) => {
       const { fake, request } = harness({
-        [CSRF]: [answer.csrf("tok-c1"), answer.csrf("tok-c2")],
+        [CSRF]: [tokenFor("tok-c1"), tokenFor("tok-c2")],
         [route]: [ok],
         [START]: [ok],
       });
@@ -104,7 +107,7 @@ describe("the token of a mutating request", () => {
 
   test("a login after a logout runs on a fresh pre-session token", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-bound"), answer.csrf("tok-pre")],
+      [CSRF]: [tokenFor("tok-bound"), tokenFor("tok-pre")],
       [LOGOUT]: [ok],
       [LOGIN]: [ok],
     });
@@ -120,14 +123,20 @@ describe("the token of a mutating request", () => {
     ["unanswered", answer.reject()],
     ["unreadable", answer.text(200, "not json", "application/json")],
     ["without a token", answer.json({})],
-    ["with an empty token", answer.json({ csrf_token: "" })],
-    ["with a token that is no string", answer.json({ csrf_token: 7 })],
-    ["refused, with a token in the body", answer.json({ csrf_token: "tok-in-a-refusal" }, 403)],
-    ["with a whitespace-only token", answer.json({ csrf_token: "   " })],
-    ["with a token that holds a space", answer.json({ csrf_token: "tok a" })],
-    ["with a token that holds a newline", answer.json({ csrf_token: "tok\nX-Evil: 1" })],
-    ["with a token that holds a NUL", answer.json({ csrf_token: "tok\u0000a" })],
-    ["with a token that holds a non-ASCII character", answer.json({ csrf_token: "tök" })],
+    // Each malformed token beside a valid `user_id`, so the row binds the token's own validation.
+    ["with an empty token", answer.json({ csrf_token: "", user_id: "u-1" })],
+    ["with a token that is no string", answer.json({ csrf_token: 7, user_id: "u-1" })],
+    ["refused, with a token in the body", answer.json({ csrf_token: "tok-in-a-refusal", user_id: "u-1" }, 403)],
+    ["with a whitespace-only token", answer.json({ csrf_token: "   ", user_id: "u-1" })],
+    ["with a token that holds a space", answer.json({ csrf_token: "tok a", user_id: "u-1" })],
+    ["with a token that holds a newline", answer.json({ csrf_token: "tok\nX-Evil: 1", user_id: "u-1" })],
+    ["with a token that holds a NUL", answer.json({ csrf_token: "tok\u0000a", user_id: "u-1" })],
+    ["with a token that holds a non-ASCII character", answer.json({ csrf_token: "tök", user_id: "u-1" })],
+    // A good token whose `user_id` is no user id and no null (PLAN-T13-020).
+    ["without a user_id", answer.json({ csrf_token: "tok-ok" })],
+    ["with a numeric user_id", answer.json({ csrf_token: "tok-ok", user_id: 7 })],
+    ["with an object for user_id", answer.json({ csrf_token: "tok-ok", user_id: { id: "u-1" } })],
+    ["with a boolean user_id", answer.json({ csrf_token: "tok-ok", user_id: true })],
   ])("a token fetch %s fails the request before any request to its path", async (_name, tokenAnswer) => {
     const { fake, request } = harness({ [CSRF]: [tokenAnswer], [START]: [ok] });
     const problem = await rejection(request("POST", "/challenges/c1/start"));
@@ -150,7 +159,7 @@ describe("the token of a mutating request", () => {
 
   test("a token that cannot be a header value is held by nothing: the next request fetches again and carries the good one", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok z"), answer.csrf("tok-z2")],
+      [CSRF]: [tokenFor("tok z"), tokenFor("tok-z2")],
       [START]: [ok],
     });
     expect((await rejection(request("POST", "/challenges/c1/start"))).code).toBe("csrf_unavailable");
@@ -161,7 +170,7 @@ describe("the token of a mutating request", () => {
 
   test("the person is free to try again: the next request fetches a token again", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.reject(), answer.csrf("tok-d2")],
+      [CSRF]: [answer.reject(), tokenFor("tok-d2")],
       [START]: [ok],
     });
     await rejection(request("POST", "/challenges/c1/start"));
@@ -177,7 +186,7 @@ describe("the token of a mutating request", () => {
     const second = request("POST", "/challenges/c2/start");
     await settle();
     expect(sent(fake, CSRF)).toHaveLength(1);
-    held.resolve(answer.csrf("tok-e1")() as Response);
+    held.resolve(tokenFor("tok-e1")() as Response);
     await Promise.all([first, second]);
     expect(token(fake, START)).toBe("tok-e1");
     expect(token(fake, START_2)).toBe("tok-e1");
@@ -196,7 +205,7 @@ describe("a mutation refused csrf_token_invalid", () => {
     "%s is sent once, rejects as it came, and nothing follows",
     async (_name, method, route, path) => {
       const { fake, request } = harness({
-        [CSRF]: [answer.csrf("tok-f1"), answer.csrf("tok-f2")],
+        [CSRF]: [tokenFor("tok-f1"), tokenFor("tok-f2")],
         [route]: [csrfRefused, ok],
       });
       const problem = await rejection(request(method, path, { body: { x: 1 } }));
@@ -217,7 +226,7 @@ describe("a mutation refused csrf_token_invalid", () => {
 
   test("tab A's mutation, refused after another account signed in in tab B, leaves once and no session is read", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-of-account-a"), answer.csrf("tok-of-account-b")],
+      [CSRF]: [tokenFor("tok-of-account-a"), tokenFor("tok-of-account-b")],
       [START]: [csrfRefused, ok],
       [SESSION]: [answer.json({ user_id: "account-b" })],
     });
@@ -239,7 +248,7 @@ describe("a mutation refused csrf_token_invalid", () => {
     ]) {
       const late = answer.deferred();
       const { fake, request } = harness({
-        [CSRF]: [answer.csrf(first), answer.csrf(second)],
+        [CSRF]: [tokenFor(first), tokenFor(second)],
         [START]: [late.answer],
         [START_2]: [csrfRefused],
         [START_3]: [ok],
@@ -263,7 +272,7 @@ describe("a mutation refused csrf_token_invalid", () => {
 
   test("a refusal of the current token clears it", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-h1"), answer.csrf("tok-h2")],
+      [CSRF]: [tokenFor("tok-h1"), tokenFor("tok-h2")],
       [START]: [csrfRefused],
       [START_2]: [ok],
     });
@@ -280,7 +289,7 @@ describe("a mutation refused csrf_token_invalid", () => {
     ["the code under another status", answer.problem(409, "csrf_token_invalid"), "csrf_token_invalid"],
   ])("%s is never taken as the refusal the login retries", async (_name, refusal, code) => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-i1"), answer.csrf("tok-i2")],
+      [CSRF]: [tokenFor("tok-i1"), tokenFor("tok-i2")],
       [LOGIN]: [refusal, ok],
     });
     const problem = await rejection(request("POST", "/auth/login", { body: { username: "u", password: "p" } }));
@@ -296,7 +305,7 @@ describe("the login's one retry", () => {
 
   test("refused csrf_token_invalid once, it is sent again once, on a fresh token, unchanged", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-j1"), answer.csrf("tok-j2")],
+      [CSRF]: [tokenFor("tok-j1"), tokenFor("tok-j2")],
       [LOGIN]: [csrfRefused, ok],
     });
     await expect(request("POST", "/auth/login", { body })).resolves.toEqual({});
@@ -313,7 +322,7 @@ describe("the login's one retry", () => {
     const held = answer.deferred();
     const mutable = { username: "ada", password: "first" };
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-k1"), answer.csrf("tok-k2")],
+      [CSRF]: [tokenFor("tok-k1"), tokenFor("tok-k2")],
       [LOGIN]: [held.answer, ok],
     });
     const login = request("POST", "/auth/login", { body: mutable });
@@ -328,7 +337,7 @@ describe("the login's one retry", () => {
 
   test("refused twice, it rejects after exactly two sends", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-l1"), answer.csrf("tok-l2"), answer.csrf("tok-l3")],
+      [CSRF]: [tokenFor("tok-l1"), tokenFor("tok-l2"), tokenFor("tok-l3")],
       [LOGIN]: [csrfRefused],
     });
     const problem = await rejection(request("POST", "/auth/login", { body }));
@@ -343,7 +352,7 @@ describe("the login's one retry", () => {
     ["source_blocked", answer.problem(429, "source_blocked", {}, { "retry-after": "30" })],
     ["run_not_started", answer.problem(409, "run_not_started", { scheduled_start: null })],
   ])("a login refused %s is not sent twice", async (code, refusal) => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-m1")], [LOGIN]: [refusal, ok] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-m1")], [LOGIN]: [refusal, ok] });
     const problem = await rejection(request("POST", "/auth/login", { body }));
     expect(problem.code).toBe(code);
     await settle();
@@ -352,7 +361,7 @@ describe("the login's one retry", () => {
 
   test("a token fetch that fails on the retry rejects with csrf_unavailable, the login sent once", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-n1"), answer.reject()],
+      [CSRF]: [tokenFor("tok-n1"), answer.reject()],
       [LOGIN]: [csrfRefused, ok],
     });
     const problem = await rejection(request("POST", "/auth/login", { body }));
@@ -362,7 +371,7 @@ describe("the login's one retry", () => {
 
   test("a key handed over is sent, the same on the retry", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-o1"), answer.csrf("tok-o2")],
+      [CSRF]: [tokenFor("tok-o1"), tokenFor("tok-o2")],
       [LOGIN]: [csrfRefused, ok],
     });
     await request("POST", "/auth/login", { body, idempotencyKey: "key-one" });
@@ -374,7 +383,7 @@ describe("the login's one retry", () => {
     const held = answer.deferred();
     const options = { body, idempotencyKey: "key-one" };
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-y1"), answer.csrf("tok-y2")],
+      [CSRF]: [tokenFor("tok-y1"), tokenFor("tok-y2")],
       [LOGIN]: [held.answer, ok],
     });
     const login = request("POST", "/auth/login", options);
@@ -394,7 +403,7 @@ describe("the login's one retry", () => {
     const pending = request("POST", "/challenges/c1/start", options);
     await settle();
     options.idempotencyKey = "key-two";
-    tokenHeld.resolve(answer.csrf("tok-y3")() as Response);
+    tokenHeld.resolve(tokenFor("tok-y3")() as Response);
     await pending;
     expect(sent(fake, START)[0].headers["idempotency-key"]).toBe("key-one");
   });
@@ -406,7 +415,7 @@ describe("what is never sent again", () => {
     ["a login", LOGIN, "/auth/login"],
     ["a password change", PASSWORD, "/auth/password"],
   ])("%s whose fetch rejected is sent once", async (_name, route, path) => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-p1")], [route]: [answer.reject(), ok] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-p1")], [route]: [answer.reject(), ok] });
     const problem = await rejection(request("POST", path, { body: { a: 1 } }));
     expect(problem.code).toBe("no_answer");
     expect(problem.status).toBe(0);
@@ -420,7 +429,7 @@ describe("what is never sent again", () => {
     ["object_not_found", answer.problem(404, "object_not_found")],
     ["internal_error", answer.problem(500, "internal_error")],
   ])("a mutation refused %s is sent once", async (code, refusal) => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-q1")], [START]: [refusal, ok] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-q1")], [START]: [refusal, ok] });
     const problem = await rejection(request("POST", "/challenges/c1/start"));
     expect(problem.code).toBe(code);
     await settle();
@@ -432,7 +441,7 @@ describe("what is never sent again", () => {
 describe("the Idempotency-Key", () => {
   test("a key handed over is sent as given; none is invented", async () => {
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-r1")],
+      [CSRF]: [tokenFor("tok-r1")],
       [START]: [ok],
       [START_2]: [ok],
     });
@@ -443,7 +452,7 @@ describe("the Idempotency-Key", () => {
   });
 
   test("two intents carry two keys", async () => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-s1")], [START]: [ok] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-s1")], [START]: [ok] });
     await request("POST", "/challenges/c1/start", { idempotencyKey: "intent-1" });
     await request("POST", "/challenges/c1/start", { idempotencyKey: "intent-2" });
     expect(sent(fake, START).map((r) => r.headers["idempotency-key"])).toEqual(["intent-1", "intent-2"]);
@@ -461,7 +470,7 @@ describe("a request waiting on a token fetch that a login has discarded", () => 
     const loginHeld = answer.deferred();
     const fetchHeld = answer.deferred();
     const { fake, request } = harness({
-      [CSRF]: [answer.csrf("tok-t0"), fetchHeld.answer, answer.csrf("tok-t3")],
+      [CSRF]: [tokenFor("tok-t0"), fetchHeld.answer, tokenFor("tok-t3")],
       [LOGIN]: [loginHeld.answer],
       [RENAME]: [csrfRefused],
       [START]: [answer.problem(status, code)],
@@ -479,7 +488,7 @@ describe("a request waiting on a token fetch that a login has discarded", () => 
     // The login is answered with success meanwhile: its result must not be held.
     loginHeld.resolve(ok() as Response);
     await login;
-    fetchHeld.resolve(answer.csrf("tok-t2")() as Response);
+    fetchHeld.resolve(tokenFor("tok-t2")() as Response);
     const problem = await rejection(waiting);
     expect(problem.code).toBe(code);
     expect(token(fake, START)).toBe("tok-t2");
@@ -512,7 +521,7 @@ describe("the answers", () => {
 
   test("a Problem with extension members reaches the caller whole, through the client", async () => {
     const { request } = harness({
-      [CSRF]: [answer.csrf("tok-u1")],
+      [CSRF]: [tokenFor("tok-u1")],
       [LOGIN]: [answer.problem(409, "run_not_started", { scheduled_start: "2026-12-24T10:00:00Z" })],
     });
     const problem = await rejection(request("POST", "/auth/login", { body: { username: "u", password: "p" } }));
@@ -522,7 +531,7 @@ describe("the answers", () => {
 
   test("Retry-After of a 429 reaches the caller, through the client", async () => {
     const { request } = harness({
-      [CSRF]: [answer.csrf("tok-u2")],
+      [CSRF]: [tokenFor("tok-u2")],
       [START]: [answer.problem(429, "rate_limited", {}, { "retry-after": "12" })],
     });
     const problem = await rejection(request("POST", "/challenges/c1/start"));
@@ -534,7 +543,7 @@ describe("the answers", () => {
     ["logout", "/auth/logout", undefined],
     ["password change", "/auth/password", { old_password: "p", new_password: "q" }],
   ] as const)("the empty object a %s answers decodes as a success", async (_name, path, body) => {
-    const { request } = harness({ [CSRF]: [answer.csrf("tok-v1")], [`POST ${API}${path}`]: [answer.json({})] });
+    const { request } = harness({ [CSRF]: [tokenFor("tok-v1")], [`POST ${API}${path}`]: [answer.json({})] });
     await expect(request("POST", path, { body })).resolves.toEqual({});
   });
 
@@ -546,7 +555,7 @@ describe("the answers", () => {
     "a %s answered with success and an unreadable body rejects not_a_problem, is not sent again, and still drops the token",
     async (_name, route, path, body) => {
       const { fake, request } = harness({
-        [CSRF]: [answer.csrf("tok-w1"), answer.csrf("tok-w2")],
+        [CSRF]: [tokenFor("tok-w1"), tokenFor("tok-w2")],
         [route]: [answer.text(200, "<html>", "text/html"), ok],
         [START]: [ok],
       });
@@ -621,7 +630,7 @@ describe("what the client never touches", () => {
   test("after a login, three mutations and a logout: only /api/v1/ URLs, no Authorization, and the token only in its header", async () => {
     const watch = watchEnvironment();
     const fake = createFakeFetch({
-      [CSRF]: [answer.csrf(SECRET_1), answer.csrf(SECRET_2)],
+      [CSRF]: [tokenFor(SECRET_1), tokenFor(SECRET_2)],
       [LOGIN]: [ok],
       [START]: [ok],
       [RENAME]: [ok],
@@ -723,7 +732,7 @@ describe("what the client never touches", () => {
     ["a path parameter on the login route", "/auth;x=1/login"],
     ["a semicolon ending a segment", "/auth/login;"],
   ])("a path with %s is refused before any fetch, the token fetch included", async (_name, path) => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-x1")] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-x1")] });
     await expect(request("POST", path)).rejects.toBeInstanceOf(TypeError);
     await expect(request("GET", path)).rejects.toBeInstanceOf(TypeError);
     expect(fake.requests).toEqual([]);
@@ -736,13 +745,22 @@ describe("what the client never touches", () => {
     ["a semicolon in the query alone", "GET", "/users?a=b;c", `GET ${API}/users?a=b;c`],
     ["a name with dots", "GET", "/a...b/x", `GET ${API}/a...b/x`],
   ] as const)("a path with %s is sent as it is", async (_name, method, path, route) => {
-    const { fake, request } = harness({ [CSRF]: [answer.csrf("tok-x2")], [route]: [ok] });
+    const { fake, request } = harness({ [CSRF]: [tokenFor("tok-x2")], [route]: [ok] });
     await request(method, path);
     expect(sent(fake, route)).toHaveLength(1);
   });
 
   test("the module exports exactly the documented values", () => {
-    expect(Object.keys(clientModule).sort()).toEqual(["createClient", "request"]);
+    expect(Object.keys(clientModule).sort()).toEqual(["attachSession", "createClient", "request"]);
+  });
+
+  test("the default client sends no mutation before a session owner is attached; a GET and the login it sends", async () => {
+    const fake = createFakeFetch({ [SESSION]: [answer.json({})], [CSRF]: [tokenFor("tok-d")], [LOGIN]: [ok], [START]: [ok] });
+    vi.stubGlobal("fetch", fake.fetch);
+    expect((await rejection(defaultRequest("POST", "/challenges/c1/start"))).code).toBe("session_held");
+    await defaultRequest("GET", "/auth/session");
+    await defaultRequest("POST", "/auth/login", { body: {} });
+    expect(fake.requests.map((r) => `${r.method} ${r.url}`)).toEqual([SESSION, CSRF, LOGIN]);
   });
 
   test("the default client calls the global fetch when it is asked, not when it is loaded", async () => {

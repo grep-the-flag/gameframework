@@ -8,8 +8,10 @@ export type ProblemField = components["schemas"]["ProblemField"];
 // The codes the client makes for itself, for what is no answer of the API's: the request got no
 // answer at all (`fetch` rejected), the answer is no Problem (the proxy's own `404` or `502`, or a
 // success whose body cannot be read), or the token a mutation needs could not be had, so the
-// mutation was not sent. None carries a request id, and none is a member of `ProblemCode`.
-export type ClientCode = "no_answer" | "not_a_problem" | "csrf_unavailable";
+// mutation was not sent; or the session owner held the mutation back, since the page no longer
+// shows the account it was called for or a code that names the session came after it (M4 Task
+// 13, PLAN-T13-002, 018). None carries a request id, and none is a member of `ProblemCode`.
+export type ClientCode = "no_answer" | "not_a_problem" | "csrf_unavailable" | "session_held";
 
 type Init = {
   status: number;

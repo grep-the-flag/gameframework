@@ -1,19 +1,29 @@
 import { describe, expect, test } from "vitest";
-import { createCsrf } from "./csrf";
+import { createCsrf, type Token } from "./csrf";
 
 // A token fetch the test controls: each call is counted and answered from `answers` in order, or
 // held until the test releases it.
 function tokens(...answers: Array<string | Error | "held">) {
   let calls = 0;
-  const releases: Array<(value: string) => void> = [];
-  const fetchToken = (): Promise<string> => {
+  const releases: Array<(token: Token) => void> = [];
+  const fetchToken = (): Promise<Token> => {
     const answer = answers[Math.min(calls, answers.length - 1)];
     calls += 1;
     if (answer === "held") return new Promise((done) => releases.push(done));
-    return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+    return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(bound(answer));
   };
-  return { fetchToken, calls: () => calls, release: (index: number, value: string) => releases[index](value) };
+  return { fetchToken, calls: () => calls, release: (index: number, value: string) => releases[index](bound(value)) };
 }
+
+// Each token names a user of its own, so an acquisition shows which fetch it came from either way.
+const bound = (value: string): Token => ({ value, userId: `user-of-${value}` });
+
+describe("the user a token is bound to (PLAN-T13-013)", () => {
+  test("the acquisition carries it, and null for a pre-session token", async () => {
+    expect(await createCsrf(() => Promise.resolve({ value: "p1", userId: null })).acquire()).toEqual({ value: "p1", userId: null });
+    expect(await createCsrf(tokens("a1").fetchToken).acquire()).toEqual({ value: "a1", userId: "user-of-a1" });
+  });
+});
 
 describe("the held token", () => {
   test("is fetched when first needed and held after", async () => {

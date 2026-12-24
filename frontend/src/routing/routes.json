@@ -1,0 +1,4 @@
+[
+  { "path": "/privacy", "audience": "public", "authored_text": true },
+  { "path": "/", "audience": "participant", "authored_text": true }
+]

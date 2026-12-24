@@ -134,7 +134,13 @@
             "$ref": "#/components/schemas/ParticipantChallengeOut"
           },
           {
-            "$ref": "#/components/schemas/ParticipantChallengeTextOut"
+            "$ref": "#/components/schemas/ParticipantServedChallengeOut"
+          },
+          {
+            "$ref": "#/components/schemas/ParticipantActiveChallengeOut"
+          },
+          {
+            "$ref": "#/components/schemas/ParticipantSolvedChallengeOut"
           }
         ],
         "description": "The one entry itself, under a name: the published contract takes no bare union.",
@@ -232,7 +238,13 @@
                   "$ref": "#/components/schemas/ParticipantChallengeOut"
                 },
                 {
-                  "$ref": "#/components/schemas/ParticipantChallengeTextOut"
+                  "$ref": "#/components/schemas/ParticipantServedChallengeOut"
+                },
+                {
+                  "$ref": "#/components/schemas/ParticipantActiveChallengeOut"
+                },
+                {
+                  "$ref": "#/components/schemas/ParticipantSolvedChallengeOut"
                 }
               ]
             },
@@ -1308,68 +1320,20 @@
         "title": "OperatingOut",
         "type": "object"
       },
-      "ParticipantChallengeOut": {
+      "ParticipantActiveChallengeOut": {
         "additionalProperties": false,
-        "description": "A challenge the team has not started: there is no `text` to serve or to null.",
         "properties": {
-          "hint_cap": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Hint Cap"
-          },
-          "hint_cost": {
-            "title": "Hint Cost",
-            "type": "integer"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "offered": {
-            "title": "Offered",
+          "accepts_flag": {
+            "title": "Accepts Flag",
             "type": "boolean"
           },
-          "order": {
-            "title": "Order",
-            "type": "integer"
-          },
-          "points": {
-            "title": "Points",
-            "type": "integer"
-          },
-          "state": {
-            "$ref": "#/components/schemas/TeamChallengeState"
-          },
-          "title": {
+          "game_title": {
             "additionalProperties": {
               "type": "string"
             },
-            "title": "Title",
+            "title": "Game Title",
             "type": "object"
-          }
-        },
-        "required": [
-          "id",
-          "order",
-          "title",
-          "points",
-          "hint_cost",
-          "hint_cap",
-          "state",
-          "offered"
-        ],
-        "title": "ParticipantChallengeOut",
-        "type": "object"
-      },
-      "ParticipantChallengeTextOut": {
-        "additionalProperties": false,
-        "properties": {
+          },
           "hint_cap": {
             "anyOf": [
               {
@@ -1401,8 +1365,17 @@
             "title": "Points",
             "type": "integer"
           },
+          "requires": {
+            "items": {
+              "$ref": "#/components/schemas/RequiredChallengeOut"
+            },
+            "title": "Requires",
+            "type": "array"
+          },
           "state": {
-            "$ref": "#/components/schemas/TeamChallengeState"
+            "const": "active",
+            "title": "State",
+            "type": "string"
           },
           "text": {
             "additionalProperties": {
@@ -1426,11 +1399,94 @@
           "points",
           "hint_cost",
           "hint_cap",
-          "state",
           "offered",
-          "text"
+          "game_title",
+          "requires",
+          "text",
+          "state",
+          "accepts_flag"
         ],
-        "title": "ParticipantChallengeTextOut",
+        "title": "ParticipantActiveChallengeOut",
+        "type": "object"
+      },
+      "ParticipantChallengeOut": {
+        "additionalProperties": false,
+        "description": "A challenge the team has not started: there is no `text` to serve or to null.",
+        "properties": {
+          "game_title": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Game Title",
+            "type": "object"
+          },
+          "hint_cap": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint Cap"
+          },
+          "hint_cost": {
+            "title": "Hint Cost",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "offered": {
+            "title": "Offered",
+            "type": "boolean"
+          },
+          "order": {
+            "title": "Order",
+            "type": "integer"
+          },
+          "points": {
+            "title": "Points",
+            "type": "integer"
+          },
+          "requires": {
+            "items": {
+              "$ref": "#/components/schemas/RequiredChallengeOut"
+            },
+            "title": "Requires",
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "locked",
+              "startable"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "title": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Title",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "order",
+          "title",
+          "points",
+          "hint_cost",
+          "hint_cap",
+          "offered",
+          "game_title",
+          "requires",
+          "state"
+        ],
+        "title": "ParticipantChallengeOut",
         "type": "object"
       },
       "ParticipantOut": {
@@ -1459,6 +1515,183 @@
           "reused"
         ],
         "title": "ParticipantOut",
+        "type": "object"
+      },
+      "ParticipantServedChallengeOut": {
+        "additionalProperties": false,
+        "properties": {
+          "game_title": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Game Title",
+            "type": "object"
+          },
+          "hint_cap": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint Cap"
+          },
+          "hint_cost": {
+            "title": "Hint Cost",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "offered": {
+            "title": "Offered",
+            "type": "boolean"
+          },
+          "order": {
+            "title": "Order",
+            "type": "integer"
+          },
+          "points": {
+            "title": "Points",
+            "type": "integer"
+          },
+          "requires": {
+            "items": {
+              "$ref": "#/components/schemas/RequiredChallengeOut"
+            },
+            "title": "Requires",
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "provisioning",
+              "provision_failed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "text": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Text",
+            "type": "object"
+          },
+          "title": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Title",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "order",
+          "title",
+          "points",
+          "hint_cost",
+          "hint_cap",
+          "offered",
+          "game_title",
+          "requires",
+          "text",
+          "state"
+        ],
+        "title": "ParticipantServedChallengeOut",
+        "type": "object"
+      },
+      "ParticipantSolvedChallengeOut": {
+        "additionalProperties": false,
+        "properties": {
+          "game_title": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Game Title",
+            "type": "object"
+          },
+          "hint_cap": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint Cap"
+          },
+          "hint_cost": {
+            "title": "Hint Cost",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "offered": {
+            "title": "Offered",
+            "type": "boolean"
+          },
+          "order": {
+            "title": "Order",
+            "type": "integer"
+          },
+          "points": {
+            "title": "Points",
+            "type": "integer"
+          },
+          "requires": {
+            "items": {
+              "$ref": "#/components/schemas/RequiredChallengeOut"
+            },
+            "title": "Requires",
+            "type": "array"
+          },
+          "solved_at": {
+            "format": "date-time",
+            "title": "Solved At",
+            "type": "string"
+          },
+          "state": {
+            "const": "solved",
+            "title": "State",
+            "type": "string"
+          },
+          "text": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Text",
+            "type": "object"
+          },
+          "title": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Title",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "order",
+          "title",
+          "points",
+          "hint_cost",
+          "hint_cap",
+          "offered",
+          "game_title",
+          "requires",
+          "text",
+          "state",
+          "solved_at"
+        ],
+        "title": "ParticipantSolvedChallengeOut",
         "type": "object"
       },
       "ParticipationMode": {
@@ -1977,6 +2210,29 @@
           "name"
         ],
         "title": "RenameTeamRequest",
+        "type": "object"
+      },
+      "RequiredChallengeOut": {
+        "additionalProperties": false,
+        "description": "One prerequisite as the team reads it: its order and its title, and nothing that names it.",
+        "properties": {
+          "order": {
+            "title": "Order",
+            "type": "integer"
+          },
+          "title": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Title",
+            "type": "object"
+          }
+        },
+        "required": [
+          "order",
+          "title"
+        ],
+        "title": "RequiredChallengeOut",
         "type": "object"
       },
       "ResourcesOut": {

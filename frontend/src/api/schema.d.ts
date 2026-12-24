@@ -1164,7 +1164,7 @@ export interface components {
          * ChallengeDetailResponse
          * @description The one entry itself, under a name: the published contract takes no bare union.
          */
-        ChallengeDetailResponse: components["schemas"]["StaffChallengeOut"] | components["schemas"]["ParticipantChallengeOut"] | components["schemas"]["ParticipantChallengeTextOut"];
+        ChallengeDetailResponse: components["schemas"]["StaffChallengeOut"] | components["schemas"]["ParticipantChallengeOut"] | components["schemas"]["ParticipantServedChallengeOut"] | components["schemas"]["ParticipantActiveChallengeOut"] | components["schemas"]["ParticipantSolvedChallengeOut"];
         /** ChallengeIn */
         ChallengeIn: {
             /**
@@ -1202,7 +1202,7 @@ export interface components {
         /** ChallengeListResponse */
         ChallengeListResponse: {
             /** Items */
-            items: (components["schemas"]["StaffChallengeOut"] | components["schemas"]["ParticipantChallengeOut"] | components["schemas"]["ParticipantChallengeTextOut"])[];
+            items: (components["schemas"]["StaffChallengeOut"] | components["schemas"]["ParticipantChallengeOut"] | components["schemas"]["ParticipantServedChallengeOut"] | components["schemas"]["ParticipantActiveChallengeOut"] | components["schemas"]["ParticipantSolvedChallengeOut"])[];
         };
         /** ContainerOut */
         ContainerOut: {
@@ -1585,11 +1585,14 @@ export interface components {
             /** Poll Interval Seconds */
             poll_interval_seconds: number;
         };
-        /**
-         * ParticipantChallengeOut
-         * @description A challenge the team has not started: there is no `text` to serve or to null.
-         */
-        ParticipantChallengeOut: {
+        /** ParticipantActiveChallengeOut */
+        ParticipantActiveChallengeOut: {
+            /** Accepts Flag */
+            accepts_flag: boolean;
+            /** Game Title */
+            game_title: {
+                [key: string]: string;
+            };
             /** Hint Cap */
             hint_cap: number | null;
             /** Hint Cost */
@@ -1602,14 +1605,31 @@ export interface components {
             order: number;
             /** Points */
             points: number;
-            state: components["schemas"]["TeamChallengeState"];
+            /** Requires */
+            requires: components["schemas"]["RequiredChallengeOut"][];
+            /**
+             * State
+             * @constant
+             */
+            state: "active";
+            /** Text */
+            text: {
+                [key: string]: string;
+            };
             /** Title */
             title: {
                 [key: string]: string;
             };
         };
-        /** ParticipantChallengeTextOut */
-        ParticipantChallengeTextOut: {
+        /**
+         * ParticipantChallengeOut
+         * @description A challenge the team has not started: there is no `text` to serve or to null.
+         */
+        ParticipantChallengeOut: {
+            /** Game Title */
+            game_title: {
+                [key: string]: string;
+            };
             /** Hint Cap */
             hint_cap: number | null;
             /** Hint Cost */
@@ -1622,11 +1642,13 @@ export interface components {
             order: number;
             /** Points */
             points: number;
-            state: components["schemas"]["TeamChallengeState"];
-            /** Text */
-            text: {
-                [key: string]: string;
-            };
+            /** Requires */
+            requires: components["schemas"]["RequiredChallengeOut"][];
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "locked" | "startable";
             /** Title */
             title: {
                 [key: string]: string;
@@ -1642,6 +1664,79 @@ export interface components {
             user_id: string;
             /** Username */
             username: string;
+        };
+        /** ParticipantServedChallengeOut */
+        ParticipantServedChallengeOut: {
+            /** Game Title */
+            game_title: {
+                [key: string]: string;
+            };
+            /** Hint Cap */
+            hint_cap: number | null;
+            /** Hint Cost */
+            hint_cost: number;
+            /** Id */
+            id: string;
+            /** Offered */
+            offered: boolean;
+            /** Order */
+            order: number;
+            /** Points */
+            points: number;
+            /** Requires */
+            requires: components["schemas"]["RequiredChallengeOut"][];
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "provisioning" | "provision_failed";
+            /** Text */
+            text: {
+                [key: string]: string;
+            };
+            /** Title */
+            title: {
+                [key: string]: string;
+            };
+        };
+        /** ParticipantSolvedChallengeOut */
+        ParticipantSolvedChallengeOut: {
+            /** Game Title */
+            game_title: {
+                [key: string]: string;
+            };
+            /** Hint Cap */
+            hint_cap: number | null;
+            /** Hint Cost */
+            hint_cost: number;
+            /** Id */
+            id: string;
+            /** Offered */
+            offered: boolean;
+            /** Order */
+            order: number;
+            /** Points */
+            points: number;
+            /** Requires */
+            requires: components["schemas"]["RequiredChallengeOut"][];
+            /**
+             * Solved At
+             * Format: date-time
+             */
+            solved_at: string;
+            /**
+             * State
+             * @constant
+             */
+            state: "solved";
+            /** Text */
+            text: {
+                [key: string]: string;
+            };
+            /** Title */
+            title: {
+                [key: string]: string;
+            };
         };
         /**
          * ParticipationMode
@@ -1801,6 +1896,18 @@ export interface components {
         RenameTeamRequest: {
             /** Name */
             name: string;
+        };
+        /**
+         * RequiredChallengeOut
+         * @description One prerequisite as the team reads it: its order and its title, and nothing that names it.
+         */
+        RequiredChallengeOut: {
+            /** Order */
+            order: number;
+            /** Title */
+            title: {
+                [key: string]: string;
+            };
         };
         /** ResourcesOut */
         ResourcesOut: {

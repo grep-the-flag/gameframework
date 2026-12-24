@@ -13,24 +13,37 @@ Each team is read through its own session (`_login` clears the jar), and the two
 asserted separately — the layer is shared, the routes are not.
 """
 
+import json
+import logging
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
 from sqlalchemy.orm import Session
 
-from gameframework.db.models.authoring import Challenge, EventDefinition, UnlockMode
+from gameframework.db.models.authoring import (
+    Challenge,
+    DependencySource,
+    EventDefinition,
+    UnlockMode,
+)
 from gameframework.db.models.identity import Role, User
+from gameframework.db.models.infrastructure import InstalledArtifact
 from gameframework.db.models.play import TeamChallenge, TeamChallengeState
 from gameframework.db.models.runs import EventRun, RunStatus, Team
-from gameframework.main import create_app
+from gameframework.db.models.runtime import MinigameInstance, SolveMode
+from gameframework.main import app, create_app
 from gameframework.services import challenges as challenge_service
+from gameframework.services import definitions
 from gameframework.services.definitions import pinned_manifest
 from gameframework.services.passwords import hash_password
 
+from ..api.problem_schema import assert_is_a_problem
 from ..conftest import (
     make_challenge,
     make_challenge_dependency,
@@ -51,7 +64,28 @@ ROUTES = pytest.mark.parametrize("route", ["list", "detail"])
 STAFF_PASSWORD = "Staff-Passw0rd!"
 
 _S = TeamChallengeState
-_PARTICIPANT_KEYS = {"id", "order", "title", "points", "hint_cost", "hint_cap", "state", "offered"}
+_PARTICIPANT_KEYS = {
+    "id",
+    "order",
+    "title",
+    "points",
+    "hint_cost",
+    "hint_cap",
+    "state",
+    "offered",
+    "game_title",
+    "requires",
+}
+# The keys of an entry, by the row's state alone (api-surface.md §2.7): `text` where the table
+# serves it, `accepts_flag` while `active`, `solved_at` once `solved`.
+_STATE_KEYS = {
+    _S.locked: _PARTICIPANT_KEYS,
+    _S.startable: _PARTICIPANT_KEYS,
+    _S.provisioning: _PARTICIPANT_KEYS | {"text"},
+    _S.provision_failed: _PARTICIPANT_KEYS | {"text"},
+    _S.active: _PARTICIPANT_KEYS | {"text", "accepts_flag"},
+    _S.solved: _PARTICIPANT_KEYS | {"text", "solved_at"},
+}
 _STAFF_KEYS = {"id", "slug", "order", "title", "text", "points", "hint_cost", "hint_cap"}
 
 
@@ -206,6 +240,7 @@ def test_title_and_text_follow_the_rows_state(
     definition, run = _world(db_session)
     team, player = _team(db_session, run)
     challenge = _challenge(db_session, definition, 4)
+    make_minigame_instance(db_session, run, minigame_id=challenge.minigame_id)
     _row(db_session, team, challenge, state)
     _login(client, player)
 
@@ -218,7 +253,7 @@ def test_title_and_text_follow_the_rows_state(
         assert entry["text"] == challenge.text
     else:
         assert "text" not in entry
-    assert set(entry) == _PARTICIPANT_KEYS | ({"text"} if text_served else set())
+    assert set(entry) == _STATE_KEYS[state]
     assert isinstance(entry["offered"], bool)
 
 
@@ -309,7 +344,6 @@ _FORBIDDEN_KINDS = [
     "minigame_id_solved",
     "minigame_id_active",
     "minigame_id_unstarted",
-    "minigame_name_solved",
     "minigame_name_active",
     "minigame_name_unstarted",
     "minigame_version_solved",
@@ -344,6 +378,21 @@ def test_a_participant_never_reads(
 
 
 @ROUTES
+def test_the_solved_games_name_is_in_its_own_entry_and_in_no_other(
+    client: TestClient, leak_world: dict[str, Any], route: str
+) -> None:
+    """Replaces the blanket prohibition of the solved name (M4 Task 7): the name is the solved
+    entry's own `game_title`, and nowhere in the serialized content of an unsolved sibling."""
+    _login(client, leak_world["player"])
+    solved, active, unstarted = leak_world["challenges"]
+    name = leak_world["forbidden"]["minigame_name_solved"]
+
+    assert _read(client, route, solved)["game_title"] == {"en": name}
+    for sibling in (active, unstarted):
+        assert name not in json.dumps(_read(client, route, sibling))
+
+
+@ROUTES
 def test_a_participants_entries_carry_exactly_the_ruled_keys(
     client: TestClient, leak_world: dict[str, Any], route: str
 ) -> None:
@@ -351,9 +400,9 @@ def test_a_participants_entries_carry_exactly_the_ruled_keys(
     _login(client, leak_world["player"])
     solved, active, unstarted = leak_world["challenges"]
 
-    assert set(_read(client, route, solved)) == _PARTICIPANT_KEYS | {"text"}
-    assert set(_read(client, route, active)) == _PARTICIPANT_KEYS | {"text"}
-    assert set(_read(client, route, unstarted)) == _PARTICIPANT_KEYS
+    assert set(_read(client, route, solved)) == _STATE_KEYS[_S.solved]
+    assert set(_read(client, route, active)) == _STATE_KEYS[_S.active]
+    assert set(_read(client, route, unstarted)) == _STATE_KEYS[_S.startable]
 
 
 @ROUTES
@@ -528,6 +577,7 @@ def test_two_teams_over_the_same_challenges_each_read_only_their_own_states(
     first, second = _challenge(db_session, definition, 1), _challenge(db_session, definition, 2)
     team_a, player_a = _team(db_session, run)
     team_b, player_b = _team(db_session, run)
+    _instance(db_session, run, second)
     _row(db_session, team_a, first, _S.solved)
     _row(db_session, team_a, second, _S.active)
     _row(db_session, team_b, first, _S.locked)
@@ -556,6 +606,7 @@ def test_title_text_state_and_offer_are_each_the_callers_own_never_a_mix_of_rows
     gate = _challenge(db_session, definition, 1)
     target = _challenge(db_session, definition, 2)
     make_challenge_dependency(db_session, target, gate)
+    _instance(db_session, run, target)
     cases = [
         # gate state, target state, authored title, text served, offered
         (_S.solved, _S.solved, True, True, False),
@@ -615,6 +666,7 @@ def test_a_captain_and_a_teammate_read_the_same_view(
     team = make_team(db_session, run=run, captain=captain)
     make_participation(db_session, user=captain, run=run, team_id=team.id)
     teammate = _member(db_session, run, team)
+    _instance(db_session, run, challenge)
     _row(db_session, team, challenge, _S.active)
 
     _login(client, captain)
@@ -681,6 +733,7 @@ def test_guided_mode_with_nothing_eligible_offers_nothing(
     running, behind = _challenge(db_session, definition, 1), _challenge(db_session, definition, 2)
     make_challenge_dependency(db_session, behind, running)
     team, player = _team(db_session, run)
+    _instance(db_session, run, running)
     _row(db_session, team, running, _S.active)
     _row(db_session, team, behind, _S.locked)
     _login(client, player)
@@ -704,6 +757,7 @@ def test_offered_ignores_the_runs_status_and_the_teams_occupancy(
     definition, run = _world(db_session, status=status)
     held, free = _challenge(db_session, definition, 1), _challenge(db_session, definition, 2)
     team, player = _team(db_session, run)
+    _instance(db_session, run, held)
     _row(db_session, team, held, occupying)
     _row(db_session, team, free, _S.startable)
     _login(client, player)
@@ -806,6 +860,7 @@ def test_a_finished_run_reveals_nothing_more(
     definition, run = _world(db_session, status=RunStatus.finished)
     team, player = _team(db_session, run)
     unsolved, started = _challenge(db_session, definition, 1), _challenge(db_session, definition, 2)
+    _instance(db_session, run, started)
     _row(db_session, team, unsolved, _S.startable)
     _row(db_session, team, started, _S.active)
     _login(client, player)
@@ -880,13 +935,22 @@ def test_staff_list_is_every_challenge_of_the_runs_definition_in_order(
 def test_the_published_participant_models_never_declare_a_nullable_text() -> None:
     spec = create_app().openapi()
     schemas = spec["components"]["schemas"]
-    hidden, shown = schemas["ParticipantChallengeOut"], schemas["ParticipantChallengeTextOut"]
+    hidden = schemas["ParticipantChallengeOut"]
+    shown = [
+        schemas[name]
+        for name in (
+            "ParticipantServedChallengeOut",
+            "ParticipantActiveChallengeOut",
+            "ParticipantSolvedChallengeOut",
+        )
+    ]
     staff = schemas["StaffChallengeOut"]
 
     assert "text" not in hidden["properties"]
-    assert "text" in shown["required"]
-    assert "null" not in str(shown["properties"]["text"])
-    for component in (hidden, shown):
+    for component in shown:
+        assert "text" in component["required"]
+        assert "null" not in str(component["properties"]["text"])
+    for component in (hidden, *shown):
         assert {"state", "offered", "hint_cap"} <= set(component["required"])
         assert component["properties"]["offered"]["type"] == "boolean"
         assert {"type": "null"} in component["properties"]["hint_cap"]["anyOf"]
@@ -910,3 +974,1094 @@ def test_both_read_routes_publish_a_named_success_body() -> None:
         "challenges": "ChallengeListResponse",
         "{challenge_id}": "ChallengeDetailResponse",
     }
+
+
+# === M4 Task 7: what the player page shows ======================================================
+#
+# `game_title`, `requires`, `solved_at` and `accepts_flag` (api-surface.md §2.7, "Four fields the
+# player page shows"). Each is read through the caller's team row, so each test arranges rival teams
+# or rival sources whose values differ, and every absence is searched in the whole body.
+
+_VISIBILITY_LOGGER = "gameframework.services.visibility"
+# The manifest's name has keys of its own (`fr`), not the title's (`en`, `de`): a placeholder that
+# took the name's keys, or a name that took the title's, shows in the map.
+_NAME = {"en": "NAME-en-5c1d", "de": "NAME-de-5c1d", "fr": "NAME-fr-5c1d"}
+_NAMED_GAME = "hidden-game"
+_ALL_STATES = list(TeamChallengeState)
+
+
+def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The error records of the visibility layer alone: the central 500 handler logs on its own."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == _VISIBILITY_LOGGER and record.levelno == logging.ERROR
+    ]
+
+
+def _instance(
+    db: Session, run: EventRun, challenge: Challenge, mode: SolveMode = SolveMode.flag
+) -> MinigameInstance:
+    return make_minigame_instance(
+        db, run, minigame_id=challenge.minigame_id, solve_mode=mode, hostname=None
+    )
+
+
+def _pin(
+    db: Session, challenge: Challenge, name: dict[str, str] = _NAME, **overrides: Any
+) -> InstalledArtifact:
+    """The installed artifact of exactly what `challenge` pinned, unless `overrides` move a part
+    of the pin (`version`, `image_digest`, `companion_image_digest`) or the `manifest`."""
+    version = overrides.pop("version", challenge.minigame_version)
+    manifest_overrides = overrides.pop("manifest", {})
+    return make_installed_artifact(
+        db,
+        artifact_id=challenge.minigame_id,
+        version=version,
+        image_digest=overrides.pop("image_digest", challenge.minigame_image_digest),
+        companion_image_digest=overrides.pop(
+            "companion_image_digest", challenge.minigame_companion_image_digest
+        ),
+        manifest=make_minigame_manifest(
+            challenge.minigame_id, version, name=name, **manifest_overrides
+        ),
+    )
+
+
+def _game_placeholder(challenge: Challenge) -> dict[str, str]:
+    return {language: f"Game {challenge.order_num}" for language in challenge.title}
+
+
+def _required(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    return list(entry["requires"])
+
+
+def _lenient(client: TestClient) -> TestClient:
+    """The same session through a client that answers an unhandled exception instead of raising it
+    into the test (`tests/api/test_error_contract.py`)."""
+    own = TestClient(
+        app,
+        base_url="https://app.event.example.com",
+        client=("127.0.0.1", 50000),
+        raise_server_exceptions=False,
+    )
+    for cookie in client.cookies.jar:
+        own.cookies.jar.set_cookie(cookie)
+    return own
+
+
+# --- game_title -------------------------------------------------------------------------------
+
+
+@ROUTES
+@pytest.mark.parametrize("state", _ALL_STATES)
+def test_game_title_is_a_placeholder_until_the_solve_and_the_manifests_name_after(
+    client: TestClient, db_session: Session, route: str, state: TeamChallengeState
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 4)
+    _instance(db_session, run, challenge)
+    _pin(db_session, challenge)
+    _row(db_session, team, challenge, state)
+    _login(client, player)
+
+    entry = _read(client, route, challenge)
+
+    if state is _S.solved:
+        assert entry["game_title"] == _NAME
+    else:
+        # The title map's keys, and the order: not the manifest name's keys, not its words.
+        assert entry["game_title"] == {"en": "Game 4", "de": "Game 4"}
+        for body in _bodies(client, route, [challenge]):
+            for value in (*_NAME.values(), challenge.minigame_id):
+                assert value not in body
+
+
+@ROUTES
+def test_a_solved_games_title_is_the_name_maps_own_keys_and_not_the_challenge_titles(
+    client: TestClient, db_session: Session, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 2, title={"en": "One", "de": "Eins"})
+    _instance(db_session, run, challenge)
+    _pin(db_session, challenge, {"en": "Name", "ja": "Namae"})
+    _row(db_session, team, challenge, _S.solved)
+    _login(client, player)
+
+    assert _read(client, route, challenge)["game_title"] == {"en": "Name", "ja": "Namae"}
+
+
+@ROUTES
+@pytest.mark.parametrize("cause", ["absent", "neighbour", "main-digest", "companion-digest"])
+def test_a_pin_that_has_left_the_store_keeps_the_placeholder_and_logs_the_challenge(
+    client: TestClient,
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+    cause: str,
+) -> None:
+    """The manifest of exactly the pin, never a neighbour: a newer satisfying version, the same
+    version with another image digest and the same with another companion digest all stand for a
+    pin that has left."""
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 3)
+    _instance(db_session, run, challenge)
+    other = {"en": "NEIGHBOUR-9e2b"}
+    if cause == "neighbour":
+        _pin(db_session, challenge, other, version="1.9.0")
+    elif cause == "main-digest":
+        _pin(db_session, challenge, other, image_digest="sha256:" + "9" * 64)
+    elif cause == "companion-digest":
+        _pin(db_session, challenge, other, companion_image_digest="sha256:" + "8" * 64)
+    _row(db_session, team, challenge, _S.solved)
+    _login(client, player)
+    caplog.clear()
+
+    entry = _read(client, route, challenge)
+
+    assert entry["game_title"] == _game_placeholder(challenge)
+    assert "NEIGHBOUR" not in json.dumps(entry)
+    errors = _errors(caplog)
+    assert len(errors) == 1 and str(challenge.id) in errors[0], errors
+
+
+@ROUTES
+def test_the_pinned_version_wins_over_a_newer_one_that_satisfies_the_range(
+    client: TestClient, db_session: Session, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 3)
+    _instance(db_session, run, challenge)
+    _pin(db_session, challenge, {"en": "PINNED-OLD"})
+    _pin(db_session, challenge, {"en": "NEWER-1.5"}, version="1.5.0")
+    _row(db_session, team, challenge, _S.solved)
+    _login(client, player)
+
+    assert _read(client, route, challenge)["game_title"] == {"en": "PINNED-OLD"}
+
+
+_GUARDED_NAMES = {
+    "one-language": {"en": "The Vault", "de": "{{minigame.hidden-game.host}}"},
+    "every-language": {
+        "en": "{{minigame.hidden-game.port}}",
+        "de": "{{minigame.hidden-game.host}}",
+    },
+    "unterminated-after-text": {"en": "The Vault", "de": "Prefix {{minigame.hidden-game.host"},
+    "unknown-complete": {"en": "The Vault", "de": "{{no.such.thing}}"},
+}
+_CLEAN_NAMES = {
+    "closer-only": {"en": "The Vault", "de": "a }} b"},
+    "lone-brace": {"en": "A { B", "de": "C"},
+    "ordinary": {"en": "The Vault", "de": "Der Tresor", "fr": "Le Coffre"},
+}
+
+
+@ROUTES
+@pytest.mark.parametrize("name", list(_GUARDED_NAMES), ids=list(_GUARDED_NAMES))
+def test_a_manifest_name_with_a_placeholder_opener_is_treated_as_a_pin_that_has_left(
+    client: TestClient,
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+    name: str,
+) -> None:
+    """The SDK checks no placeholder in a minigame's own name (Task 7's ruling, PLAN-001): `{{`
+    anywhere in any value withholds the whole map, whether the placeholder is whole, unknown or
+    never closed — and the named game's id is nowhere in the body."""
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 3)
+    _instance(db_session, run, challenge)
+    _pin(db_session, challenge, _GUARDED_NAMES[name])
+    _row(db_session, team, challenge, _S.solved)
+    _login(client, player)
+    caplog.clear()
+
+    entry = _read(client, route, challenge)
+    body = json.dumps(entry)
+
+    assert entry["game_title"] == _game_placeholder(challenge)
+    for raw in _GUARDED_NAMES[name].values():
+        assert raw not in body
+    assert "The Vault" not in body
+    assert _NAMED_GAME not in body
+    errors = _errors(caplog)
+    assert len(errors) == 1 and str(challenge.id) in errors[0], errors
+
+
+@ROUTES
+@pytest.mark.parametrize("name", list(_CLEAN_NAMES), ids=list(_CLEAN_NAMES))
+def test_a_manifest_name_without_an_opener_is_served_as_it_is_and_logs_nothing(
+    client: TestClient,
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+    name: str,
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 3)
+    _instance(db_session, run, challenge)
+    _pin(db_session, challenge, _CLEAN_NAMES[name])
+    _row(db_session, team, challenge, _S.solved)
+    _login(client, player)
+    caplog.clear()
+
+    assert _read(client, route, challenge)["game_title"] == _CLEAN_NAMES[name]
+    assert _errors(caplog) == []
+
+
+@ROUTES
+def test_the_manifest_is_looked_up_once_per_solved_row_and_for_no_other_state(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """The recording wrapper keeps the real lookup: what is counted is what the layer asked for."""
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    calls: list[uuid.UUID] = []
+    real = definitions.pinned_manifest
+
+    def recording(db: Session, challenge: Challenge) -> Any:
+        calls.append(challenge.id)
+        return real(db, challenge)
+
+    monkeypatch.setattr(definitions, "pinned_manifest", recording)
+    solved_a, solved_b, active, startable, locked = (
+        _challenge(db_session, definition, order) for order in (1, 2, 3, 4, 5)
+    )
+    for challenge, state in (
+        (solved_a, _S.solved),
+        (solved_b, _S.solved),
+        (active, _S.active),
+        (startable, _S.startable),
+        (locked, _S.locked),
+    ):
+        _instance(db_session, run, challenge)
+        _row(db_session, team, challenge, state)
+    _pin(db_session, solved_a)
+    _login(client, player)
+
+    _read(client, route, startable)
+
+    assert Counter(calls) == Counter({solved_a.id: 1, solved_b.id: 1})
+
+
+@ROUTES
+def test_no_lookup_is_made_where_no_row_is_solved(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    calls: list[uuid.UUID] = []
+
+    def recording(db: Session, challenge: Challenge) -> None:
+        calls.append(challenge.id)
+
+    monkeypatch.setattr(definitions, "pinned_manifest", recording)
+    challenge = _challenge(db_session, definition, 1)
+    _instance(db_session, run, challenge)
+    _row(db_session, team, challenge, _S.active)
+    _login(client, player)
+
+    _read(client, route, challenge)
+
+    assert calls == []
+
+
+# --- requires ---------------------------------------------------------------------------------
+
+
+@ROUTES
+@pytest.mark.parametrize(
+    ("explicit_solved", "reward_solved"),
+    [(True, False), (False, True), (True, True), (False, False)],
+)
+def test_requires_lists_both_sources_in_order_each_title_as_the_team_reads_it(
+    client: TestClient, db_session: Session, route: str, explicit_solved: bool, reward_solved: bool
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    explicit_dep = _challenge(db_session, definition, 1)
+    reward_dep = _challenge(db_session, definition, 2)
+    dependent = _challenge(db_session, definition, 3)
+    # The reward edge is written first: the list follows the prerequisites' `order`, not the edges'.
+    make_challenge_dependency(db_session, dependent, reward_dep, source=DependencySource.reward)
+    make_challenge_dependency(db_session, dependent, explicit_dep)
+    for challenge, solved in ((explicit_dep, explicit_solved), (reward_dep, reward_solved)):
+        _row(db_session, team, challenge, _S.solved if solved else _S.startable)
+    _row(db_session, team, dependent, _S.locked)
+    _login(client, player)
+
+    entry = _read(client, route, dependent)
+
+    assert _required(entry) == [
+        {
+            "order": 1,
+            "title": explicit_dep.title if explicit_solved else _placeholder(explicit_dep),
+        },
+        {"order": 2, "title": reward_dep.title if reward_solved else _placeholder(reward_dep)},
+    ]
+    assert all(set(item) == {"order", "title"} for item in _required(entry))
+    prerequisites_json = json.dumps(entry["requires"])
+    for prerequisite in (explicit_dep, reward_dep):
+        for value in (
+            str(prerequisite.id),
+            prerequisite.slug,
+            prerequisite.minigame_id,
+            prerequisite.minigame_host_label,
+        ):
+            assert value not in prerequisites_json
+
+
+@ROUTES
+def test_a_challenge_with_no_dependency_requires_an_empty_list(
+    client: TestClient, db_session: Session, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 1)
+    _row(db_session, team, challenge, _S.startable)
+    _login(client, player)
+
+    assert _read(client, route, challenge)["requires"] == []
+
+
+@ROUTES
+def test_requires_is_listed_in_every_state_of_the_dependent(
+    client: TestClient, db_session: Session, route: str
+) -> None:
+    """A team may know where a challenge sits (Concept §1): the list is the same on a locked row as
+    on a solved one, and each title is the team's own."""
+    definition, run = _world(db_session)
+    prerequisite = _challenge(db_session, definition, 1)
+    dependent = _challenge(db_session, definition, 2)
+    make_challenge_dependency(db_session, dependent, prerequisite)
+    _instance(db_session, run, dependent)
+    for state in _ALL_STATES:
+        team, player = _team(db_session, run)
+        _row(db_session, team, prerequisite, _S.startable)
+        _row(db_session, team, dependent, state)
+        _login(client, player)
+        assert _required(_read(client, route, dependent)) == [
+            {"order": 1, "title": _placeholder(prerequisite)}
+        ], state
+
+
+# --- three teams on one chain: the caller's own rows, never another's --------------------------
+
+
+@ROUTES
+def test_three_teams_on_one_chain_each_read_their_own_titles_and_game_titles(
+    client: TestClient, db_session: Session, route: str
+) -> None:
+    definition, run = _world(db_session)
+    required = _challenge(db_session, definition, 1)
+    dependent = _challenge(db_session, definition, 2)
+    make_challenge_dependency(db_session, dependent, required)
+    for challenge in (required, dependent):
+        _instance(db_session, run, challenge)
+    _pin(db_session, required, {"en": "REQUIRED-GAME"})
+    _pin(db_session, dependent, {"en": "DEPENDENT-GAME"})
+    solved_team, solved_player = _team(db_session, run)
+    started_team, started_player = _team(db_session, run)
+    unstarted_team, unstarted_player = _team(db_session, run)
+    _row(db_session, solved_team, required, _S.solved)
+    _row(db_session, solved_team, dependent, _S.startable)
+    _row(db_session, started_team, required, _S.active)
+    _row(db_session, started_team, dependent, _S.locked)
+    _row(db_session, unstarted_team, required, _S.startable)
+    _row(db_session, unstarted_team, dependent, _S.locked)
+    expected = [
+        (solved_player, {"en": "REQUIRED-GAME"}, required.title),
+        (started_player, _game_placeholder(required), _placeholder(required)),
+        (unstarted_player, _game_placeholder(required), _placeholder(required)),
+    ]
+
+    for player, required_game_title, required_title in expected:
+        _login(client, player)
+        required_entry = _read(client, route, required)
+        dependent_entry = _read(client, route, dependent)
+        assert required_entry["game_title"] == required_game_title
+        assert _required(dependent_entry) == [{"order": 1, "title": required_title}]
+        assert dependent_entry["game_title"] == _game_placeholder(dependent)
+        assert "DEPENDENT-GAME" not in json.dumps(dependent_entry)
+
+
+# --- solved_at --------------------------------------------------------------------------------
+
+
+def _at(day: int, hour: int, minute: int) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=UTC)
+
+
+@ROUTES
+def test_solved_at_is_the_rows_own_solve_time_and_never_the_start_or_another_teams(
+    client: TestClient, db_session: Session, route: str
+) -> None:
+    definition, run = _world(db_session)
+    challenge = _challenge(db_session, definition, 1)
+    _instance(db_session, run, challenge)
+    _pin(db_session, challenge)
+    first, first_player = _team(db_session, run)
+    second, second_player = _team(db_session, run)
+    times = {
+        first_player.id: (_at(1, 9, 0), _at(1, 10, 30)),
+        second_player.id: (_at(2, 9, 5), _at(2, 11, 45)),
+    }
+    _row(db_session, first, challenge, _S.solved, started_at=_at(1, 9, 0), solved_at=_at(1, 10, 30))
+    _row(
+        db_session, second, challenge, _S.solved, started_at=_at(2, 9, 5), solved_at=_at(2, 11, 45)
+    )
+
+    for player in (first_player, second_player):
+        _login(client, player)
+        started, solved = times[player.id]
+        served = datetime.fromisoformat(_read(client, route, challenge)["solved_at"])
+        assert served == solved
+        assert served != started
+        assert served not in {t for pair in times.values() for t in pair if t != solved}
+
+
+@ROUTES
+@pytest.mark.parametrize("state", [s for s in _ALL_STATES if s is not TeamChallengeState.solved])
+def test_solved_at_is_absent_as_a_key_whatever_the_stored_column_says(
+    client: TestClient, db_session: Session, route: str, state: TeamChallengeState
+) -> None:
+    """The state alone decides: a cancelled row can still carry a stale `solved_at`."""
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 1)
+    _instance(db_session, run, challenge)
+    _row(db_session, team, challenge, state, solved_at=_at(1, 10, 30))
+    _login(client, player)
+
+    assert "solved_at" not in _read(client, route, challenge)
+
+
+@ROUTES
+def test_a_force_solved_row_serves_the_stored_solve_time(
+    client: TestClient, db_session: Session, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 1)
+    _instance(db_session, run, challenge)
+    _row(db_session, team, challenge, _S.solved, started_at=None, solved_at=_at(3, 8, 15))
+    _login(client, player)
+
+    assert datetime.fromisoformat(_read(client, route, challenge)["solved_at"]) == _at(3, 8, 15)
+
+
+# --- accepts_flag -----------------------------------------------------------------------------
+
+
+@ROUTES
+@pytest.mark.parametrize("state", _ALL_STATES)
+@pytest.mark.parametrize("mode", [SolveMode.flag, SolveMode.callback])
+def test_accepts_flag_is_served_while_the_row_is_active_alone(
+    client: TestClient, db_session: Session, route: str, state: TeamChallengeState, mode: SolveMode
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 1)
+    _instance(db_session, run, challenge, mode)
+    _row(db_session, team, challenge, state)
+    _login(client, player)
+
+    entry = _read(client, route, challenge)
+
+    if state is _S.active:
+        assert entry["accepts_flag"] is (mode is SolveMode.flag)
+    else:
+        assert "accepts_flag" not in entry
+
+
+@ROUTES
+@pytest.mark.parametrize(
+    ("instance_mode", "manifest_mode"),
+    [(SolveMode.flag, "callback"), (SolveMode.callback, "flag"), (SolveMode.flag, None)],
+    ids=["flag-instance", "callback-instance", "no-manifest"],
+)
+def test_accepts_flag_follows_the_instance_and_never_the_manifest(
+    client: TestClient,
+    db_session: Session,
+    route: str,
+    instance_mode: SolveMode,
+    manifest_mode: str | None,
+) -> None:
+    """The mode the flag route refuses on (`api/challenges.py`, `solve_mode_mismatch`)."""
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 1)
+    _instance(db_session, run, challenge, instance_mode)
+    if manifest_mode is not None:
+        _pin(db_session, challenge, manifest={"solve_mode": manifest_mode})
+    _row(db_session, team, challenge, _S.active)
+    _login(client, player)
+
+    assert _read(client, route, challenge)["accepts_flag"] is (instance_mode is SolveMode.flag)
+
+
+@ROUTES
+@pytest.mark.parametrize(
+    "callers_instance_first", [True, False], ids=["callers-first", "other-first"]
+)
+@pytest.mark.parametrize("current_mode", [SolveMode.flag, SolveMode.callback])
+def test_accepts_flag_reads_the_instance_of_the_callers_run_not_another_runs(
+    client: TestClient,
+    db_session: Session,
+    route: str,
+    current_mode: SolveMode,
+    callers_instance_first: bool,
+) -> None:
+    """One definition, two runs, one minigame id, opposite modes: the caller's own run decides,
+    whichever instance was written first — a lookup that forgot the run would take the last."""
+    definition, old_run = _world(db_session, status=RunStatus.finished)
+    new_run = make_event_run(db_session, definition=definition, status=RunStatus.running)
+    challenge = _challenge(db_session, definition, 1)
+    other_mode = SolveMode.callback if current_mode is SolveMode.flag else SolveMode.flag
+    runs = [(new_run, current_mode), (old_run, other_mode)]
+    for run, mode in runs if callers_instance_first else reversed(runs):
+        _instance(db_session, run, challenge, mode)
+    team, player = _team(db_session, new_run)
+    _row(db_session, team, challenge, _S.active)
+    _login(client, player)
+
+    assert _read(client, route, challenge)["accepts_flag"] is (current_mode is SolveMode.flag)
+
+
+@ROUTES
+@pytest.mark.parametrize("status", [RunStatus.paused, RunStatus.finished])
+def test_accepts_flag_is_served_in_a_paused_and_a_finished_run(
+    client: TestClient, db_session: Session, route: str, status: RunStatus
+) -> None:
+    definition, run = _world(db_session, status=status)
+    team, player = _team(db_session, run)
+    challenge = _challenge(db_session, definition, 1)
+    _instance(db_session, run, challenge, SolveMode.callback)
+    _row(db_session, team, challenge, _S.active)
+    _login(client, player)
+
+    assert _read(client, route, challenge)["accepts_flag"] is False
+
+
+# --- an active row without its instance breaks an invariant ------------------------------------
+
+
+@pytest.mark.parametrize("broken_first", [True, False], ids=["broken-first", "broken-last"])
+def test_an_active_row_without_an_instance_fails_that_teams_every_read(
+    client: TestClient,
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+    broken_first: bool,
+) -> None:
+    """Provisioning creates the instance before the row is `active`. A row without one fails the
+    whole request of its team — list and every detail, unknown and foreign ids included — and the
+    log names the challenge; a second team of the run whose own instance is valid reads on."""
+    definition, run = _world(db_session)
+    orders = (1, 2, 3) if broken_first else (3, 2, 1)
+    broken, good, other_game = (_challenge(db_session, definition, o) for o in orders)
+    foreign = _challenge(db_session, make_event_definition(db_session), 1)
+    _instance(db_session, run, other_game)
+    team, player = _team(db_session, run)
+    second_team, second_player = _team(db_session, run)
+    _row(db_session, team, broken, _S.active)
+    _row(db_session, team, good, _S.startable)
+    _row(db_session, team, other_game, _S.startable)
+    _row(db_session, second_team, broken, _S.startable)
+    _row(db_session, second_team, good, _S.startable)
+    _row(db_session, second_team, other_game, _S.active)
+    _login(client, player)
+    own = _lenient(client)
+
+    for path in (
+        LIST,
+        f"{LIST}/{broken.id}",
+        f"{LIST}/{good.id}",
+        f"{LIST}/{uuid.uuid4()}",
+        f"{LIST}/{foreign.id}",
+    ):
+        caplog.clear()
+        response = own.get(path)
+        assert_is_a_problem(response, status=500, code="internal_error")
+        for value in (broken.minigame_id, "instance", "solve_mode"):
+            assert value not in response.text
+        errors = _errors(caplog)
+        assert len(errors) == 1 and str(broken.id) in errors[0], (path, errors)
+
+    _login(client, second_player)
+    listed = _items(client)
+    assert listed[str(other_game.id)]["accepts_flag"] is True
+    assert listed[str(broken.id)]["state"] == "startable"
+    assert _detail(client, broken).status_code == 200
+
+
+# --- requires: a title that carries a placeholder is not copied --------------------------------
+
+_LEGACY_TITLES = {
+    "one-language": {"en": "The Vault", "de": "{{minigame.hidden-game.host}}"},
+    "every-language": {
+        "en": "{{minigame.hidden-game.port}}",
+        "de": "{{minigame.hidden-game.host}}",
+    },
+    "unterminated-after-text": {"en": "The Vault", "de": "Prefix {{minigame.hidden-game.host"},
+    "unknown-complete": {"en": "The Vault", "de": "{{no.such.thing}}"},
+}
+_CLEAN_TITLES = {
+    "closer-only": {"en": "The Vault", "de": "a }} b"},
+    "lone-brace": {"en": "A { B", "de": "C"},
+    "ordinary": {"en": "The Vault", "de": "Der Tresor"},
+}
+
+
+def _legacy_chain(
+    db: Session,
+    *,
+    title: dict[str, str],
+    text: dict[str, str] | None = None,
+    status: RunStatus = RunStatus.running,
+    sources: tuple[DependencySource, ...] = (DependencySource.explicit,),
+) -> dict[str, Any]:
+    """A solved prerequisite A whose stored title is `title` (a definition validated before the
+    SDK refused a placeholder there), a valid pinned manifest for it, and one dependent per source,
+    each in the state its place in the chain gives it."""
+    definition, run = _world(db, status=status)
+    team, player = _team(db, run)
+    prerequisite = _challenge(db, definition, 1, title=title, **({"text": text} if text else {}))
+    _instance(db, run, prerequisite)
+    _pin(db, prerequisite)
+    _row(db, team, prerequisite, _S.solved)
+    dependents: list[Challenge] = []
+    for index, source in enumerate(sources):
+        dependent = _challenge(db, definition, 2 + index)
+        make_challenge_dependency(db, dependent, prerequisite, source=source)
+        _row(db, team, dependent, _S.startable)
+        dependents.append(dependent)
+    return {
+        "definition": definition,
+        "run": run,
+        "team": team,
+        "player": player,
+        "prerequisite": prerequisite,
+        "dependents": dependents,
+    }
+
+
+@pytest.mark.parametrize("title", list(_LEGACY_TITLES), ids=list(_LEGACY_TITLES))
+def test_a_prerequisite_title_with_an_opener_is_not_copied_into_requires_when_its_own_read_fails(
+    client: TestClient, db_session: Session, caplog: pytest.LogCaptureFixture, title: str
+) -> None:
+    """The case that makes the guard necessary: the prerequisite's text cannot be rendered, so the
+    team cannot read its title anywhere — the list and its own detail answer the sanitized failure —
+    and the dependent's detail, which does answer, must not carry the title instead."""
+    world = _legacy_chain(db_session, title=_LEGACY_TITLES[title], text={"en": "{{no.such.thing}}"})
+    prerequisite, [dependent] = world["prerequisite"], world["dependents"]
+    _login(client, world["player"])
+    caplog.clear()
+
+    listing = client.get(LIST)
+    own_detail = client.get(f"{LIST}/{prerequisite.id}")
+    assert listing.status_code == own_detail.status_code == 500
+    assert listing.json()["code"] == own_detail.json()["code"] == "placeholder_unresolved"
+    caplog.clear()
+    detail = client.get(f"{LIST}/{dependent.id}")
+
+    assert detail.status_code == 200, detail.text
+    assert _required(detail.json()) == [{"order": 1, "title": _placeholder(prerequisite)}]
+    for value in (*_LEGACY_TITLES[title].values(), _NAMED_GAME, "{{"):
+        assert value not in detail.text
+    errors = _errors(caplog)
+    assert len(errors) == 1 and str(prerequisite.id) in errors[0], errors
+
+
+@ROUTES
+@pytest.mark.parametrize("title", list(_LEGACY_TITLES), ids=list(_LEGACY_TITLES))
+def test_the_guard_covers_every_kind_of_dependent_and_both_sources(
+    client: TestClient, db_session: Session, route: str, title: str
+) -> None:
+    """Where the prerequisite's own read succeeds: a hidden dependent, a text-bearing one and a
+    solved one, over an explicit and a reward edge. The prerequisite's own title is not touched."""
+    world = _legacy_chain(
+        db_session,
+        title=_LEGACY_TITLES[title],
+        sources=(DependencySource.explicit, DependencySource.reward, DependencySource.explicit),
+    )
+    db, run, team = db_session, world["run"], world["team"]
+    prerequisite = world["prerequisite"]
+    hidden, active, solved = world["dependents"]
+    for dependent, state in ((active, _S.active), (solved, _S.solved)):
+        row = db.get(TeamChallenge, (team.id, dependent.id))
+        assert row is not None
+        row.state = state
+        row.started_at = row.solved_at = datetime.now(UTC)
+        if state is _S.active:
+            row.solved_at = None
+        _instance(db, run, dependent)
+        _pin(db, dependent)
+    db.commit()
+    _login(client, world["player"])
+
+    entries = [_read(client, route, dependent) for dependent in (hidden, active, solved)]
+
+    assert [e["state"] for e in entries] == ["startable", "active", "solved"]
+    for entry in entries:
+        assert _required(entry) == [{"order": 1, "title": _placeholder(prerequisite)}]
+        for value in (*_LEGACY_TITLES[title].values(), _NAMED_GAME):
+            assert value not in json.dumps(entry)
+    assert _read(client, route, prerequisite)["title"] == prerequisite.title
+
+
+@ROUTES
+@pytest.mark.parametrize("title", list(_CLEAN_TITLES), ids=list(_CLEAN_TITLES))
+@pytest.mark.parametrize("status", [RunStatus.running, RunStatus.finished])
+def test_a_title_without_an_opener_is_copied_as_authored_and_logs_nothing(
+    client: TestClient,
+    db_session: Session,
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+    title: str,
+    status: RunStatus,
+) -> None:
+    world = _legacy_chain(db_session, title=_CLEAN_TITLES[title], status=status)
+    [dependent] = world["dependents"]
+    _login(client, world["player"])
+    caplog.clear()
+
+    entry = _read(client, route, dependent)
+
+    assert _required(entry) == [{"order": 1, "title": _CLEAN_TITLES[title]}]
+    assert _errors(caplog) == []
+
+
+@ROUTES
+@pytest.mark.parametrize("status", [RunStatus.running, RunStatus.finished])
+def test_a_finished_run_guards_the_title_too(
+    client: TestClient, db_session: Session, route: str, status: RunStatus
+) -> None:
+    world = _legacy_chain(db_session, title=_LEGACY_TITLES["one-language"], status=status)
+    [dependent] = world["dependents"]
+    _login(client, world["player"])
+
+    entry = _read(client, route, dependent)
+
+    assert _required(entry) == [{"order": 1, "title": _placeholder(world["prerequisite"])}]
+    assert _NAMED_GAME not in json.dumps(entry)
+
+
+@ROUTES
+def test_a_team_that_has_not_solved_the_prerequisite_reads_a_placeholder_and_no_error(
+    client: TestClient, db_session: Session, caplog: pytest.LogCaptureFixture, route: str
+) -> None:
+    world = _legacy_chain(db_session, title=_LEGACY_TITLES["one-language"])
+    other, other_player = _team(db_session, world["run"])
+    prerequisite, [dependent] = world["prerequisite"], world["dependents"]
+    _row(db_session, other, prerequisite, _S.startable)
+    _row(db_session, other, dependent, _S.locked)
+    _login(client, other_player)
+    caplog.clear()
+
+    entry = _read(client, route, dependent)
+
+    assert _required(entry) == [{"order": 1, "title": _placeholder(prerequisite)}]
+    assert _errors(caplog) == []
+
+
+# --- the log: one line per affected challenge per request ---------------------------------------
+
+
+@ROUTES
+def test_a_prerequisite_referenced_by_two_dependents_is_logged_once_per_request(
+    client: TestClient, db_session: Session, caplog: pytest.LogCaptureFixture, route: str
+) -> None:
+    world = _legacy_chain(
+        db_session,
+        title=_LEGACY_TITLES["one-language"],
+        sources=(DependencySource.explicit, DependencySource.reward),
+    )
+    prerequisite, dependents = world["prerequisite"], world["dependents"]
+    _login(client, world["player"])
+
+    for dependent in (*dependents, *dependents):
+        caplog.clear()
+        _read(client, route, dependent)
+        errors = _errors(caplog)
+        assert len(errors) == 1 and str(prerequisite.id) in errors[0], errors
+
+
+@ROUTES
+def test_a_challenge_with_a_guarded_title_and_a_missing_manifest_is_logged_once(
+    client: TestClient, db_session: Session, caplog: pytest.LogCaptureFixture, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    prerequisite = _challenge(db_session, definition, 1, title=_LEGACY_TITLES["one-language"])
+    dependent = _challenge(db_session, definition, 2)
+    make_challenge_dependency(db_session, dependent, prerequisite)
+    _instance(db_session, run, prerequisite)
+    _row(db_session, team, prerequisite, _S.solved)
+    _row(db_session, team, dependent, _S.startable)
+    _login(client, player)
+    caplog.clear()
+
+    _read(client, route, dependent)
+
+    errors = _errors(caplog)
+    assert len(errors) == 1 and str(prerequisite.id) in errors[0], errors
+
+
+@ROUTES
+def test_two_affected_challenges_are_each_logged_once_beside_a_clean_one(
+    client: TestClient, db_session: Session, caplog: pytest.LogCaptureFixture, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    first = _challenge(db_session, definition, 1, title=_LEGACY_TITLES["one-language"])
+    second = _challenge(db_session, definition, 2, title=_LEGACY_TITLES["every-language"])
+    clean = _challenge(db_session, definition, 3)
+    dependents = [_challenge(db_session, definition, order) for order in (4, 5)]
+    for prerequisite in (first, second):
+        for dependent in dependents:
+            make_challenge_dependency(db_session, dependent, prerequisite)
+    for challenge in (first, second, clean):
+        _instance(db_session, run, challenge)
+        _pin(db_session, challenge)
+        _row(db_session, team, challenge, _S.solved)
+    for dependent in dependents:
+        _row(db_session, team, dependent, _S.startable)
+    _login(client, player)
+    caplog.clear()
+
+    _read(client, route, dependents[0])
+
+    errors = _errors(caplog)
+    assert len(errors) == 2, errors
+    for affected in (first, second):
+        assert sum(str(affected.id) in message for message in errors) == 1, errors
+    assert not any(str(clean.id) in message for message in errors)
+
+
+@ROUTES
+def test_a_snapshot_of_clean_solved_rows_logs_nothing(
+    client: TestClient, db_session: Session, caplog: pytest.LogCaptureFixture, route: str
+) -> None:
+    definition, run = _world(db_session)
+    team, player = _team(db_session, run)
+    solved = _challenge(db_session, definition, 1)
+    dependent = _challenge(db_session, definition, 2)
+    make_challenge_dependency(db_session, dependent, solved)
+    _instance(db_session, run, solved)
+    _pin(db_session, solved)
+    _row(db_session, team, solved, _S.solved)
+    _row(db_session, team, dependent, _S.startable)
+    _login(client, player)
+    caplog.clear()
+
+    _read(client, route, dependent)
+
+    assert _errors(caplog) == []
+
+
+# --- eligibility is the same function over both sources ----------------------------------------
+
+
+@pytest.mark.parametrize("mode", [UnlockMode.manual, UnlockMode.guided])
+@pytest.mark.parametrize(
+    ("explicit_solved", "reward_solved"), [(False, True), (True, False), (True, True)]
+)
+def test_a_dependent_is_offered_and_startable_only_when_every_source_is_solved(
+    client: TestClient,
+    db_session: Session,
+    mode: UnlockMode,
+    explicit_solved: bool,
+    reward_solved: bool,
+) -> None:
+    """The dependent has the lowest order, so a guided read that forgot one source offers it."""
+    definition, run = _world(db_session, unlock_mode=mode)
+    dependent, explicit_dep, reward_dep, competitor = (
+        _challenge(db_session, definition, order) for order in (1, 2, 3, 4)
+    )
+    make_challenge_dependency(db_session, dependent, explicit_dep)
+    make_challenge_dependency(db_session, dependent, reward_dep, source=DependencySource.reward)
+    team, player = _team(db_session, run)
+    _row(db_session, team, dependent, _S.locked)
+    _row(db_session, team, explicit_dep, _S.solved if explicit_solved else _S.startable)
+    _row(db_session, team, reward_dep, _S.solved if reward_solved else _S.startable)
+    _row(db_session, team, competitor, _S.startable)
+    _login(client, player)
+    eligible = {competitor.order_num}
+    if explicit_solved and reward_solved:
+        eligible.add(dependent.order_num)
+    if not explicit_solved:
+        eligible.add(explicit_dep.order_num)
+    if not reward_solved:
+        eligible.add(reward_dep.order_num)
+    if mode is UnlockMode.guided:
+        eligible = {min(eligible)}
+
+    for route in ("list", "detail"):
+        offers = {
+            c.order_num: _read(client, route, c)["offered"]
+            for c in (dependent, explicit_dep, reward_dep, competitor)
+        }
+        assert {order for order, offered in offers.items() if offered} == eligible, route
+        assert _required(_read(client, route, dependent)) == [
+            {
+                "order": 2,
+                "title": explicit_dep.title if explicit_solved else _placeholder(explicit_dep),
+            },
+            {"order": 3, "title": reward_dep.title if reward_solved else _placeholder(reward_dep)},
+        ]
+
+    response = client.post(f"{LIST}/{dependent.id}/start")
+    if dependent.order_num in eligible:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "challenge_not_offered"
+
+
+# --- the published contract of the four variants -----------------------------------------------
+
+_HIDDEN, _SERVED = "ParticipantChallengeOut", "ParticipantServedChallengeOut"
+_ACTIVE, _SOLVED = "ParticipantActiveChallengeOut", "ParticipantSolvedChallengeOut"
+_VARIANT_STATES = {
+    _HIDDEN: {"locked", "startable"},
+    _SERVED: {"provisioning", "provision_failed"},
+    _ACTIVE: {"active"},
+    _SOLVED: {"solved"},
+}
+
+
+def _schemas() -> dict[str, Any]:
+    return create_app().openapi()["components"]["schemas"]
+
+
+def _union_members(schema: dict[str, Any]) -> set[str]:
+    return {ref["$ref"].rsplit("/", 1)[-1] for ref in schema["anyOf"]}
+
+
+def _states(schema: dict[str, Any]) -> set[str]:
+    state = schema["properties"]["state"]
+    return set(state["enum"]) if "enum" in state else {state["const"]}
+
+
+def test_both_routes_publish_the_staff_model_and_four_disjoint_participant_variants() -> None:
+    schemas = _schemas()
+    listed = _union_members(schemas["ChallengeListResponse"]["properties"]["items"]["items"])
+    detail = _union_members(schemas["ChallengeDetailResponse"])
+
+    assert listed == detail == {"StaffChallengeOut", *_VARIANT_STATES}
+    seen: set[str] = set()
+    for name, states in _VARIANT_STATES.items():
+        assert _states(schemas[name]) == states, name
+        assert not seen & states
+        seen |= states
+    assert seen == {state.value for state in TeamChallengeState}
+
+
+def test_the_variants_require_exactly_the_fields_their_states_serve() -> None:
+    schemas = _schemas()
+    common = {"id", "order", "title", "points", "hint_cost", "hint_cap", "state", "offered"}
+    common |= {"game_title", "requires"}
+    expected_extra = {
+        _HIDDEN: set(),
+        _SERVED: {"text"},
+        _ACTIVE: {"text", "accepts_flag"},
+        _SOLVED: {"text", "solved_at"},
+    }
+    for name, extra in expected_extra.items():
+        schema = schemas[name]
+        assert set(schema["required"]) == common | extra, name
+        assert set(schema["properties"]) == common | extra, name
+        assert schema["additionalProperties"] is False, name
+        assert {"type": "null"} in schema["properties"]["hint_cap"]["anyOf"]
+    assert schemas[_ACTIVE]["properties"]["accepts_flag"]["type"] == "boolean"
+    solved_at = schemas[_SOLVED]["properties"]["solved_at"]
+    assert solved_at["type"] == "string" and solved_at["format"] == "date-time"
+    for name in (_HIDDEN, _SERVED, _ACTIVE, _SOLVED):
+        assert "null" not in str(schemas[name]["properties"].get("solved_at", ""))
+        assert "null" not in str(schemas[name]["properties"].get("accepts_flag", ""))
+    required_item = schemas["RequiredChallengeOut"]
+    assert set(required_item["properties"]) == {"order", "title"} == set(required_item["required"])
+    assert required_item["additionalProperties"] is False
+    assert {"game_title", "requires", "solved_at", "accepts_flag"}.isdisjoint(
+        schemas["StaffChallengeOut"]["properties"]
+    )
+
+
+def _validator() -> Draft202012Validator:
+    return Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/ChallengeListResponse",
+            "components": {"schemas": _schemas()},
+        }
+    )
+
+
+def _body(state: str, **extra: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "id": str(uuid.uuid4()),
+        "order": 1,
+        "title": {"en": "Challenge 1"},
+        "points": 10,
+        "hint_cost": 1,
+        "hint_cap": None,
+        "state": state,
+        "offered": False,
+        "game_title": {"en": "Game 1"},
+        "requires": [{"order": 0, "title": {"en": "Challenge 0"}}],
+    }
+    return {"items": [{**base, **extra}]}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _body("locked"),
+        _body("startable"),
+        _body("provisioning", text={"en": "t"}),
+        _body("provision_failed", text={"en": "t"}),
+        _body("active", text={"en": "t"}, accepts_flag=False),
+        _body("solved", text={"en": "t"}, solved_at="2026-12-01T10:30:00Z"),
+    ],
+    ids=["locked", "startable", "provisioning", "provision_failed", "active", "solved"],
+)
+def test_the_published_schema_accepts_a_body_of_each_state(body: dict[str, Any]) -> None:
+    _validator().validate(body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _body("active", text={"en": "t"}),
+        _body("solved", text={"en": "t"}),
+        _body("solved", text={"en": "t"}, solved_at=None),
+        _body("active", text={"en": "t"}, accepts_flag=None),
+        _body("startable", solved_at="2026-12-01T10:30:00Z"),
+        _body("provisioning", text={"en": "t"}, accepts_flag=True),
+        _body("locked", text={"en": "t"}),
+        _body("startable", requires=[{"order": 0, "title": {"en": "x"}, "id": "x"}]),
+        {"items": [{k: v for k, v in _body("startable")["items"][0].items() if k != "game_title"}]},
+        {"items": [{k: v for k, v in _body("startable")["items"][0].items() if k != "requires"}]},
+    ],
+    ids=[
+        "active-without-flag",
+        "solved-without-time",
+        "solved-null-time",
+        "active-null-flag",
+        "startable-with-solved-at",
+        "provisioning-with-flag",
+        "locked-with-text",
+        "requires-with-id",
+        "no-game-title",
+        "no-requires",
+    ],
+)
+def test_the_published_schema_refuses_a_body_that_breaks_a_states_fields(
+    body: dict[str, Any],
+) -> None:
+    assert not _validator().is_valid(body)

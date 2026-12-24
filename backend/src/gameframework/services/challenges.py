@@ -10,6 +10,7 @@ outermost first, so the first one to refuse is the one answered.
 """
 
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -88,6 +89,28 @@ class ChallengeNotOfferedError(Exception):
     """
 
 
+def challenge_dependencies(
+    db: Session, challenge_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, list[uuid.UUID]]:
+    """The prerequisites of each of `challenge_ids`, the one place the edges are read
+    (data-model.md §3.6): explicit and reward-derived edges alike, in one table and not told
+    apart. Eligibility and the player read surface's `requires` both read them here, so the two
+    cannot disagree on what a challenge depends on. A challenge with none has no key."""
+    dependencies = (
+        db.execute(
+            select(ChallengeDependency).where(
+                ChallengeDependency.challenge_id.in_(list(challenge_ids))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    deps_by_challenge: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for dep in dependencies:
+        deps_by_challenge.setdefault(dep.challenge_id, []).append(dep.depends_on_id)
+    return deps_by_challenge
+
+
 def eligible_challenge_ids(
     db: Session, row_by_challenge_id: dict[uuid.UUID, TeamChallenge]
 ) -> set[uuid.UUID]:
@@ -100,18 +123,7 @@ def eligible_challenge_ids(
     it is recomputed from the dependency graph and the current states
     every call, and the solve moves the label on from that answer.
     """
-    dependencies = (
-        db.execute(
-            select(ChallengeDependency).where(
-                ChallengeDependency.challenge_id.in_(row_by_challenge_id)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    deps_by_challenge: dict[uuid.UUID, list[uuid.UUID]] = {}
-    for dep in dependencies:
-        deps_by_challenge.setdefault(dep.challenge_id, []).append(dep.depends_on_id)
+    deps_by_challenge = challenge_dependencies(db, row_by_challenge_id)
 
     eligible: set[uuid.UUID] = set()
     for challenge_id, row in row_by_challenge_id.items():

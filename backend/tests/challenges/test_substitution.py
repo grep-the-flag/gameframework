@@ -305,10 +305,15 @@ def test_text_is_substituted_in_every_state_that_serves_it(
     team = make_team(db_session, run=run)
     player = _member(db_session, run, team, "Heron")
     challenge = _challenge(db_session, definition, 1, "game-a", "{{player.handle}}")
+    if state is _S.active:
+        # An `active` row has its instance (data-model.md §3.15); without it the read fails.
+        make_minigame_instance(db_session, run, minigame_id="game-a")
     _serve(db_session, team, challenge, state)
     _login(client, player)
 
     assert _text_of(client, challenge) == _languages("Heron")
+    if state is _S.active:
+        assert client.get(f"{LIST}/{challenge.id}").json()["accepts_flag"] is True
 
 
 # --- whose values -----------------------------------------------------------------------------

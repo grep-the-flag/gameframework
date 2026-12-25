@@ -2,5 +2,14 @@
   "app": {
     "title": "Gameframework",
     "tagline": "Story-driven CTF and learning events"
+  },
+  "shell": {
+    "logo": "grep-the-flag",
+    "modeToggle": "Switch between light and dark mode",
+    "privacy": "Privacy notice",
+    "privacyNone": "This event has no privacy notice.",
+    "tryAgain": "Try again",
+    "loading": "Loading",
+    "poweredBy": "powered by Gameframework"
   }
 }

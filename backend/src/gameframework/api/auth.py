@@ -280,7 +280,11 @@ def read_session(
 
 
 class CsrfResponse(BaseModel):
+    """`user_id` is the session's user the token is bound to, null for a pre-session token
+    (api-surface.md §2.2), so a page that shows one account never sends a mutation for another."""
+
     csrf_token: str
+    user_id: str | None
 
 
 @router.get("/csrf")
@@ -314,7 +318,7 @@ def get_csrf(
 
     expires_at = datetime.now(UTC) + CSRF_TOKEN_TTL
     token = mint_csrf_token(binding, expires_at, settings)
-    return CsrfResponse(csrf_token=token)
+    return CsrfResponse(csrf_token=token, user_id=str(auth.user.id) if auth is not None else None)
 
 
 class PasswordChangeRequest(BaseModel):

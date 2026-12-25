@@ -70,8 +70,10 @@ export const answer = {
         headers: { "content-type": "application/json", ...headers },
       });
   },
-  csrf(token: string): Answer {
-    return answer.json({ csrf_token: token });
+  // `GET /auth/csrf` as api-surface.md §2.2 has it: the token and the user it is bound to, null for
+  // a pre-session token (M4 Task 13, PLAN-T13-013).
+  csrf(token: string, userId: string | null): Answer {
+    return answer.json({ csrf_token: token, user_id: userId });
   },
   // A Problem as the API serves one (api-surface.md §1): the five RFC members the generated type
   // requires, `code` and `request_id`, and whatever extension the test adds.

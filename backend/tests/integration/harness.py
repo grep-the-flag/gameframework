@@ -933,7 +933,8 @@ try:
             # plant, after they logged out: the proxy serves a game to no one without a session.
             page = new_tab()
             page.navigate(f"{plant}&later=1")
-            tools.navigate(f"{framework}/")
+            # No app document either: the shell would read the session beside the log out.
+            tools.navigate(f"{framework}/no-app.txt")
             record["logout"] = post_as_the_player(tools, "/api/v1/auth/logout")
             record["jar_after_logout"] = tools.jar()
             page.evaluate("plant()")
@@ -941,7 +942,9 @@ try:
             page.navigate(plant)
         record["jar_after_plant"] = tools.jar()
         record["game_after"] = page.fetch(probe)
-        tools.navigate(f"{framework}/")
+        # A document of the framework's origin that is no app: the shell reads the session when
+        # it loads, and its read would be the first answer after the planted cookie (M4 Task 13).
+        tools.navigate(f"{framework}/no-app.txt")
         record["api_first"] = tools.fetch("/api/v1/auth/session")
         record["jar_after_first"] = tools.jar()
         record["api_second"] = tools.fetch("/api/v1/auth/session")

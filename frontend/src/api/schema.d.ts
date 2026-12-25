@@ -1277,10 +1277,16 @@ export interface components {
             /** Name */
             name: string;
         };
-        /** CsrfResponse */
+        /**
+         * CsrfResponse
+         * @description `user_id` is the session's user the token is bound to, null for a pre-session token
+         *     (api-surface.md §2.2), so a page that shows one account never sends a mutation for another.
+         */
         CsrfResponse: {
             /** Csrf Token */
             csrf_token: string;
+            /** User Id */
+            user_id: string | null;
         };
         /** DashboardTeamOut */
         DashboardTeamOut: {

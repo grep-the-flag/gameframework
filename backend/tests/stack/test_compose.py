@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import pytest
 import yaml
 
+from gameframework.services import proxy_config
 from gameframework.services.proxy_config import TRAEFIK_PLUGIN
 
 from .compose_cli import (
@@ -133,9 +134,13 @@ def test_the_development_overlay_keeps_every_healthcheck(dev_stack: dict[str, An
 def test_the_development_frontend_is_checked_on_its_dev_server(
     stack: dict[str, Any], dev_stack: dict[str, Any]
 ) -> None:
-    # The dev stage serves on Vite's port, not nginx's; the production check would fail there.
-    assert "http://127.0.0.1:8080/" in service(stack, "frontend")["healthcheck"]["test"]
-    assert "http://127.0.0.1:5173/" in service(dev_stack, "frontend")["healthcheck"]["test"]
+    # The dev stage's server answers on the production port too (Q12), but it is Vite and not
+    # nginx, and the dev image carries wget, not curl: the production check would fail there.
+    prod, dev = service(stack, "frontend"), service(dev_stack, "frontend")
+    assert prod["healthcheck"]["test"][:2] == ["CMD", "curl"]
+    assert dev["healthcheck"]["test"][:2] == ["CMD", "wget"]
+    assert "http://127.0.0.1:8080/" in prod["healthcheck"]["test"]
+    assert "http://127.0.0.1:8080/" in dev["healthcheck"]["test"]
 
 
 def test_the_agents_healthcheck_asks_the_address_it_listens_on(stack: dict[str, Any]) -> None:
@@ -196,11 +201,12 @@ def test_production_publishes_traefik_alone_on_its_web_entrypoints(stack: dict[s
 def test_development_publishes_the_host_side_ports(
     stack: dict[str, Any], dev_stack: dict[str, Any]
 ) -> None:
-    # The frontend's port is the Vite dev server's, which the dev stage runs.
+    # The frontend's host port reaches the Vite dev server the dev stage runs, on the port the
+    # edge's upstream names (Q12).
     assert published(dev_stack) == {
         "db": [("127.0.0.1", "5432", 5432)],
         "backend": [("", "8000", 8000)],
-        "frontend": [("", "5173", 5173)],
+        "frontend": [("", "5173", 8080)],
         "traefik": published(stack)["traefik"],
     }
 
@@ -218,7 +224,7 @@ def test_the_development_ports_follow_their_variables() -> None:
     )
     assert ports["db"] == [("127.0.0.2", "55432", 5432)]
     assert ports["backend"] == [("", "58000", 8000)]
-    assert ports["frontend"] == [("", "55173", 5173)]
+    assert ports["frontend"] == [("", "55173", 8080)]
 
 
 # --- the development servers ----------------------------------------------------------------
@@ -242,10 +248,55 @@ def _stage_command(dockerfile: Path, stage: str) -> list[str]:
 def test_development_runs_the_api_and_the_frontend_from_their_dev_stages(
     dev_stack: dict[str, Any], name: str
 ) -> None:
-    # The dev stage's own command is the dev server: no override in the overlay.
     svc = service(dev_stack, name)
     assert svc["build"]["target"] == "dev"
-    assert svc.get("command") is None
+    if name == "backend":
+        # The dev stage's own command is the dev server: no override in the overlay.
+        assert svc.get("command") is None
+
+
+def test_the_development_frontend_serves_where_the_edges_upstream_looks(
+    dev_stack: dict[str, Any],
+) -> None:
+    # Q12: the edge's frontend upstream is fixed, `http://frontend:8080` (proxy_config.py), so the
+    # development overlay runs Vite on that port, and a developer's browser reaches the app through
+    # the edge, the same origin as in every composition. Not on 5173, which no edge reaches.
+    upstream = urlsplit(proxy_config._FRONTEND_URL)  # pyright: ignore[reportPrivateUsage]
+    assert (upstream.hostname, upstream.port) == ("frontend", 8080)
+    svc = service(dev_stack, "frontend")
+    assert svc["command"] == ["npm", "run", "dev", "--", "--host", "--port", "8080", "--strictPort"]
+    assert _stage_command(FRONTEND_DOCKERFILE, "dev")[:3] == ["npm", "run", "dev"]
+    assert [port["target"] for port in svc["ports"]] == [upstream.port]
+
+
+def vite_allows(entries: list[str], hostname: str) -> bool:
+    """Vite's own rule (`isHostAllowedInternal`, vite/dist/node/chunks/node.js): an entry is the
+    host, or starts with a dot and is the host without it or a suffix of it."""
+    return any(
+        entry == hostname
+        or (entry.startswith(".") and (entry[1:] == hostname or hostname.endswith(entry)))
+        for entry in entries
+    )
+
+
+@pytest.mark.parametrize(
+    ("domain", "host"),
+    [
+        ("ctf.event.test", "app.ctf.event.test"),
+        # The backend accepts a leading dot and normalizes it (services/sessions.py): so does this.
+        (".ctf.event.test", "app.ctf.event.test"),
+        ("events.example.org", "app.events.example.org"),
+        (".events.example.org", "app.events.example.org"),
+    ],
+)
+def test_the_development_frontend_allows_the_frameworks_host(domain: str, host: str) -> None:
+    # Vite answers a Host header it was not told with a 403 (measured, Q12). The framework's host
+    # sits under the cookie domain, which a session's cookies need: that domain and its subdomains,
+    # whichever way the domain is spelled; and a host outside it stays refused (the control).
+    svc = service(config(files=BOTH_FILES, GF_COOKIE_DOMAIN=domain), "frontend")
+    entries = svc["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"].split(",")
+    assert vite_allows(entries, host)
+    assert not vite_allows(entries, "app.other.test")
 
 
 def test_the_dev_stages_reload() -> None:

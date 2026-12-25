@@ -147,6 +147,15 @@ jobs:
       - run: docker version
       - run: docker compose version
       - run: uv sync
+      # The accessibility scanner (axe-core) comes from the frontend's lock file and is injected by
+      # the harness; it is not in the served image and is not fetched when a test runs.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
       - run: uv run pytest -m browser --no-cov -v
 
   # The owned Traefik plugin (ADR-0008; M3-Task-Plan.md Task 7): standard library only, formatted,

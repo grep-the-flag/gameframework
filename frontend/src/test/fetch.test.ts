@@ -65,7 +65,8 @@ describe("the fake fetch", () => {
       request_id: "req-roster_frozen",
       run_status: "running",
     });
-    expect(await (answer.csrf("t")() as Response).json()).toEqual({ csrf_token: "t" });
+    expect(await (answer.csrf("t", "u-1")() as Response).json()).toEqual({ csrf_token: "t", user_id: "u-1" });
+    expect(await (answer.csrf("t", null)() as Response).json()).toEqual({ csrf_token: "t", user_id: null });
     const text = answer.text(502, "bad")() as Response;
     expect([text.status, text.headers.get("content-type"), await text.text()]).toEqual([502, "text/html", "bad"]);
     expect(() => answer.reject()()).toThrow(TypeError);

@@ -5,6 +5,31 @@ export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type RequestOptions = { body?: unknown; idempotencyKey?: string };
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
+// What the session owner (M4 Task 13) tells the client. `snapshot` is read when a guarded request
+// is called, before its first wait: the epoch of the latest code that named the session, the
+// generation of the account the page shows, and that account's user id (PLAN-T13-002, 018, 024).
+// `admit` runs before the token is fetched, and again right before the send with the user the
+// token is bound to; a refusal is never resumed. `answered` hears every answer and `tokenRefused`
+// every refused token fetch, so a code that names the session reaches the owner wherever it was
+// served (PLAN-T13-014). The session read and the login are not guarded: neither acts for anyone.
+export type Snapshot = { readonly epoch: number; readonly generation: number; readonly identity: string | null };
+export type SessionHooks = {
+  snapshot(): Snapshot;
+  admit(snapshot: Snapshot, token?: { readonly userId: string | null }): boolean;
+  answered(method: Method, route: string, problem: ApiProblem | null): void;
+  tokenRefused(problem: ApiProblem): void;
+};
+
+// A client built with no owner admits every send, as Task 12's own tests have it; the default
+// client below sends no mutation but the login until its owner is attached.
+const OPEN: SessionHooks = {
+  snapshot: () => ({ epoch: 0, generation: 0, identity: null }),
+  admit: () => true,
+  answered: () => undefined,
+  tokenRefused: () => undefined,
+};
+const CLOSED: SessionHooks = { ...OPEN, admit: () => false };
+
 const API = "/api/v1";
 const LOGIN = "/auth/login";
 // The answers that end the session the held token belonged to (Q33, point 5): the mutation is
@@ -49,7 +74,9 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-export function createClient(fetchImpl: FetchLike) {
+export function createClient(fetchImpl: FetchLike, initial: SessionHooks = OPEN) {
+  let hooks = initial;
+
   async function send(
     method: Method,
     target: string,
@@ -89,32 +116,63 @@ export function createClient(fetchImpl: FetchLike) {
     } catch {
       throw unavailable(0);
     }
-    if (!response.ok) throw unavailable(response.status);
-    const parsed = await readJson(response);
-    // A token is a header value the client sends as it came: a non-empty run of visible ASCII. One
-    // that is not could not be sent unaltered, and would stay held while every send failed.
-    if (!isRecord(parsed) || typeof parsed.csrf_token !== "string" || !/^[\x21-\x7e]+$/.test(parsed.csrf_token)) {
+    if (!response.ok) {
+      // The caller keeps `csrf_unavailable`; a code that names the session reaches the owner too.
+      hooks.tokenRefused(await problemFromResponse(response));
       throw unavailable(response.status);
     }
-    return parsed.csrf_token;
+    const parsed = await readJson(response);
+    // A token is a header value the client sends as it came: a non-empty run of visible ASCII. One
+    // that is not could not be sent unaltered, and would stay held while every send failed. Its
+    // user is a user id or null (api-surface.md §2.2); anything else is no answer to trust.
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.csrf_token !== "string" ||
+      !/^[\x21-\x7e]+$/.test(parsed.csrf_token) ||
+      !(typeof parsed.user_id === "string" || parsed.user_id === null)
+    ) {
+      throw unavailable(response.status);
+    }
+    return { value: parsed.csrf_token, userId: parsed.user_id };
   });
 
   async function request<T>(method: Method, path: string, options: RequestOptions = {}): Promise<T> {
     const { target, route } = destination(path);
+    const isLogin = method === "POST" && route === LOGIN;
+    // The account the page shows when the request is called, read before anything is awaited: a
+    // change of account while its token is fetched then refuses the send (PLAN-T13-018).
+    const snapshot = method === "GET" || isLogin ? null : hooks.snapshot();
     // The body serialized and the key read once, before anything is awaited, so a retry sends what
     // the first send sent whatever the caller does with its options meanwhile.
     const body = options.body === undefined ? undefined : JSON.stringify(options.body);
     const { idempotencyKey } = options;
-    const isLogin = method === "POST" && route === LOGIN;
     const changesSession = method === "POST" && SESSION_CHANGING.has(route);
+    const held = () => new ApiProblem({ status: 0, code: "session_held" });
     let retried = false;
     for (;;) {
+      if (snapshot !== null && !hooks.admit(snapshot)) throw held();
       const acquisition = method === "GET" ? null : await csrf.acquire();
-      const response = await send(method, target, body, idempotencyKey, acquisition?.value ?? null);
+      if (snapshot !== null && acquisition !== null && !hooks.admit(snapshot, acquisition)) {
+        // Refused for good: the token it would have carried goes, unless a newer one is held.
+        csrf.release(acquisition);
+        throw held();
+      }
+      let response: Response;
+      try {
+        response = await send(method, target, body, idempotencyKey, acquisition?.value ?? null);
+      } catch (error) {
+        hooks.answered(method, route, error as ApiProblem);
+        throw error;
+      }
       if (response.ok) {
         if (changesSession) csrf.reset();
         const parsed = await readJson(response);
-        if (parsed === undefined) throw new ApiProblem({ status: response.status, code: "not_a_problem" });
+        if (parsed === undefined) {
+          const problem = new ApiProblem({ status: response.status, code: "not_a_problem" });
+          hooks.answered(method, route, problem);
+          throw problem;
+        }
+        hooks.answered(method, route, null);
         return parsed as T;
       }
       const problem = await problemFromResponse(response);
@@ -127,11 +185,20 @@ export function createClient(fetchImpl: FetchLike) {
           continue;
         }
       }
+      hooks.answered(method, route, problem);
       throw problem;
     }
   }
 
-  return { request };
+  // The session owner's hooks, until the function it returns detaches them again.
+  function attach(next: SessionHooks): () => void {
+    hooks = next;
+    return () => {
+      if (hooks === next) hooks = initial;
+    };
+  }
+
+  return { request, attach };
 }
 
-export const { request } = createClient((input, init) => globalThis.fetch(input, init));
+export const { request, attach: attachSession } = createClient((input, init) => globalThis.fetch(input, init), CLOSED);

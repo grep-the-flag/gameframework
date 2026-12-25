@@ -1,0 +1,9 @@
+[
+  { "id": "shell.session-loading", "route": "/" },
+  { "id": "shell.session-unanswered", "route": "/" },
+  { "id": "shell.privacy-loading", "route": "/privacy" },
+  { "id": "shell.privacy-with-notice", "route": "/privacy" },
+  { "id": "shell.privacy-without-notice", "route": "/privacy" },
+  { "id": "shell.privacy-failed", "route": "/privacy" },
+  { "id": "shell.user-menu-open", "route": "/" }
+]

@@ -1,4 +1,5 @@
-import { describe, expect, expectTypeOf, test, vi } from "vitest";
+import { beforeAll, describe, expect, expectTypeOf, test, vi } from "vitest";
+import { attachSession } from "./client";
 import * as endpointsModule from "./endpoints";
 import {
   changePassword,
@@ -21,8 +22,19 @@ const API = "/api/v1";
 
 // Each function through the default client, with the fake in the place of the global `fetch`. The
 // client's token is held across these tests, so each asserts the header and not the fetch.
+// The default client sends no mutation before a session owner is attached (M4 Task 13): these
+// tests attach one that admits every send, since what they bind is each function's request.
+beforeAll(() => {
+  attachSession({
+    snapshot: () => ({ epoch: 0, generation: 0, identity: "u-ep" }),
+    admit: () => true,
+    answered: () => undefined,
+    tokenRefused: () => undefined,
+  });
+});
+
 function install(route: string) {
-  const fake = createFakeFetch({ [`GET ${API}/auth/csrf`]: [answer.csrf("tok-ep")], [route]: [answer.json({})] });
+  const fake = createFakeFetch({ [`GET ${API}/auth/csrf`]: [answer.csrf("tok-ep", "u-ep")], [route]: [answer.json({})] });
   vi.stubGlobal("fetch", fake.fetch);
   return fake;
 }

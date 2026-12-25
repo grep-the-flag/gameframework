@@ -31,15 +31,24 @@ services:
     volumes:
       - ./backend/src:/app/src:ro
 
-  # The dev stage's command is Vite's dev server, over the checkout's source. Its own healthcheck:
-  # the server is on 5173, and the dev image carries wget, not curl.
+  # The dev stage's command is Vite's dev server, over the checkout's source — on 8080, where the
+  # edge's fixed frontend upstream (`http://frontend:8080`, services/proxy_config.py) finds it, so a
+  # developer's browser reaches the app through the edge, the same origin as in every composition,
+  # with the session's cookies (M4 Task 13, Q12). Vite answers a Host header it was not told with a
+  # 403: the framework's own host sits under the cookie domain, so that domain and its subdomains
+  # are allowed. Its own healthcheck: the dev image carries wget, not curl. The host port
+  # stays, for a look at the scaffold alone: nothing on it carries /api, and the cookies cannot
+  # live on localhost.
   frontend:
     build:
       target: dev
+    command: ["npm", "run", "dev", "--", "--host", "--port", "8080", "--strictPort"]
+    environment:
+      __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: ".${GF_COOKIE_DOMAIN:?set GF_COOKIE_DOMAIN in .env},${GF_COOKIE_DOMAIN}"
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--output-document", "/dev/null", "http://127.0.0.1:5173/"]
+      test: ["CMD", "wget", "--quiet", "--output-document", "/dev/null", "http://127.0.0.1:8080/"]
     ports:
-      - "${FRONTEND_PORT:-5173}:5173"
+      - "${FRONTEND_PORT:-5173}:8080"
     volumes:
       - ./frontend/src:/app/src:ro
 

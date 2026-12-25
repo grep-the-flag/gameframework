@@ -210,6 +210,32 @@ def test_csrf_token_minted_for_one_sid_is_refused_for_another_and_accepted_for_i
     assert accepted.status_code == 200
 
 
+def test_get_csrf_names_the_user_its_token_is_bound_to_and_null_before_a_session(
+    raw_client: TestClient, db_session: Session
+) -> None:
+    """api-surface.md §2.2: the answer carries `user_id`, the id of the session's user the token is
+    bound to, null for a pre-session token (M4 Task 13, PLAN-T13-013), so a page that shows one
+    account never sends a mutation for another. Two accounts and the pre-session case, each read
+    against the token's own binding: a route answering one fixed id, or the id of a user the
+    cookies do not carry, fails one of the three. A restricted session's token is bound to its
+    `sid` like any other, so it names its user too."""
+    anonymous = raw_client.get("/api/v1/auth/csrf")
+    assert anonymous.status_code == 200, anonymous.text
+    assert anonymous.json()["user_id"] is None
+    claims = jwt.decode(anonymous.json()["csrf_token"], options={"verify_signature": False})  # pyright: ignore[reportUnknownMemberType]
+    assert claims["binding"] == anonymous.cookies.get(PRESESSION_COOKIE_NAME)
+
+    user_a = make_user(db_session, role=Role.admin, must_change_password=False)
+    user_b = make_user(db_session, role=Role.player, must_change_password=True)
+    for user in (user_a, user_b):
+        session_row = _authenticate(raw_client, db_session, user)
+        answer = raw_client.get("/api/v1/auth/csrf")
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["user_id"] == str(user.id)
+        bound = jwt.decode(answer.json()["csrf_token"], options={"verify_signature": False})  # pyright: ignore[reportUnknownMemberType]
+        assert bound["binding"] == str(session_row.id)
+
+
 def test_expired_csrf_token_is_refused_then_refetching_succeeds(
     raw_client: TestClient, db_session: Session
 ) -> None:

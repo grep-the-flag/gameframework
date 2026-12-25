@@ -3,7 +3,7 @@ session — compose.yaml pins its container names, so one stack runs per daemon 
 in a browser context of its own, on the players' network, for one named account."""
 
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, Literal, Protocol
 
 import pytest
 from playwright.sync_api import Playwright, sync_playwright
@@ -12,7 +12,11 @@ from .harness import BrowserStack, Person
 from .harness import browser_stack as prepared
 
 Tell = Callable[[str], None]
-Arrives = Callable[[str], Person]
+Scheme = Literal["light", "dark"]
+
+
+class Arrives(Protocol):
+    def __call__(self, name: str, *, color_scheme: Scheme | None = None) -> Person: ...
 
 
 @pytest.fixture(scope="session")
@@ -46,8 +50,10 @@ def person(browser_stack: BrowserStack, driver: Playwright) -> Iterator[Arrives]
     browser = driver.chromium.connect_over_cdp(browser_stack.chromium.endpoint)
     people: list[Person] = []
 
-    def arrives(name: str) -> Person:
-        somebody = Person(browser.new_context(), browser_stack.accounts[name])
+    def arrives(name: str, *, color_scheme: Scheme | None = None) -> Person:
+        # The system's setting, as the page's `prefers-color-scheme` sees it (Q19).
+        options: dict[str, Any] = {} if color_scheme is None else {"color_scheme": color_scheme}
+        somebody = Person(browser.new_context(**options), browser_stack.accounts[name])
         people.append(somebody)
         return somebody
 

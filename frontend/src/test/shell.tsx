@@ -1,0 +1,120 @@
+// The shell's way into a test (H9): a fresh module graph per test, so the default client of
+// `api/client.ts`, its held token and the session owner start empty, and the fake `fetch` in the
+// place of the global one. Nothing here is shipped.
+import type { ReactNode } from "react";
+import { render, screen } from "@testing-library/react";
+import type { i18n as I18n } from "i18next";
+import { MemoryRouter } from "react-router";
+import { vi } from "vitest";
+import { answer, createFakeFetch, sent, type Answer, type Fake } from "./fetch";
+import { Placeholder, Probe } from "./probes";
+import type { Route } from "../routing/routes";
+
+export const API = "/api/v1";
+export const SESSION = `GET ${API}/auth/session`;
+export const CSRF = `GET ${API}/auth/csrf`;
+export const LOGIN = `POST ${API}/auth/login`;
+export const LOGOUT = `POST ${API}/auth/logout`;
+export const PASSWORD = `POST ${API}/auth/password`;
+export const AGGREGATE = `GET ${API}/dashboard/player`;
+export const PRIVACY = `GET ${API}/privacy-notice`;
+
+// The full table of six routes, each with the audience of the task that builds its screen.
+export const SIX: readonly Route[] = [
+  { path: "/login", audience: "signed-out", authored_text: false },
+  { path: "/password", audience: "restricted", authored_text: false },
+  { path: "/staff", audience: "staff", authored_text: false },
+  { path: "/", audience: "participant", authored_text: true },
+  { path: "/loot", audience: "participant", authored_text: false },
+  { path: "/privacy", audience: "public", authored_text: true },
+];
+
+type SessionBody = {
+  user_id: string;
+  role: string;
+  team_id: string | null;
+  is_captain: boolean;
+  must_change_password: boolean;
+};
+
+export function live(userId = "u-a", over: Partial<SessionBody> = {}): Answer {
+  return answer.json({ user_id: userId, role: "player", team_id: "t-1", is_captain: false, must_change_password: false, ...over });
+}
+export const restricted = (userId = "u-a") => live(userId, { must_change_password: true });
+export const staff = (userId = "s-1") => live(userId, { role: "admin", team_id: null });
+export const signedOut = answer.problem(401, "session_required");
+export const ok = answer.json({});
+
+type Modules = {
+  session: typeof import("../session/SessionProvider") & typeof import("../session/useSession");
+  endpoints: typeof import("../api/endpoints");
+  client: typeof import("../api/client");
+  shipped: typeof import("../routing/screens");
+};
+
+export async function loadShell(
+  routes: Record<string, Answer[]>,
+  options: {
+    path?: string;
+    table?: readonly Route[];
+    screens?: (modules: Modules) => Record<string, () => ReactNode>;
+    // Runs on the fresh i18n instance before anything renders: the marked catalogue's way in.
+    beforeRender?: (i18n: I18n) => void;
+  } = {},
+): Promise<Modules & { fake: Fake }> {
+  const { path = "/", table = SIX } = options;
+  vi.resetModules();
+  const fake = createFakeFetch(routes);
+  vi.stubGlobal("fetch", fake.fetch);
+  const { default: i18n } = await import("../i18n");
+  options.beforeRender?.(i18n);
+  const [provider, hook, endpoints, client, shipped, { Shell }, { ThemeProvider }] = await Promise.all([
+    import("../session/SessionProvider"),
+    import("../session/useSession"),
+    import("../api/endpoints"),
+    import("../api/client"),
+    import("../routing/screens"),
+    import("../layout/Shell"),
+    import("../theme/ThemeProvider"),
+  ]);
+  const session = { ...provider, ...hook };
+  const modules = { session, endpoints, client, shipped };
+  const screens =
+    options.screens?.(modules) ?? Object.fromEntries(table.map((route) => [route.path, () => <Placeholder path={route.path} />]));
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <ThemeProvider>
+        <session.SessionProvider>
+          <Shell table={table} screens={screens} />
+          <Probe />
+        </session.SessionProvider>
+      </ThemeProvider>
+    </MemoryRouter>,
+  );
+  return { ...modules, fake };
+}
+
+export const location = () => screen.getByTestId("location").textContent;
+export const shownScreen = () => screen.queryByTestId("screen")?.getAttribute("data-path") ?? null;
+export const count = (fake: Fake, route: string) => sent(fake, route).length;
+
+// Lets every promise already queued run, and the timers of this turn.
+export const settle = () => new Promise<void>((done) => setTimeout(done, 0));
+
+// Ten minutes on a fake clock: nothing the shell does by itself waits that long, so a request that
+// has not left by then does not leave by itself.
+export async function quietFor() {
+  vi.useFakeTimers();
+  await vi.advanceTimersByTimeAsync(600_000);
+  vi.useRealTimers();
+}
+
+// What a promise rejected with; a resolution fails the test.
+export async function rejection(promise: Promise<unknown>): Promise<{ code: string; requestId: string | null }> {
+  try {
+    await promise;
+  } catch (error) {
+    return error as { code: string; requestId: string | null };
+  }
+  throw new Error("the request resolved");
+}

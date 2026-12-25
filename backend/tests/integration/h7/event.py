@@ -32,6 +32,14 @@ DISPLAY_NAMES = {
     "cora": "Ilse Brightwater",
     "dora": "Vera Longitude",
     "emil": "Otto Fathom",
+    # Fresh names for a module that needs an account never activated, a player with no earlier
+    # participation, or a run left in `created` (M4 Task 16, PLAN-T16-014, 015).
+    "fred": "Marit Tidewell",
+    "gina": "Ludo Seastack",
+    "hugo": "Nell Halyard",
+    "iris": "Pavel Gunwale",
+    "jonas": "Edda Cleat",
+    "kira": "Sven Bilge",
 }
 
 # Where an operator puts the manifests (backend/Dockerfile, GF_DATA_DIR; api-surface.md §2.18).

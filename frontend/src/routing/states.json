@@ -5,5 +5,22 @@
   { "id": "shell.privacy-with-notice", "route": "/privacy" },
   { "id": "shell.privacy-without-notice", "route": "/privacy" },
   { "id": "shell.privacy-failed", "route": "/privacy" },
-  { "id": "shell.user-menu-open", "route": "/" }
+  { "id": "shell.user-menu-open", "route": "/" },
+  { "id": "play.story", "route": "/" },
+  { "id": "play.row-locked", "route": "/" },
+  { "id": "play.row-startable-offered", "route": "/" },
+  { "id": "play.row-startable-not-offered", "route": "/" },
+  { "id": "play.start-refused", "route": "/" },
+  { "id": "play.row-provisioning", "route": "/" },
+  { "id": "play.row-provision-failed", "route": "/" },
+  { "id": "play.row-active", "route": "/" },
+  { "id": "play.row-solved", "route": "/" },
+  { "id": "play.row-solved-open", "route": "/" },
+  { "id": "play.read-refused-keeps-page", "route": "/" },
+  { "id": "play.first-read-failed", "route": "/" },
+  { "id": "play.no-team", "route": "/" },
+  { "id": "play.no-run", "route": "/" },
+  { "id": "play.no-rows", "route": "/" },
+  { "id": "play.run-status", "route": "/" },
+  { "id": "play.rail", "route": "/" }
 ]

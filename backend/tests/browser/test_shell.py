@@ -191,6 +191,9 @@ def test_no_state_has_a_serious_or_critical_violation(
 ) -> None:
     visitor = person("emil", color_scheme=scheme)
     reach(visitor, state)
+    if visitor.clock_stopped:
+        # axe schedules its work on the page's timers: on a stopped clock the scan never ends.
+        act("starting the page's clock again", visitor.page.clock.resume)
     assert scan.blocking(scan.scan(visitor.page)) == []
 
 

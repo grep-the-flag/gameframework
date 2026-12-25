@@ -11,6 +11,11 @@ test shows over this fixture is the real wire. One team handle is scripted to fa
 provision with a `422` (a permanent refusal) and to succeed afterwards: the provision failure of
 Step 5, and the manual retry that clears it.
 
+A switch refuses every provision with the same `422` for as long as a test has it armed (M4 Task 16,
+PLAN-026): `POST /internal/test/refuse` arms it and `POST /internal/test/accept` lifts it. A team
+created through the public routes has a handle nobody chose, so no scripted handle can fail it; the
+switch does, and the scripted `team-fail` keeps failing its first provision as before.
+
 Every lifecycle call is logged to stdout as `lifecycle <endpoint> team=<id> status=<code>`: never a
 credential, never a reward value.
 """
@@ -26,6 +31,7 @@ FAILS_ONCE = "team-fail"
 HANDLE = re.compile(r"^[a-z][a-z0-9-]{1,27}$")
 TEAMS: dict[str, dict] = {}
 FAILED: set[str] = set()
+SWITCH = {"refuse": False}
 
 
 def token() -> bytes:
@@ -86,6 +92,11 @@ class Game(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path in ("/internal/test/refuse", "/internal/test/accept"):
+            if not self.authorized():
+                return self.reply(401, None)
+            SWITCH["refuse"] = path.endswith("/refuse")
+            return self.reply(200, {"refuse": SWITCH["refuse"]})
         if path not in ("/internal/provision", "/internal/teardown"):
             return self.reply(404, None)
         if not self.authorized():
@@ -101,6 +112,8 @@ class Game(BaseHTTPRequestHandler):
         if not valid(body):
             return self.reply(400, None)
         team = body["team_id"]
+        if SWITCH["refuse"]:
+            return self.reply(422, None, team)
         if body["team_handle"] == FAILS_ONCE and team not in FAILED:
             FAILED.add(team)
             return self.reply(422, None, team)

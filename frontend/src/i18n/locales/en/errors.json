@@ -1,4 +1,8 @@
 {
   "generic": "That did not work. Please try again.",
-  "requestId": "Request ID {{requestId}}"
+  "requestId": "Request ID {{requestId}}",
+  "runNotRunning": "The event is {{status}} right now.",
+  "teamOccupied": "Your team is already working on «<title/>» ({{state}}).",
+  "teamOccupiedUnnamed": "Your team is already working on a challenge ({{state}}).",
+  "challengeNotOffered": "This challenge cannot be started now."
 }

@@ -76,6 +76,7 @@ markers = [
     "isolation: H4/H6 — stands inside the games' containers and tries to get out, and watches sessions across a pause, over the production stack. Deselected by default; run it with `-m isolation`.",
     "fault: kills the worker and waits out a deploy's bound plus a lease (minutes per case); runs in CI's integration-faults job",
     "browser: H8 — a real Chromium in the pinned browser image, on the players' network, driven by the Playwright client over the production stack. Deselected by default; CI's browser job runs it with `-m browser`.",
+    "run_setup: H8 — the run a test plays on, as a `Setup` (event, phase, roster) of tests/browser/harness.py; a test without it plays on its module's `SETUP`, or on the base event.",
     "browser_playthrough: H8 — a walk through the event in the browser, over a stack of its own, so never in one process with `browser`. Deselected by default; run it with `-m browser_playthrough`.",
 ]
 

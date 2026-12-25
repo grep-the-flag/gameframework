@@ -5,7 +5,9 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { i18n as I18n } from "i18next";
 import { expect } from "vitest";
 import states from "../routing/states.json";
+import type { PlayerDashboard } from "../api/endpoints";
 import { answer } from "./fetch";
+import { AGGREGATE, dashboard, entry, served as aggregate } from "./play";
 import { PRIVACY, SESSION, live, loadShell, signedOut } from "./shell";
 
 export type State = { id: string; route: string };
@@ -95,7 +97,8 @@ export const ways: Record<string, Way> = {
     return { served: [] };
   },
   "shell.user-menu-open": async (state) => {
-    await open(state, { [SESSION]: [live()] });
+    const body = dashboard({ challenges: [entry(1, "locked")] });
+    await open(state, { [SESSION]: [live()], [AGGREGATE]: [aggregate(body)] });
     const trigger = await waitFor(() => {
       const found = document.querySelector<HTMLElement>('[aria-haspopup="menu"]');
       if (found === null) throw new Error("the menu's trigger is not shown yet");
@@ -103,6 +106,86 @@ export const ways: Record<string, Way> = {
     });
     fireEvent.click(trigger);
     await screen.findByRole("menu");
-    return { served: [] };
+    return { served: servedOf(body) };
   },
+  ...playWays(),
 };
+
+// Every authored string and number of an aggregate, as the lines the marked scan may see unmarked.
+function servedOf(body: PlayerDashboard): string[] {
+  const maps = [body.event.definition.name, body.event.definition.story];
+  const lines: string[] = [body.team?.name ?? ""];
+  for (const item of body.challenges) {
+    maps.push(item.title, item.game_title, ..."text" in item ? [item.text] : [], ...item.requires.map((required) => required.title));
+    lines.push(String(item.points));
+  }
+  return [...lines, ...maps.flatMap((map) => Object.values(map))].filter((line) => line !== "");
+}
+
+// The states of the player page (M4 Task 16): each served as the aggregate, reached through the
+// shipped screens, with the strings the page shows from the aggregate declared.
+function playWays(): Record<string, Way> {
+  const on = (body: PlayerDashboard, wait: () => Promise<unknown>, more: Record<string, ReturnType<typeof answer.json>[]> = {}): Way => {
+    return async (state) => {
+      await open(state, { [SESSION]: [live()], [AGGREGATE]: [aggregate(body)], ...more });
+      await wait();
+      return { served: servedOf(body) };
+    };
+  };
+  const rows = (...entries: PlayerDashboard["challenges"]) => dashboard({ challenges: entries });
+  const row = (title: string) => () => screen.findByText(title);
+  const solvedOf = (...states: Array<"solved" | "active" | "locked">) => states.map((s, index) => entry(index + 1, s));
+  return {
+    "play.story": on(rows(entry(1, "locked")), () => screen.findByRole("region", { name: /The story/ })),
+    "play.row-locked": on(rows(entry(5, "locked", { requires: [{ order: 3, title: { en: "Challenge 3" } }] })), row("Challenge 5")),
+    "play.row-startable-offered": on(rows(entry(3, "active"), entry(4, "startable", { offered: true })), () => screen.findByRole("button", { name: /Start/ })),
+    "play.row-startable-not-offered": on(rows(entry(4, "startable")), row("Challenge 4")),
+    "play.row-provisioning": on(rows(entry(3, "provisioning")), row("Challenge 3")),
+    "play.row-provision-failed": on(rows(entry(3, "provision_failed")), () => screen.findByRole("alert")),
+    "play.row-active": on(rows(entry(3, "active", { accepts_flag: false })), row("Challenge 3")),
+    "play.row-solved": on(rows(entry(1, "solved")), row("Challenge 1")),
+    "play.row-solved-open": async (state) => {
+      const body = rows(entry(1, "solved"));
+      await open(state, { [SESSION]: [live()], [AGGREGATE]: [aggregate(body)] });
+      const summary = await screen.findByText(/Show text/);
+      fireEvent.click(summary);
+      await waitFor(() => expect(summary.closest("details")?.open).toBe(true));
+      return { served: servedOf(body) };
+    },
+    "play.no-rows": on(dashboard({ challenges: [] }, { status: "created" }), () => screen.findByText(/challenges appear when the event begins/)),
+    "play.run-status": on(rows(entry(1, "locked")), () => screen.findByText(/Event ⟦/)),
+    "play.rail": on(rows(...solvedOf("solved", "solved", "active", "locked", "locked")), () => screen.findByRole("complementary")),
+    "play.no-team": on(dashboard({ team: null }), () => screen.findByText(/not in a team yet/)),
+    "play.no-run": async (state) => {
+      await open(state, { [SESSION]: [live()], [AGGREGATE]: [answer.problem(404, "object_not_found")] });
+      await screen.findByText(/No event was found/);
+      return { served: [] };
+    },
+    "play.first-read-failed": async (state) => {
+      await open(state, { [SESSION]: [live()], [AGGREGATE]: [answer.problem(503, "internal_error")] });
+      await screen.findByRole("button", { name: /Try again/ });
+      return { served: [] };
+    },
+    "play.read-refused-keeps-page": async (state) => {
+      const body = rows(entry(1, "locked"));
+      await open(state, { [SESSION]: [live(), live(), live()], [AGGREGATE]: [aggregate(body), answer.problem(503, "internal_error")] });
+      fireEvent.click(await screen.findByRole("button", { name: /Refresh/ }));
+      await screen.findByRole("alert");
+      return { served: servedOf(body) };
+    },
+    "play.start-refused": async (state) => {
+      const before = rows(entry(1, "active"), entry(2, "startable", { offered: true }));
+      const after = rows(entry(1, "active"), entry(2, "startable"));
+      await open(state, {
+        [SESSION]: [live()],
+        [AGGREGATE]: [aggregate(before), aggregate(after)],
+        "GET /api/v1/auth/csrf": [answer.csrf("tok-a", "u-a")],
+        "POST /api/v1/challenges/c2/start": [answer.problem(409, "challenge_not_offered")],
+      });
+      fireEvent.click(await screen.findByRole("button", { name: /Start/ }));
+      await screen.findByRole("alert");
+      await waitFor(() => expect(screen.queryByRole("button", { name: /Start/ })).toBeNull());
+      return { served: servedOf(before) };
+    },
+  };
+}

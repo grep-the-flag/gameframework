@@ -19,9 +19,15 @@ async function served(code: string) {
 }
 
 describe("the map of codes (Q8)", () => {
-  test("names every code of both unions, each on the generic message at first", () => {
+  // A screen task moves the codes it gives a sentence of their own, in the same PR (Task 16: the
+  // three refusals of a start); every other code stays on the generic message.
+  const OWN = { run_not_running: "runNotRunning", team_occupied: "teamOccupied", challenge_not_offered: "challengeNotOffered" };
+
+  test("names every code of both unions, each on the generic message but those a screen has given a sentence of their own", () => {
     expect(Object.keys(errorKeys).sort()).toEqual([...SERVER_CODES, ...CLIENT_CODES].sort());
-    expect(new Set(Object.values(errorKeys))).toEqual(new Set(["generic"]));
+    const [own, rest] = [Object.entries(errorKeys).filter(([code]) => code in OWN), Object.entries(errorKeys).filter(([code]) => !(code in OWN))];
+    expect(Object.fromEntries(own)).toEqual(OWN);
+    expect(new Set(rest.map(([, key]) => key))).toEqual(new Set(["generic"]));
   });
 
   test("a code on the generic message renders it with the request id, never the detail or a field's message", async () => {

@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
-import { answer, routeOf, type Answer } from "../test/fetch";
+import { answer, routeOf, sent, type Answer } from "../test/fetch";
 import {
   AGGREGATE,
   CSRF,
@@ -26,6 +26,20 @@ const unansweredShown = () => screen.queryByRole("button", { name: "Try again" }
 const loginFormShown = () => shownScreen() === "/login";
 const menuShown = () => screen.queryByRole("button", { name: "Account" }) !== null;
 
+// A consumer of the owner beside the shell that keeps its `retry`: the way a test starts the session
+// read a person asks for, which the loading and the signed-out views do not offer, so that a read in
+// flight is not made by an aggregate answer (PLAN-T16-011, 023).
+let ask: () => void = () => undefined;
+const asking = {
+  beside: ({ session }: { session: { useSession: () => { retry: () => void } } }) => {
+    function Ask() {
+      ask = session.useSession().retry;
+      return null;
+    }
+    return <Ask />;
+  },
+};
+
 // The outcomes of a deciding session read, and where each lands (Q33, point 4).
 const OUTCOMES: Array<[string, Answer, string, boolean]> = [
   ["a live session stays where it belongs", live(), "/", false],
@@ -37,8 +51,9 @@ const OUTCOMES: Array<[string, Answer, string, boolean]> = [
 describe("the first session read", () => {
   test("two session reads asked for at once send one request", async () => {
     const held = answer.deferred();
-    const { fake, client } = await loadShell({ [SESSION]: [held.answer, live()], [AGGREGATE]: [ok] });
-    await client.request("GET", "/dashboard/player");
+    const { fake } = await loadShell({ [SESSION]: [held.answer, live()] }, asking);
+    ask();
+    ask();
     expect(count(fake, SESSION)).toBe(1);
     held.resolve(live()());
     await waitFor(() => expect(shownScreen()).toBe("/"));
@@ -220,12 +235,13 @@ describe("an answer that arrives after the session's identity changed is discard
   test("held back across a login", async () => {
     const stale = answer.deferred();
     const fresh = answer.deferred();
-    const { fake, client, endpoints } = await loadShell(
-      { [SESSION]: [signedOut, stale.answer, fresh.answer], [AGGREGATE]: [ok], [CSRF]: [answer.csrf("tok-pre", null)], [LOGIN]: [ok] },
-      { path: "/login" },
+    const { fake, endpoints } = await loadShell(
+      { [SESSION]: [signedOut, stale.answer, fresh.answer], [CSRF]: [answer.csrf("tok-pre", null)], [LOGIN]: [ok] },
+      { path: "/login", ...asking },
     );
     await waitFor(() => expect(loginFormShown()).toBe(true));
-    await client.request("GET", "/dashboard/player");
+    ask();
+    expect(count(fake, SESSION)).toBe(2);
     await endpoints.login({ username: "ada", password: "pw" });
     stale.resolve(staff()());
     await settle();
@@ -426,5 +442,477 @@ describe("the user menu (PLAN-T13-005, 011)", () => {
     expect(location()).toBe("/");
     expect(shownScreen()).toBe("/");
     expect(count(fake, LOGOUT)).toBe(1);
+  });
+});
+
+// Rulings of M4 Task 16: 002, 012 and 018 (the owner holds or reads on an authenticated answer only
+// while its view is live), 024 (a log out's state belongs to the account that began it) and 025
+// (the owner's epoch is published).
+describe("the owner acts on an answer only while its view is live (PLAN-T16-002, 012, 018)", () => {
+  const START = "POST /api/v1/challenges/c1/start";
+  const TERMINALS: Array<[string, Answer, string, boolean]> = [
+    ["signed out", signedOut, "/login", false],
+    ["unanswered", answer.reject(), "/", true],
+  ];
+  const LATE: Array<[string, Answer]> = [
+    ["a success", ok],
+    ["an ordinary refusal", answer.problem(503, "internal_error")],
+    ["a session code", answer.problem(401, "session_invalid")],
+  ];
+  const CASES = TERMINALS.flatMap(([terminal, landing, place, unanswered]) =>
+    LATE.map(([late, outcome]) => [`${late} after the view is ${terminal}`, landing, place, unanswered, outcome] as const),
+  );
+  const FAILURES = TERMINALS.flatMap(([terminal, landing, place, unanswered]) =>
+    [
+      ["refused", () => answer.problem(500, "internal_error")()],
+      ["left without an answer", () => Promise.reject(new TypeError("network down"))],
+    ].map(([failure, outcome]) => [`${failure as string} after the view is ${terminal}`, landing, place, unanswered, outcome as () => Response | Promise<Response>] as const),
+  );
+
+  // A live page, and the session read that a second aggregate read refused with a session code
+  // starts, answered with `landing`.
+  async function ended(landing: Answer, extra: Record<string, Answer[]> = {}) {
+    const shell = await loadShell({
+      [SESSION]: [live(), landing],
+      [AGGREGATE]: [answer.problem(401, "session_invalid")],
+      ...extra,
+    });
+    await waitFor(() => expect(shownScreen()).toBe("/"));
+    return shell;
+  }
+  async function end(shell: Awaited<ReturnType<typeof ended>>, place: string, unanswered: boolean) {
+    await shell.client.request("GET", "/dashboard/player").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, SESSION)).toBe(2));
+    await settle();
+    await waitFor(() => expect(location()).toBe(place));
+    expect(unansweredShown()).toBe(unanswered);
+  }
+  async function nothingMore(shell: Awaited<ReturnType<typeof ended>>, place: string, unanswered: boolean) {
+    await settle();
+    await settle();
+    expect(count(shell.fake, SESSION)).toBe(2);
+    expect(location()).toBe(place);
+    expect(unansweredShown()).toBe(unanswered);
+    await quietFor();
+    expect(count(shell.fake, SESSION)).toBe(2);
+  }
+  async function logOut() {
+    await waitFor(() => expect(menuShown()).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Log out" }));
+  }
+
+  test.each(CASES)("an aggregate answer held across the session's end starts nothing: %s", async (_name, landing, place, unanswered, outcome) => {
+    const held = answer.deferred();
+    const shell = await ended(landing, { [AGGREGATE]: [held.answer, answer.problem(401, "session_invalid")] });
+    const late = shell.client.request("GET", "/dashboard/player").catch(() => undefined);
+    await end(shell, place, unanswered);
+    held.resolve(outcome());
+    await late;
+    await nothingMore(shell, place, unanswered);
+  });
+
+  test("an aggregate answer held across a log out starts nothing", async () => {
+    const held = answer.deferred();
+    const { fake, client } = await loadShell({
+      [SESSION]: [live()],
+      [AGGREGATE]: [held.answer],
+      [CSRF]: [answer.csrf("tok-a", "u-a")],
+      [LOGOUT]: [ok],
+    });
+    const late = client.request("GET", "/dashboard/player").catch(() => undefined);
+    await logOut();
+    await waitFor(() => expect(location()).toBe("/login"));
+    held.resolve(answer.problem(401, "session_invalid")());
+    await late;
+    await settle();
+    await quietFor();
+    expect(count(fake, SESSION)).toBe(1);
+    expect(location()).toBe("/login");
+  });
+
+  test("an aggregate answer in the signed-out view starts no read", async () => {
+    const { fake, client } = await loadShell({ [SESSION]: [signedOut], [AGGREGATE]: [ok] });
+    await waitFor(() => expect(location()).toBe("/login"));
+    await client.request("GET", "/dashboard/player");
+    await quietFor();
+    expect(count(fake, SESSION)).toBe(1);
+  });
+
+  test.each(CASES.filter(([name]) => !name.startsWith("a success")))(
+    "a start held across the session's end, then answered, starts nothing: %s",
+    async (_name, landing, place, unanswered, outcome) => {
+      const held = answer.deferred();
+      const shell = await ended(landing, { [CSRF]: [answer.csrf("tok-a", "u-a")], [START]: [held.answer] });
+      const late = shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+      await waitFor(() => expect(count(shell.fake, START)).toBe(1));
+      await end(shell, place, unanswered);
+      held.resolve(outcome());
+      await late;
+      await nothingMore(shell, place, unanswered);
+    },
+  );
+
+  test.each(TERMINALS)("a token fetch held across the session's end, then refused with a session code, starts nothing: %s", async (_name, landing, place, unanswered) => {
+    const held = answer.deferred();
+    const shell = await ended(landing, { [CSRF]: [held.answer], [START]: [ok] });
+    const late = shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, CSRF)).toBe(1));
+    await end(shell, place, unanswered);
+    held.resolve(answer.problem(401, "session_invalid")());
+    await late;
+    await nothingMore(shell, place, unanswered);
+    expect(count(shell.fake, START)).toBe(0);
+  });
+
+  test.each(FAILURES)("a log out held across the session's end and then failed starts no read: %s", async (_name, landing, place, unanswered, outcome) => {
+    const held = answer.deferred();
+    const shell = await ended(landing, { [CSRF]: [answer.csrf("tok-a", "u-a")], [LOGOUT]: [held.answer] });
+    await logOut();
+    await waitFor(() => expect(count(shell.fake, LOGOUT)).toBe(1));
+    await end(shell, place, unanswered);
+    held.resolve(outcome());
+    await nothingMore(shell, place, unanswered);
+  });
+
+  test.each(TERMINALS)("a log out whose token fetch is held across the session's end, then refused with a session code, starts no read: %s", async (_name, landing, place, unanswered) => {
+    const held = answer.deferred();
+    const shell = await ended(landing, { [CSRF]: [held.answer], [LOGOUT]: [ok] });
+    await logOut();
+    await waitFor(() => expect(count(shell.fake, CSRF)).toBe(1));
+    await end(shell, place, unanswered);
+    held.resolve(answer.problem(401, "session_invalid")());
+    await nothingMore(shell, place, unanswered);
+    expect(count(shell.fake, LOGOUT)).toBe(0);
+  });
+});
+
+describe("a log out belongs to the account that began it (PLAN-T16-024)", () => {
+  async function openMenu() {
+    await waitFor(() => expect(menuShown()).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    return screen.getByRole("menu");
+  }
+  const refuse = () => answer.problem(500, "internal_error")();
+
+  test("a failure that arrives after another account is shown stays out of that account's menu", async () => {
+    const held = answer.deferred();
+    const { fake, client } = await loadShell({
+      [SESSION]: [live("u-a"), live("u-b")],
+      [AGGREGATE]: [answer.problem(401, "session_invalid")],
+      [CSRF]: [answer.csrf("tok-a", "u-a")],
+      [LOGOUT]: [held.answer],
+    });
+    const menu = await openMenu();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Log out" }));
+    await waitFor(() => expect(count(fake, LOGOUT)).toBe(1));
+    await client.request("GET", "/dashboard/player").catch(() => undefined);
+    await waitFor(() => expect(count(fake, SESSION)).toBe(2));
+    await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeEnabled());
+    held.resolve(refuse());
+    await settle();
+    await settle();
+    expect(within(menu).queryByRole("alert")).toBeNull();
+    expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
+  });
+
+  test("the same holds through an unanswered state and through a return to the first account", async () => {
+    const held = answer.deferred();
+    const { fake, client } = await loadShell({
+      [SESSION]: [live("u-a"), answer.reject(), live("u-b"), live("u-a")],
+      [AGGREGATE]: [answer.problem(401, "session_invalid"), answer.problem(401, "session_invalid")],
+      [CSRF]: [answer.csrf("tok-a", "u-a")],
+      [LOGOUT]: [held.answer],
+    });
+    const menu = await openMenu();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Log out" }));
+    await waitFor(() => expect(count(fake, LOGOUT)).toBe(1));
+    await client.request("GET", "/dashboard/player").catch(() => undefined);
+    await waitFor(() => expect(unansweredShown()).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(menuShown()).toBe(true));
+    await client.request("GET", "/dashboard/player").catch(() => undefined);
+    await waitFor(() => expect(count(fake, SESSION)).toBe(4));
+    held.resolve(refuse());
+    await settle();
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    const again = screen.getByRole("menu");
+    expect(within(again).queryByRole("alert")).toBeNull();
+    expect(within(again).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
+  });
+});
+
+// M4 Task 16: the owner acts only on an answer of its current epoch. The view stays live through a
+// hold, so "only while its view is live" lets an answer of an older epoch hold or read again.
+describe("the owner acts only on an answer of its current epoch", () => {
+  const START = "POST /api/v1/challenges/c1/start";
+  const code = answer.problem(401, "session_invalid");
+  const LATE: Array<[string, Answer]> = [
+    ["a success", ok],
+    ["an ordinary refusal", answer.problem(503, "internal_error")],
+    ["a session code", code],
+  ];
+
+  // A live page with one hold begun by a second aggregate read, refused with a session code; the
+  // session read that hold starts is answered by `deciding`.
+  async function held(extra: Record<string, Answer[]>, deciding: Answer = live()) {
+    const shell = await loadShell({ [SESSION]: [live(), deciding, live()], [AGGREGATE]: [code], ...extra });
+    await waitFor(() => expect(menuShown()).toBe(true));
+    return {
+      ...shell,
+      hold: async () => {
+        await shell.client.request("GET", "/dashboard/player").catch(() => undefined);
+        await waitFor(() => expect(count(shell.fake, SESSION)).toBe(2));
+      },
+    };
+  }
+  async function noThirdRead(fake: Parameters<typeof count>[0]) {
+    await settle();
+    await quietFor();
+    expect(count(fake, SESSION)).toBe(2);
+    expect(menuShown()).toBe(true);
+  }
+
+  test.each(LATE)("%s sent before the hold and answered under it starts nothing", async (_name, outcome) => {
+    const late = answer.deferred();
+    const deciding = answer.deferred();
+    const shell = await held({ [AGGREGATE]: [late.answer, code] }, deciding.answer);
+    const sent = shell.client.request("GET", "/dashboard/player").catch(() => undefined);
+    await shell.hold();
+    late.resolve((await outcome()) as Response);
+    await sent;
+    deciding.resolve((await live()()) as Response);
+    await noThirdRead(shell.fake);
+  });
+
+  test.each(LATE)("%s sent before the hold and answered after it has cleared starts nothing", async (_name, outcome) => {
+    const late = answer.deferred();
+    const shell = await held({ [AGGREGATE]: [late.answer, code] });
+    const sent = shell.client.request("GET", "/dashboard/player").catch(() => undefined);
+    await shell.hold();
+    await settle();
+    late.resolve((await outcome()) as Response);
+    await sent;
+    await noThirdRead(shell.fake);
+  });
+
+  test("a start sent before the hold and then refused with a session code starts nothing", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [answer.csrf("tok-a", "u-a")], [START]: [late.answer] });
+    const sent = shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, START)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await code()) as Response);
+    await sent;
+    await noThirdRead(shell.fake);
+  });
+
+  test("a token fetch sent before the hold and then refused with a session code starts nothing", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [late.answer], [START]: [ok] });
+    const sent = shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, CSRF)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await code()) as Response);
+    await sent;
+    await noThirdRead(shell.fake);
+    expect(count(shell.fake, START)).toBe(0);
+  });
+
+  // A password change and a log out answered with success have changed the session, and the read a
+  // hold started before them may not know: both are acted on whatever their epoch.
+  test("a password change that a hold has overtaken, answered with success, still reads the session", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [answer.csrf("tok-a", "u-a")], [PASSWORD]: [late.answer] });
+    const sent = shell.client.request("POST", "/auth/password", { body: {} });
+    await waitFor(() => expect(count(shell.fake, PASSWORD)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await ok()) as Response);
+    await sent;
+    await waitFor(() => expect(count(shell.fake, SESSION)).toBe(3));
+  });
+
+  test("a password change that a hold has overtaken, refused with a session code, starts nothing", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [answer.csrf("tok-a", "u-a")], [PASSWORD]: [late.answer] });
+    const sent = shell.client.request("POST", "/auth/password", { body: {} }).catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, PASSWORD)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await code()) as Response);
+    await sent;
+    await noThirdRead(shell.fake);
+  });
+
+  test("a log out that a hold has overtaken, answered with success, still leaves nothing of the session", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [AGGREGATE]: [answer.problem(403, "role_denied")], [CSRF]: [answer.csrf("tok-a", "u-a")], [LOGOUT]: [late.answer] });
+    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Log out" }));
+    await waitFor(() => expect(count(shell.fake, LOGOUT)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await ok()) as Response);
+    await waitFor(() => expect(location()).toBe("/login"));
+    expect(menuShown()).toBe(false);
+  });
+
+  // A token carries the epoch of its fetch: an older one is refused without a hold, whoever it
+  // names, and a request called after the hold fetches its own.
+  test("a token fetched before the hold, naming the account the page showed then, is refused and starts nothing", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [SESSION]: [live("u-a"), live("u-b"), live("u-b")], [CSRF]: [late.answer], [START]: [ok] });
+    const sent = shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, CSRF)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await answer.csrf("tok-a", "u-a")()) as Response);
+    await sent;
+    await noThirdRead(shell.fake);
+    expect(count(shell.fake, START)).toBe(0);
+  });
+
+  test("a start called after a hold fetches its own token, not the one held from before it", async () => {
+    const shell = await held({ [CSRF]: [answer.csrf("tok-1", "u-a"), answer.csrf("tok-2", "u-a")], [START]: [ok] });
+    await shell.endpoints.startChallenge("c1", "k-1");
+    await shell.hold();
+    await settle();
+    await shell.endpoints.startChallenge("c1", "k-2");
+    expect(sent(shell.fake, START).map((request) => request.headers["x-csrf-token"])).toEqual(["tok-1", "tok-2"]);
+  });
+
+  test("a start called after a hold that joins an older token fetch is sent with a token of its own", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [late.answer, answer.csrf("tok-2", "u-a")], [START]: [ok] });
+    const older = shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, CSRF)).toBe(1));
+    await shell.hold();
+    await settle();
+    const newer = shell.endpoints.startChallenge("c1", "k-2");
+    late.resolve((await answer.csrf("tok-1", "u-a")()) as Response);
+    await older;
+    await newer;
+    expect(sent(shell.fake, START).map((request) => request.headers["x-csrf-token"])).toEqual(["tok-2"]);
+    expect(count(shell.fake, SESSION)).toBe(2);
+  });
+
+  test.each([
+    ["the same account", "u-a"],
+    ["another account", "u-b"],
+  ])("a log out a second hold has overtaken while it waited on an older fetch fetches no token of its own: the read shows %s", async (_name, second) => {
+    const late = answer.deferred();
+    const shell = await held({
+      [SESSION]: [live("u-a"), live("u-a"), live(second)],
+      [CSRF]: [late.answer, answer.csrf("tok-2", second)],
+      [START]: [ok],
+      [LOGOUT]: [ok],
+    });
+    const older = shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, CSRF)).toBe(1));
+    await shell.hold();
+    await settle();
+    logOut();
+    await shell.client.request("GET", "/dashboard/player").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, SESSION)).toBe(3));
+    await settle();
+    late.resolve((await answer.csrf("tok-1", "u-a")()) as Response);
+    await older;
+    await settle();
+    await quietFor();
+    expect(count(shell.fake, CSRF)).toBe(1);
+    expect(count(shell.fake, START)).toBe(0);
+    expect(count(shell.fake, LOGOUT)).toBe(0);
+    expect(count(shell.fake, SESSION)).toBe(3);
+  });
+
+  // A log out that never left reads nothing after a hold came between; one that was sent and failed
+  // still reads once, since it may have ended the session.
+  const logOut = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Log out" }));
+  };
+
+  test.each([
+    ["refused with a session code", code],
+    ["refused otherwise", answer.problem(500, "internal_error")],
+    ["left without an answer", answer.reject()],
+  ] as Array<[string, Answer]>)("a log out whose token fetch a hold has overtaken, %s, reads nothing", async (_name, outcome) => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [late.answer], [LOGOUT]: [ok] });
+    logOut();
+    await waitFor(() => expect(count(shell.fake, CSRF)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve(Promise.resolve().then(outcome));
+    await waitFor(() => expect(within(screen.getByRole("menu")).getByRole("alert")).toBeInTheDocument());
+    await noThirdRead(shell.fake);
+    expect(count(shell.fake, LOGOUT)).toBe(0);
+  });
+
+  test.each([
+    ["refused", answer.problem(500, "internal_error")],
+    ["left without an answer", answer.reject()],
+  ] as Array<[string, Answer]>)("a log out that left before a hold and is then %s still reads once", async (_name, outcome) => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [answer.csrf("tok-a", "u-a")], [LOGOUT]: [late.answer] });
+    logOut();
+    await waitFor(() => expect(count(shell.fake, LOGOUT)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve(Promise.resolve().then(outcome));
+    await waitFor(() => expect(count(shell.fake, SESSION)).toBe(3));
+    await settle();
+    await quietFor();
+    expect(count(shell.fake, SESSION)).toBe(3);
+  });
+
+  // Its refusal with a session code is a late session code like any other: the hold's read decides.
+  test("a log out that left before a hold and is then refused with a session code reads nothing more", async () => {
+    const late = answer.deferred();
+    const shell = await held({ [CSRF]: [answer.csrf("tok-a", "u-a")], [LOGOUT]: [late.answer] });
+    logOut();
+    await waitFor(() => expect(count(shell.fake, LOGOUT)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await code()) as Response);
+    await noThirdRead(shell.fake);
+  });
+
+  test("a token fetch sent after an earlier hold and refused with a session code still holds", async () => {
+    const shell = await held({ [CSRF]: [code], [START]: [ok] });
+    await shell.hold();
+    await settle();
+    await shell.endpoints.startChallenge("c1", "k-1").catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, SESSION)).toBe(3));
+  });
+});
+
+describe("the owner publishes its epoch (PLAN-T16-025)", () => {
+  test("it rises with a hold and with nothing else", async () => {
+    const { client } = await loadShell(
+      { [SESSION]: [live()], [AGGREGATE]: [ok, answer.problem(401, "session_invalid")] },
+      {
+        screens: ({ session }) => {
+          function Epoch() {
+            const { epoch } = session.useSession();
+            return <div data-testid="epoch" data-epoch={String(epoch)} />;
+          }
+          return { "/": () => <Epoch /> };
+        },
+      },
+    );
+    await waitFor(() => expect(screen.getByTestId("epoch")).toBeInTheDocument());
+    const epoch = () => Number(screen.getByTestId("epoch").getAttribute("data-epoch"));
+    const first = epoch();
+    expect(Number.isInteger(first)).toBe(true);
+    await client.request("GET", "/dashboard/player");
+    await settle();
+    expect(epoch()).toBe(first);
+    await client.request("GET", "/dashboard/player").catch(() => undefined);
+    await waitFor(() => expect(epoch()).toBe(first + 1));
   });
 });

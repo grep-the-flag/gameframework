@@ -1854,7 +1854,11 @@ export interface components {
             email?: string | null;
             role?: components["schemas"]["Role"] | null;
         };
-        /** PlayerDashboardResponse */
+        /**
+         * PlayerDashboardResponse
+         * @description `user_id` is the caller's own id: the texts differ per reader (`{{player.handle}}`), so a
+         *     page publishes an answer only for the user it shows (api-surface.md §2.15).
+         */
         PlayerDashboardResponse: {
             /** Active Challenge Id */
             active_challenge_id: string | null;
@@ -1862,6 +1866,8 @@ export interface components {
             challenges: (components["schemas"]["ParticipantChallengeOut"] | components["schemas"]["ParticipantServedChallengeOut"] | components["schemas"]["ParticipantActiveChallengeOut"] | components["schemas"]["ParticipantSolvedChallengeOut"])[];
             event: components["schemas"]["EventResponse"];
             team: components["schemas"]["DashboardTeamOut"] | null;
+            /** User Id */
+            user_id: string;
         };
         /**
          * PortOut

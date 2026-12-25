@@ -12,12 +12,14 @@ type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 // token is bound to; a refusal is never resumed. `answered` hears every answer and `tokenRefused`
 // every refused token fetch, so a code that names the session reaches the owner wherever it was
 // served (PLAN-T13-014). The session read and the login are not guarded: neither acts for anyone.
+// `snapshot` is read again as each request leaves, and both of them hear its `epoch` as `sentIn`:
+// the owner ignores an answer to a request of an older one (M4 Task 16).
 export type Snapshot = { readonly epoch: number; readonly generation: number; readonly identity: string | null };
 export type SessionHooks = {
   snapshot(): Snapshot;
-  admit(snapshot: Snapshot, token?: { readonly userId: string | null }): boolean;
-  answered(method: Method, route: string, problem: ApiProblem | null): void;
-  tokenRefused(problem: ApiProblem): void;
+  admit(snapshot: Snapshot, token?: { readonly userId: string | null; readonly sentIn: number }): boolean;
+  answered(method: Method, route: string, problem: ApiProblem | null, sentIn: number): void;
+  tokenRefused(problem: ApiProblem, sentIn: number): void;
 };
 
 // A client built with no owner admits every send, as Task 12's own tests have it; the default
@@ -111,6 +113,7 @@ export function createClient(fetchImpl: FetchLike, initial: SessionHooks = OPEN)
   const csrf = createCsrf(async () => {
     const unavailable = (status: number) => new ApiProblem({ status, code: "csrf_unavailable" });
     let response: Response;
+    const sentIn = hooks.snapshot().epoch;
     try {
       response = await send("GET", `${API}/auth/csrf`, undefined, undefined, null);
     } catch {
@@ -118,7 +121,7 @@ export function createClient(fetchImpl: FetchLike, initial: SessionHooks = OPEN)
     }
     if (!response.ok) {
       // The caller keeps `csrf_unavailable`; a code that names the session reaches the owner too.
-      hooks.tokenRefused(await problemFromResponse(response));
+      hooks.tokenRefused(await problemFromResponse(response), sentIn);
       throw unavailable(response.status);
     }
     const parsed = await readJson(response);
@@ -133,7 +136,7 @@ export function createClient(fetchImpl: FetchLike, initial: SessionHooks = OPEN)
     ) {
       throw unavailable(response.status);
     }
-    return { value: parsed.csrf_token, userId: parsed.user_id };
+    return { value: parsed.csrf_token, userId: parsed.user_id, sentIn };
   });
 
   async function request<T>(method: Method, path: string, options: RequestOptions = {}): Promise<T> {
@@ -152,16 +155,23 @@ export function createClient(fetchImpl: FetchLike, initial: SessionHooks = OPEN)
     for (;;) {
       if (snapshot !== null && !hooks.admit(snapshot)) throw held();
       const acquisition = method === "GET" ? null : await csrf.acquire();
+      // A token fetched before the hold this request was called after is not its to use: it goes,
+      // unsent, and the request is checked again before another is fetched.
+      if (snapshot !== null && acquisition !== null && acquisition.sentIn < snapshot.epoch) {
+        csrf.release(acquisition);
+        continue;
+      }
       if (snapshot !== null && acquisition !== null && !hooks.admit(snapshot, acquisition)) {
         // Refused for good: the token it would have carried goes, unless a newer one is held.
         csrf.release(acquisition);
         throw held();
       }
       let response: Response;
+      const sentIn = hooks.snapshot().epoch;
       try {
         response = await send(method, target, body, idempotencyKey, acquisition?.value ?? null);
       } catch (error) {
-        hooks.answered(method, route, error as ApiProblem);
+        hooks.answered(method, route, error as ApiProblem, sentIn);
         throw error;
       }
       if (response.ok) {
@@ -169,10 +179,10 @@ export function createClient(fetchImpl: FetchLike, initial: SessionHooks = OPEN)
         const parsed = await readJson(response);
         if (parsed === undefined) {
           const problem = new ApiProblem({ status: response.status, code: "not_a_problem" });
-          hooks.answered(method, route, problem);
+          hooks.answered(method, route, problem, sentIn);
           throw problem;
         }
-        hooks.answered(method, route, null);
+        hooks.answered(method, route, null, sentIn);
         return parsed as T;
       }
       const problem = await problemFromResponse(response);
@@ -185,7 +195,7 @@ export function createClient(fetchImpl: FetchLike, initial: SessionHooks = OPEN)
           continue;
         }
       }
-      hooks.answered(method, route, problem);
+      hooks.answered(method, route, problem, sentIn);
       throw problem;
     }
   }

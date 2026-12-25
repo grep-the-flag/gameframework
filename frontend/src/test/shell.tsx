@@ -31,6 +31,9 @@ export const SIX: readonly Route[] = [
 
 type SessionBody = {
   user_id: string;
+  username: string;
+  display_name: string | null;
+  preferred_language: string;
   role: string;
   team_id: string | null;
   is_captain: boolean;
@@ -38,7 +41,17 @@ type SessionBody = {
 };
 
 export function live(userId = "u-a", over: Partial<SessionBody> = {}): Answer {
-  return answer.json({ user_id: userId, role: "player", team_id: "t-1", is_captain: false, must_change_password: false, ...over });
+  return answer.json({
+    user_id: userId,
+    username: "ada",
+    display_name: null,
+    preferred_language: "en",
+    role: "player",
+    team_id: "t-1",
+    is_captain: false,
+    must_change_password: false,
+    ...over,
+  });
 }
 export const restricted = (userId = "u-a") => live(userId, { must_change_password: true });
 export const staff = (userId = "s-1") => live(userId, { role: "admin", team_id: null });
@@ -60,6 +73,9 @@ export async function loadShell(
     screens?: (modules: Modules) => Record<string, () => ReactNode>;
     // Runs on the fresh i18n instance before anything renders: the marked catalogue's way in.
     beforeRender?: (i18n: I18n) => void;
+    // Rendered inside the session owner beside the shell: a test's own consumer of `useSession`,
+    // such as one that keeps the owner's `retry`, which the loading view does not offer.
+    beside?: (modules: Modules) => ReactNode;
   } = {},
 ): Promise<Modules & { fake: Fake }> {
   const { path = "/", table = SIX } = options;
@@ -87,6 +103,7 @@ export async function loadShell(
         <session.SessionProvider>
           <Shell table={table} screens={screens} />
           <Probe />
+          {options.beside?.(modules)}
         </session.SessionProvider>
       </ThemeProvider>
     </MemoryRouter>,

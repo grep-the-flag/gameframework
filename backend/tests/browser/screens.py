@@ -4,19 +4,36 @@ here and in H9 (`frontend/src/test/states.tsx`) each its own way; a state this m
 fails `test_every_state_has_a_way_in`, so a state added later joins the browser's tests or
 reddens that one.
 
+The states that need a run left in `created`, or a player who is no captain, have their ways in
+`test_auth_runs.py` (PLAN-T15-014).
+
 A way brings a person's page to the state and waits for what shows it, as the person would see it:
 a role and a name, or the served text. The requests a state needs held, refused or answered
 otherwise are intercepted in the browser, never in the framework."""
 
+import itertools
 import json
 import re
-from collections.abc import Callable
+import secrets
+from collections import Counter
+from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
 from playwright.sync_api import Locator, Page, Route
 
-from .harness import ACTION_MS, FRAMEWORK, Person, act
+from ..integration.h7.secret import Secret
+from .harness import (
+    ACTION_MS,
+    FIRST_CHANGE,
+    FRAMEWORK,
+    OWN_PASSWORD,
+    Person,
+    act,
+    api,
+    type_into,
+)
 
 FRONTEND = Path(__file__).resolve().parents[3] / "frontend"
 STATES_FILE = FRONTEND / "src" / "routing" / "states.json"
@@ -97,6 +114,12 @@ def _answers(page: Page, pattern: str, answers: list[tuple[int, dict[str, Any]]]
         route.fulfill(status=status, content_type=kind, body=json.dumps(body))
 
     act(f"answering {pattern}", lambda: page.route(pattern, fulfill))
+
+
+def change_refuses_the_code(page: Page) -> None:
+    """The password change's answer, a wrong access code, made in the browser: a real one counts
+    against the source (five from one source block it)."""
+    _answers(page, "**/api/v1/auth/password", [(403, _problem(403, "otp_invalid"))])
 
 
 def _entry(order: int, state: str, **over: Any) -> dict[str, Any]:
@@ -302,7 +325,153 @@ def user_menu_open(person: Person, route: str) -> None:
     _visible("the menu", person.page.get_by_role("menu"))
 
 
+# --- the auth screens (M4 Task 15) -------------------------------------------------------------
+
+SESSION_COOKIE = "__Secure-gf_session"
+LOGIN = "**/api/v1/auth/login"
+# The two states that consume an account's first password change, each under both system settings
+# and for each of the two tests that read every state (the token sets, the scan): eight accounts.
+FORCED_STATES = ("auth.change-forced-plain", "auth.change-forced-plain-current")
+_FORCED: dict[tuple[str, str, str], str] = dict(
+    zip(
+        itertools.product(FORCED_STATES, ("dark", "light"), ("tokens", "scan")),
+        FIRST_CHANGE,
+        strict=False,
+    )
+)
+# The states a modal dialog stands over: the page behind it is not reachable, the toggle with it.
+DIALOG_STATES = ("auth.change-voluntary", "auth.change-voluntary-success")
+
+
+def account_for(state: State, scheme: str, purpose: str) -> str:
+    """The name of the account a state is reached with: one that has not yet changed its password,
+    used once, for a state that is the forced change; any logged-in account for the rest."""
+    return _FORCED.get((state["id"], scheme, purpose), "emil")
+
+
+def _fill_login(person: Person, username: str, password: Secret[str]) -> None:
+    page = person.page
+    act(
+        "typing the user name",
+        lambda: page.get_by_label("Username").fill(username, timeout=ACTION_MS),
+    )
+    type_into(page.get_by_label("Password", exact=True), password)
+    act("signing in", lambda: page.get_by_role("button", name="Sign in").click(timeout=ACTION_MS))
+
+
+def login_form(person: Person, route: str) -> None:
+    """The form, drawn with one refusal: the login's answer is made in the browser, so that no
+    wrong password counts against the source (five from one source block it)."""
+    _answers(person.page, LOGIN, [(401, _problem(401, "invalid_credentials"))])
+    _go(person, route)
+    _visible("the sign-in form", person.page.get_by_role("heading", name="Sign in"))
+    _fill_login(person, "nobody", Secret("not-a-password"))
+    _visible("the refusal", person.page.get_by_role("alert"))
+
+
+def login_session_ended(person: Person, route: str) -> None:
+    """A session cookie with no binding beside it is one the server cannot honour."""
+    cookie = {"name": SESSION_COOKIE, "value": "not.a.session", "url": FRAMEWORK}
+    act(
+        "planting a session the server cannot honour",
+        lambda: person.context.add_cookies([{**cookie, "secure": True, "httpOnly": True}]),  # type: ignore[list-item]
+    )
+    _go(person, route)
+    _visible(
+        "the line that the session has ended", person.page.get_by_text("Your session has ended")
+    )
+
+
+def change_forced_plain(person: Person, route: str) -> None:
+    """A first-change account signing in through the form, so the password typed is held and no
+    current password is asked for; its new password is the one it has, which the server refuses."""
+    account = person.account
+    _go(person, "/login")
+    _fill_login(person, account.name, account.password)
+    _visible("the forced change", person.page.get_by_role("heading", name="Set a new password"))
+    type_into(person.page.get_by_label("New password", exact=True), account.password)
+    act(
+        "saving",
+        lambda: person.page.get_by_role("button", name="Save password").click(timeout=ACTION_MS),
+    )
+    _visible("the refusal at the field", person.page.get_by_text("This input is not accepted."))
+
+
+def change_forced_plain_current(person: Person, route: str) -> None:
+    """The same form reached by a reload: nothing is held, so the current password is asked for,
+    and a wrong one is the server's own refusal."""
+    account = person.account
+    _go(person, "/")
+    api(
+        person.page,
+        "POST",
+        "/auth/login",
+        json={"username": account.name, "password": account.password},
+    )
+    _go(person, route)
+    _visible("the forced change", person.page.get_by_role("heading", name="Set a new password"))
+    type_into(person.page.get_by_label("Current password"), Secret("not-the-password"))
+    type_into(person.page.get_by_label("New password", exact=True), Secret("a new password"))
+    act(
+        "saving",
+        lambda: person.page.get_by_role("button", name="Save password").click(timeout=ACTION_MS),
+    )
+    _visible("the refusal at the field", person.page.get_by_text("The current password is wrong."))
+
+
+def change_voluntary(person: Person, route: str, *, success: bool) -> None:
+    """The dialog from the user menu: a wrong current password is refused by the server, and the
+    right one is changed, after which the account holds the new password."""
+    page = person.page
+    person.log_in()
+    _go(person, route)
+    act(
+        "opening the menu",
+        lambda: page.get_by_role("button", name="Account").click(timeout=ACTION_MS),
+    )
+    act(
+        "choosing the change",
+        lambda: page.get_by_role("menuitem", name="Change password").click(timeout=ACTION_MS),
+    )
+    dialog = page.get_by_role("dialog", name="Change password")
+    _visible("the dialog", dialog)
+    # A new password each time: the server refuses one that is the current password.
+    new = Secret(f"a password of {person.account.name}, {secrets.token_hex(4)}")
+    current = person.account.password if success else Secret("not-the-password")
+    type_into(dialog.get_by_label("Current password"), current)
+    type_into(dialog.get_by_label("New password"), new)
+    act(
+        "saving",
+        lambda: dialog.get_by_role("button", name="Save", exact=True).click(timeout=ACTION_MS),
+    )
+    if success:
+        _visible("the success", dialog.get_by_text("Your password has been changed."))
+        person.account.password = new
+    else:
+        _visible("the refusal at the field", dialog.get_by_text("The current password is wrong."))
+
+
+def staff_placeholder(person: Person, route: str) -> None:
+    """The gameadmin the operator made, in a browser of its own: the placeholder page."""
+    _go(person, "/")
+    api(
+        person.page,
+        "POST",
+        "/auth/login",
+        json={"username": "supervisor", "password": Secret(OWN_PASSWORD)},
+    )
+    _go(person, route)
+    _visible("the staff area", person.page.get_by_role("heading", name="Staff area"))
+
+
 WAYS: dict[str, Way] = {
+    "auth.login-form": login_form,
+    "auth.login-session-ended": login_session_ended,
+    "auth.change-forced-plain": change_forced_plain,
+    "auth.change-forced-plain-current": change_forced_plain_current,
+    "auth.change-voluntary": partial(change_voluntary, success=False),
+    "auth.change-voluntary-success": partial(change_voluntary, success=True),
+    "staff.placeholder": staff_placeholder,
     "shell.session-loading": session_loading,
     "shell.session-unanswered": session_unanswered,
     "shell.privacy-loading": privacy_loading,
@@ -344,10 +513,14 @@ WAYS: dict[str, Way] = {
 }
 
 
-def unreachable(registry: list[State]) -> list[str]:
-    """The registered states no way here reaches, and the ways here for no registered state."""
+def unreachable(registry: list[State], *ways: Iterable[str]) -> list[str]:
+    """The registry against the ways of every module that holds some, this one's and the ones
+    given: the registered states with no way, the ways for no registered state, and the states
+    with a way in two modules (PLAN-T15-014)."""
     ids = {state["id"] for state in registry}
-    return sorted(ids - WAYS.keys()) + sorted(WAYS.keys() - ids)
+    held = Counter([*WAYS, *(each for more in ways for each in more)])
+    twice = [name for name, times in held.items() if times > 1]
+    return sorted(ids - held.keys()) + sorted(held.keys() - ids) + sorted(twice)
 
 
 def reach(person: Person, state: State) -> None:

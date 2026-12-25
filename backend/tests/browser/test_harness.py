@@ -193,6 +193,11 @@ def test_values_that_should_differ():
 
 def test_a_value_where_none_should_be():
     assert [Secret(VALUE)] == []
+
+def test_a_field_that_should_be_empty_and_is_not():
+    field = page_with("<textarea id=here></textarea>").locator("#here")
+    type_into(field, Secret(VALUE))
+    assert value_of(field) == Secret("")
 """
 )
 
@@ -256,6 +261,7 @@ COMPARED = {
     "test_a_value_typed_and_read_back_that_should_be_another": rf"{ASSERTED}{SECRET} == {SECRET}$",
     "test_values_that_should_differ": rf"{ASSERTED}{SECRET} != {SECRET}$",
     "test_a_value_where_none_should_be": rf"{ASSERTED}\[{SECRET}\] == \[\]$",
+    "test_a_field_that_should_be_empty_and_is_not": rf"{ASSERTED}{SECRET} == {SECRET}$",
 }
 TYPED = r"^E +tests\.browser\.harness\.BrowserActionFailed: typing into <Locator .*'#here'>: Error$"
 POSTED = r"^E +tests\.browser\.harness\.BrowserActionFailed: POST https://nowhere\.invalid/: Error$"
@@ -348,6 +354,13 @@ def test_the_drop_in_is_readable_whatever_the_umask(tmp_path: Path) -> None:
     found = [manifests, *manifests.rglob("*")]
     modes = {str(each.relative_to(manifests)): stat.S_IMODE(each.stat().st_mode) for each in found}
     assert modes == {".": 0o755, GAME: 0o755, f"{GAME}/minigame.yaml": 0o644}
+
+
+def test_the_base_setup_holds_every_account_the_stack_enrols() -> None:
+    """The base run a switch prepares again is the one the stack started with: a module that plays
+    on it finds its accounts whichever module ran before (PLAN-T16-004)."""
+    enrolled = tuple((name,) for name in harness.ROSTER)
+    assert harness.BASE_SETUP.roster == enrolled
 
 
 @pytest.fixture

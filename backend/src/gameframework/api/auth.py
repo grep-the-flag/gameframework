@@ -353,6 +353,23 @@ def change_password(
     if not verify_password(body.old_password, auth.user.password_hash):
         raise ProblemError(401, "invalid_credentials")
 
+    # An empty `new_password`, or one that verifies against the account's current password (the
+    # username, at the first change), leaves the initial credential in use: refused before the OTP
+    # block, so that the refusal consumes no code and registers no failure (api-surface.md §2.2;
+    # M4 Task 15). The old password is verified first, so the refusal says nothing a caller
+    # without it could use, and the message carries no value.
+    if body.new_password == "" or verify_password(body.new_password, auth.user.password_hash):
+        raise ProblemError(
+            422,
+            "request_invalid",
+            fields=[
+                {
+                    "field": "body.new_password",
+                    "message": "must not be empty or equal to the current password",
+                }
+            ],
+        )
+
     # A player's forced first change additionally consumes an OTP — a
     # captain's does not (ADR-0007 "Why captains need no OTP"), so this
     # only applies once resolve_captaincy rules a captain out. Consuming

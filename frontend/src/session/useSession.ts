@@ -9,5 +9,12 @@ export function useSession() {
   const owner = useContext(OwnerContext);
   if (owner === null) throw new TypeError("useSession() outside SessionProvider");
   const state = useSyncExternalStore(owner.subscribe, owner.getState);
-  return { ...state, retry: owner.retry, logout: owner.logout };
+  return {
+    ...state,
+    retry: owner.retry,
+    logout: owner.logout,
+    login: owner.login,
+    forcedChange: owner.forcedChange,
+    voluntaryChange: owner.voluntaryChange,
+  };
 }

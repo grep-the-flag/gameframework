@@ -22,5 +22,17 @@
   { "id": "play.no-run", "route": "/" },
   { "id": "play.no-rows", "route": "/" },
   { "id": "play.run-status", "route": "/" },
-  { "id": "play.rail", "route": "/" }
+  { "id": "play.rail", "route": "/" },
+  { "id": "auth.login-form", "route": "/login" },
+  { "id": "auth.login-session-ended", "route": "/login" },
+  { "id": "auth.change-forced-plain", "route": "/password" },
+  { "id": "auth.change-forced-plain-current", "route": "/password" },
+  { "id": "auth.splash-countdown", "route": "/login" },
+  { "id": "auth.splash-no-countdown", "route": "/login" },
+  { "id": "auth.splash-countdown-ended", "route": "/login" },
+  { "id": "auth.change-forced-code", "route": "/password" },
+  { "id": "auth.change-forced-code-current", "route": "/password" },
+  { "id": "auth.change-voluntary", "route": "/" },
+  { "id": "auth.change-voluntary-success", "route": "/" },
+  { "id": "staff.placeholder", "route": "/staff" }
 ]

@@ -9,7 +9,7 @@ export type Route = { path: string; audience: Audience; authored_text: boolean }
 export type SessionLike = { role: string; must_change_password: boolean };
 
 // The routes whose screens are built: each task adds its own (`/login`, `/password` and `/staff`
-// with Task 15, `/loot` with Task 17).
+// with Task 15, `/loot` with Task 17). A landing is always one of them: no landing falls back.
 export const routes = shipped as readonly Route[];
 
 type Standing = "none" | "restricted" | "staff" | "participant";
@@ -32,11 +32,13 @@ const ADMITS: Record<Audience, (standing: Standing) => boolean> = {
   staff: (s) => s === "staff",
 };
 
-// The one place each session state goes; no return address is taken from the URL. A place whose
-// route the table does not hold yet stays on /, the scaffold, until its task adds it (PLAN-T13-004).
+// The one place each session state goes; no return address is taken from the URL. The table holds
+// every place (PLAN-T13-004's interim, a landing not yet built staying on /, ended with Task 15),
+// so a table that lacks one is a programming error and no landing is made up for it.
 export function landing(session: SessionLike | null, table: readonly Route[]): string {
   const place = PLACE[standing(session)];
-  return table.some((route) => route.path === place) ? place : "/";
+  if (!table.some((route) => route.path === place)) throw new TypeError(`no route for the landing ${place}`);
+  return place;
 }
 
 // Where a session on `path` ends up: the path itself when its route admits the session, else the

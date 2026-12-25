@@ -18,7 +18,7 @@ describe("the top bar (`ui-mocks/player.html:135-153`)", () => {
     const logo = screen.getByRole("img", { name: "grep-the-flag" });
     expect(logo.getAttribute("src")).toMatch(/GrepTheFlagLogo.*\.png$/);
     expect(screen.getByRole("button", { name: TOGGLE })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Account" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Account/ })).toBeNull();
   });
 
   // The logo ships at twice its displayed size (ruled during Steps 5 and 6): the PNG's own header
@@ -49,23 +49,34 @@ describe("the top bar (`ui-mocks/player.html:135-153`)", () => {
     await waitFor(() => expect(shownScreen()).toBe("/password"));
     expect(screen.getByRole("img", { name: "grep-the-flag" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: TOGGLE })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Account" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Account/ })).toBeNull();
   });
 
   test("a session that turns restricted while the page is open loses the menu", async () => {
     const { client } = await loadShell({ [SESSION]: [live(), restricted()], [AGGREGATE]: [ok] });
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Account" })).not.toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^Account/ })).not.toBeNull());
     await client.request("GET", "/dashboard/player");
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Account" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^Account/ })).toBeNull());
   });
 
-  test("a live session adds the user menu, which holds log out alone", async () => {
+  test("a live session adds the user menu, which holds the voluntary change and log out, and no language entry (Q13)", async () => {
     await loadShell({ [SESSION]: [live()] });
     await waitFor(() => expect(shownScreen()).toBe("/"));
     expect(screen.getByRole("img", { name: "grep-the-flag" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: TOGGLE })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
-    expect(within(screen.getByRole("menu")).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Log out"]);
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
+    expect(within(screen.getByRole("menu")).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Change password", "Log out"]);
+  });
+
+  test("the menu's trigger shows the username as served text (PLAN-T13-011)", async () => {
+    await loadShell({ [SESSION]: [live("u-a", { username: "anna" })] });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Account/ })).toHaveTextContent("anna"));
+  });
+
+  test("a username that is markup shows as text and makes no element", async () => {
+    await loadShell({ [SESSION]: [live("u-a", { username: "<b>bold</b>" })] });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Account/ })).toHaveTextContent("<b>bold</b>"));
+    expect(screen.getByRole("button", { name: /^Account/ }).querySelector("b")).toBeNull();
   });
 });
 

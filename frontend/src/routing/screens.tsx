@@ -1,6 +1,16 @@
-import { Participant } from "@/screens/play/Participant";
+import { LoginScreen } from "@/screens/login/LoginScreen";
+import { PasswordScreen } from "@/screens/password/PasswordScreen";
+import { PlayerPage } from "@/screens/play/PlayerPage";
 import { PrivacyScreen } from "@/screens/privacy/PrivacyScreen";
+import { StaffPlaceholder } from "@/screens/staff/StaffPlaceholder";
 import type { Screens } from "./guards";
 
 // The screens that are built: each task adds its own beside the route it adds to `routes.json`.
-export const SCREENS: Screens = { "/": () => <Participant />, "/privacy": () => <PrivacyScreen /> };
+// The guard admits a live, unrestricted participant alone to `/` (PLAN-T16-001, 010).
+export const SCREENS: Screens = {
+  "/login": () => <LoginScreen />,
+  "/password": () => <PasswordScreen />,
+  "/staff": () => <StaffPlaceholder />,
+  "/": () => <PlayerPage />,
+  "/privacy": () => <PrivacyScreen />,
+};

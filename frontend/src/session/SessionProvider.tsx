@@ -15,7 +15,9 @@ export type SessionView =
   | { status: "unanswered"; problem: ApiProblem }
   | { status: "live"; session: Session };
 type LogoutState = { busy: boolean; failed: ApiProblem | null };
-type State = { view: SessionView; held: boolean; logoutState: LogoutState };
+// `epoch` counts the events after which no earlier read may decide; a page that reads on its own
+// records it when a read starts and discards an answer that arrives under another (PLAN-T16-025).
+type State = { view: SessionView; held: boolean; logoutState: LogoutState; epoch: number };
 
 // The codes that name the session or the role (Q33; Task 12's ruling on `csrf_token_invalid`).
 const NAMES_SESSION: ReadonlySet<string> = new Set([
@@ -29,6 +31,7 @@ const NAMES_SESSION: ReadonlySet<string> = new Set([
 // The codes with which a session read says that there is no session.
 const NO_SESSION: ReadonlySet<string> = new Set(["session_required", "session_invalid", "session_cookie_ambiguous"]);
 const SESSION_ROUTE = "/auth/session";
+const LOGIN = "/auth/login";
 const AGGREGATE = "/dashboard/player";
 
 function asProblem(error: unknown): ApiProblem {
@@ -36,7 +39,7 @@ function asProblem(error: unknown): ApiProblem {
 }
 
 function createOwner() {
-  let state: State = { view: { status: "loading" }, held: false, logoutState: { busy: false, failed: null } };
+  let state: State = { view: { status: "loading" }, held: false, logoutState: { busy: false, failed: null }, epoch: 0 };
   const listeners = new Set<() => void>();
   // `epoch` counts the events after which no earlier read may decide: a code that names the
   // session, a login, a password change or a log out. `generation` counts the changes of the
@@ -47,20 +50,32 @@ function createOwner() {
   // The epoch the read in flight started at, and whether a read must follow it.
   let inFlight: number | null = null;
   let wanted = false;
-  // Whether a token fetch refused with a session code has started a hold since the log out began.
-  let refusalHeld = false;
 
   function publish(next: Partial<State>) {
-    state = { ...state, ...next };
+    state = { ...state, ...next, epoch };
     for (const listener of listeners) listener();
   }
 
+  // A change of the account the page shows ends a log out begun under the earlier one: its busy
+  // state and its failure belong to that account, not to the next (PLAN-T16-024). Published by the
+  // caller's own `publish`, which follows every call.
   function show(userId: string | null) {
     if (userId !== identity) {
       identity = userId;
       generation += 1;
+      state = { ...state, logoutState: { busy: false, failed: null } };
     }
   }
+
+  // Every authenticated answer is the owner's business only while its view is live and only when
+  // its request was sent in the current epoch: after a log out, a session code or a session read
+  // without an answer, a late answer starts nothing (PLAN-T16-002, 012, 018), and neither does one
+  // that a hold has overtaken, during which the view stays live. The login keeps its own handling,
+  // since it answers a signed-out page. A password change or a log out answered with success has
+  // changed the session, which the read a hold started before it may not know: it is acted on
+  // whatever its epoch.
+  const isLive = () => state.view.status === "live";
+  const isCurrent = (sentIn: number) => isLive() && sentIn === epoch;
 
   // Session reads in flight are one. A read started before the latest epoch decides nothing: when
   // it lands, one fresh read starts, if a read is wanted (PLAN-T13-001, 016).
@@ -121,6 +136,9 @@ function createOwner() {
       // Under the hold, or with no account shown, nothing leaves and nothing starts: a signed-out
       // answer ends the chain and an unanswered read waits for the person (CODE-011).
       if (state.held || identity === null) return false;
+      // A token fetched before the latest hold is refused and starts nothing, whoever it names
+      // (M4 Task 16): the read of that hold decides.
+      if (token !== undefined && token.sentIn !== epoch) return false;
       // A token naming another user than the page shows is news of the session whatever else
       // is stale about the request (CODE-003).
       if (token !== undefined && token.userId !== identity) {
@@ -130,10 +148,13 @@ function createOwner() {
       if (snapshot.epoch !== epoch || snapshot.generation !== generation) return false;
       return snapshot.identity !== null && snapshot.identity === identity;
     },
-    answered(method, route, problem) {
+    answered(method, route, problem, sentIn) {
       if (method === "GET" && route === SESSION_ROUTE) return;
+      const login = method === "POST" && route === LOGIN;
+      const changed = problem === null && method === "POST" && (route === "/auth/password" || route === "/auth/logout");
+      if (!login && !(changed ? isLive() : isCurrent(sentIn))) return;
       if (problem === null) {
-        if (method === "POST" && (route === "/auth/login" || route === "/auth/password")) hold();
+        if (method === "POST" && (route === LOGIN || route === "/auth/password")) hold();
         else if (method === "POST" && route === "/auth/logout") {
           epoch += 1;
           wanted = false;
@@ -143,9 +164,8 @@ function createOwner() {
       } else if (NAMES_SESSION.has(problem.code)) hold();
       else if (method === "GET" && route === AGGREGATE) read();
     },
-    tokenRefused(problem) {
-      if (!NAMES_SESSION.has(problem.code)) return;
-      refusalHeld = true;
+    tokenRefused(problem, sentIn) {
+      if (!NAMES_SESSION.has(problem.code) || !isCurrent(sentIn)) return;
       hold();
     },
   };
@@ -153,23 +173,29 @@ function createOwner() {
   // Log out is a mutation like any other under the hold (PLAN-T13-005). Refused with a code that
   // names the session, the hold decides; refused otherwise or unanswered, the generic message
   // shows in the menu, the page stays, and one read started after it decides (PLAN-T13-016).
+  // What a log out answers is shown only under the account that began it: after the account the
+  // page shows has changed, its state was ended with it and nothing of its answer is acted on
+  // (PLAN-T16-018, 024).
   async function logout() {
+    const began = generation;
+    const calledIn = epoch;
     publish({ logoutState: { busy: true, failed: null } });
-    refusalHeld = false;
     try {
       await sendLogout();
-      publish({ logoutState: { busy: false, failed: null } });
+      if (began === generation) publish({ logoutState: { busy: false, failed: null } });
     } catch (error) {
+      if (began !== generation) return;
       const problem = asProblem(error);
       if (NAMES_SESSION.has(problem.code)) {
         publish({ logoutState: { busy: false, failed: null } });
         return;
       }
       publish({ logoutState: { busy: false, failed: problem } });
-      // A token fetch refused with a code that names the session has started the hold and its
-      // read already, and the log out never left: no second one (CODE-002).
-      const alreadyHeld = problem.code === "csrf_unavailable" && refusalHeld;
-      if (problem.code !== "session_held" && !alreadyHeld) hold();
+      // A log out that never left reads nothing once a hold has come between, the one its own
+      // refused token fetch started included (CODE-002); one that was sent and failed still reads
+      // once, since it may have ended the session (M4 Task 16).
+      const neverLeft = problem.code === "csrf_unavailable";
+      if (problem.code !== "session_held" && !(neverLeft && epoch !== calledIn)) hold();
     }
   }
 

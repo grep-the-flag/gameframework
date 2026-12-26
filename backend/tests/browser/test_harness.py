@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from playwright.sync_api import Page, Playwright
@@ -496,6 +496,34 @@ def test_a_browser_that_did_not_start_is_removed(monkeypatch: pytest.MonkeyPatch
     left = real("container", "inspect", name, check=False).returncode == 0
     real("rm", "--force", name, check=False)
     assert not left
+
+
+def test_a_switch_that_failed_finishes_no_run_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A switch finishes the current run before it prepares the next. Where the preparation fails
+    there is no current run, and the close that follows must not finish the retired one again: its
+    `409 invalid_status_transition` would hide what failed."""
+    finished: list[str] = []
+
+    def finishing(staff: object, run: str) -> tuple[bool, list[Any]]:
+        finished.append(run)
+        return True, []
+
+    def refused(setup: harness.Setup) -> str:
+        raise AssertionError("the import was refused")
+
+    def nothing_left() -> list[Any]:
+        return []
+
+    monkeypatch.setattr(harness, "finish", finishing)
+    monkeypatch.setattr(harness, "objects", nothing_left)
+    switcher = harness.Switcher(cast(Any, None), cast(Any, None), {}, "the-base-run")
+    monkeypatch.setattr(switcher, "_prepare", refused)
+
+    with pytest.raises(AssertionError, match="the import was refused"):
+        switcher.to(harness.Setup(harness.STATES))
+
+    assert switcher.close() == (True, [])
+    assert finished == ["the-base-run"]
 
 
 def test_a_browser_left_behind_fails_its_removal(monkeypatch: pytest.MonkeyPatch) -> None:

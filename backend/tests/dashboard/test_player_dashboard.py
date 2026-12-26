@@ -610,6 +610,29 @@ def test_a_captain_and_a_teammate_read_the_same_roster(
     assert {uid for uid, entry in rosters[0].items() if entry["is_captain"]} == {str(captain.id)}
 
 
+def test_the_dashboard_names_its_reader(client: TestClient, db_session: Session) -> None:
+    """Two teammates read one roster and one team, and each answer says whose it is (api-surface.md
+    §2.15): the page publishes an answer only for the user it shows (M4 Task 16, PLAN-T16-019)."""
+    _definition, run = _world(db_session)
+    _team_row, members = _named_team(db_session, run, "Heron", mates=2)
+    answers: list[dict[str, Any]] = []
+
+    for reader in members[:2]:
+        _login(client, reader)
+        answers.append(_dashboard(client))
+
+    assert [answer["user_id"] for answer in answers] == [str(m.id) for m in members[:2]]
+    assert answers[0]["team"] == answers[1]["team"]
+
+
+def test_a_participant_without_a_team_is_named_too(client: TestClient, db_session: Session) -> None:
+    _definition, run = _world(db_session, status=RunStatus.created)
+    loner = _member(db_session, run, None)
+    sign_in_directly(client, db_session, loner)
+
+    assert _dashboard(client)["user_id"] == str(loner.id)
+
+
 def test_a_team_id_in_the_query_changes_nothing(client: TestClient, db_session: Session) -> None:
     definition, run = _world(db_session)
     heron, heron_members = _named_team(db_session, run, "Heron")
@@ -696,7 +719,14 @@ def test_the_published_dashboard_lists_only_the_participant_entries() -> None:
         "ParticipantActiveChallengeOut",
         "ParticipantSolvedChallengeOut",
     }
-    assert set(response["required"]) == {"event", "challenges", "team", "active_challenge_id"}
+    assert set(response["required"]) == {
+        "event",
+        "challenges",
+        "team",
+        "active_challenge_id",
+        "user_id",
+    }
+    assert response["properties"]["user_id"]["type"] == "string"
     assert {"type": "null"} in response["properties"]["team"]["anyOf"]
     assert {"type": "null"} in response["properties"]["active_challenge_id"]["anyOf"]
     roster = schemas["RosterEntryOut"]

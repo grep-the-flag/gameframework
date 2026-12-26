@@ -16,12 +16,13 @@ function tokens(...answers: Array<string | Error | "held">) {
 }
 
 // Each token names a user of its own, so an acquisition shows which fetch it came from either way.
-const bound = (value: string): Token => ({ value, userId: `user-of-${value}` });
+const bound = (value: string): Token => ({ value, userId: `user-of-${value}`, sentIn: 0 });
 
 describe("the user a token is bound to (PLAN-T13-013)", () => {
   test("the acquisition carries it, and null for a pre-session token", async () => {
-    expect(await createCsrf(() => Promise.resolve({ value: "p1", userId: null })).acquire()).toEqual({ value: "p1", userId: null });
-    expect(await createCsrf(tokens("a1").fetchToken).acquire()).toEqual({ value: "a1", userId: "user-of-a1" });
+    const preSession: Token = { value: "p1", userId: null, sentIn: 0 };
+    expect(await createCsrf(() => Promise.resolve(preSession)).acquire()).toEqual(preSession);
+    expect(await createCsrf(tokens("a1").fetchToken).acquire()).toEqual({ value: "a1", userId: "user-of-a1", sentIn: 0 });
   });
 });
 

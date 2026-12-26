@@ -6,6 +6,7 @@ import {
   issueOtp,
   login,
   logout,
+  readPlayerDashboard,
   readPrivacyNotice,
   readSession,
   readTeamRewards,
@@ -50,6 +51,7 @@ describe("the routes the screens call", () => {
     ["changePassword", () => changePassword(change), `POST ${API}/auth/password`, JSON.stringify(change), true],
     ["issueOtp", () => issueOtp({ user_id: "u-1" }), `POST ${API}/auth/otp`, JSON.stringify({ user_id: "u-1" }), true],
     ["readPrivacyNotice", () => readPrivacyNotice(), `GET ${API}/privacy-notice`, undefined, false],
+    ["readPlayerDashboard", () => readPlayerDashboard(), `GET ${API}/dashboard/player`, undefined, false],
     ["submitFlag", () => submitFlag("c-1", { flag: "GF{x}" }), `POST ${API}/challenges/c-1/flag`, JSON.stringify({ flag: "GF{x}" }), true],
     ["readTeamRewards", () => readTeamRewards(), `GET ${API}/me/team/rewards`, undefined, false],
     ["renameTeam", () => renameTeam("t-1", { name: "Owls" }), `PATCH ${API}/teams/t-1`, JSON.stringify({ name: "Owls" }), true],
@@ -92,6 +94,7 @@ describe("the module", () => {
       "issueOtp",
       "login",
       "logout",
+      "readPlayerDashboard",
       "readPrivacyNotice",
       "readSession",
       "readTeamRewards",
@@ -113,6 +116,8 @@ describe("the module", () => {
     expectTypeOf(issueOtp).parameters.toEqualTypeOf<[body: Schemas["IssueOtpRequest"]]>();
     expectTypeOf(issueOtp).returns.resolves.toEqualTypeOf<Schemas["IssueOtpResponse"]>();
     expectTypeOf(readPrivacyNotice).returns.resolves.toEqualTypeOf<Schemas["PrivacyNoticeResponse"]>();
+    expectTypeOf(readPlayerDashboard).parameters.toEqualTypeOf<[]>();
+    expectTypeOf(readPlayerDashboard).returns.resolves.toEqualTypeOf<Schemas["PlayerDashboardResponse"]>();
     expectTypeOf(startChallenge).parameters.toEqualTypeOf<[challengeId: string, idempotencyKey: string]>();
     expectTypeOf(startChallenge).returns.resolves.toEqualTypeOf<Schemas["StartChallengeResponse"]>();
     expectTypeOf(submitFlag).parameters.toEqualTypeOf<[challengeId: string, body: Schemas["FlagRequest"]]>();

@@ -3,13 +3,18 @@
 // two fields of one page may show two languages. Only the map's own entries count, and an empty map
 // is a missing rendering, never a default (Global Constraints, "The client renders what the server
 // serves").
-export function pickText(
-  map: Readonly<Record<string, string>>,
-  languages: ReadonlyArray<string | null | undefined>,
-): string | undefined {
+export type Languages = ReadonlyArray<string | null | undefined>;
+
+// The language that order picks from a map, the key itself: the story follows the language chosen
+// for the active challenge's text (PLAN-012), so a caller needs the key as well as the text.
+export function pickLanguage(map: Readonly<Record<string, string>>, languages: Languages): string | undefined {
   for (const language of languages) {
-    if (language != null && Object.hasOwn(map, language)) return map[language];
+    if (language != null && Object.hasOwn(map, language)) return language;
   }
-  const first = Object.keys(map).sort()[0];
-  return first === undefined ? undefined : map[first];
+  return Object.keys(map).sort()[0];
+}
+
+export function pickText(map: Readonly<Record<string, string>>, languages: Languages): string | undefined {
+  const language = pickLanguage(map, languages);
+  return language === undefined ? undefined : map[language];
 }

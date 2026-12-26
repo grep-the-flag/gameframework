@@ -1996,6 +1996,7 @@
         "type": "object"
       },
       "PlayerDashboardResponse": {
+        "description": "`user_id` is the caller's own id: the texts differ per reader (`{{player.handle}}`), so a\npage publishes an answer only for the user it shows (api-surface.md \u00a72.15).",
         "properties": {
           "active_challenge_id": {
             "anyOf": [
@@ -2040,9 +2041,14 @@
                 "type": "null"
               }
             ]
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
           }
         },
         "required": [
+          "user_id",
           "event",
           "challenges",
           "team",

@@ -770,3 +770,57 @@ describe("what the client never touches", () => {
     expect(sent(fake, SESSION)).toHaveLength(1);
   });
 });
+
+// The session owner ignores an answer of an older epoch (M4 Task 16), so what it hears carries the
+// epoch the request was sent in, not the one at its answer.
+describe("the epoch a request was sent in", () => {
+  function recording(routes: Record<string, Answer[]>) {
+    const fake = createFakeFetch(routes);
+    const owner = { epoch: 0 };
+    const heard: string[] = [];
+    const { request } = createClient(fake.fetch, {
+      snapshot: () => ({ epoch: owner.epoch, generation: 0, identity: "u-1" }),
+      admit: () => true,
+      answered: (_method, route, problem, sentIn) => heard.push(`${route} ${problem?.code ?? "success"} ${sentIn}`),
+      tokenRefused: (problem, sentIn) => heard.push(`token ${problem.code} ${sentIn}`),
+    });
+    return { fake, request, owner, heard };
+  }
+
+  test.each([
+    ["a success", ok, "success"],
+    ["a refusal", answer.problem(401, "session_invalid"), "session_invalid"],
+    ["an unreadable success", answer.text(200, "<html></html>"), "not_a_problem"],
+    ["no answer", answer.reject(), "no_answer"],
+  ] as const)("%s is heard with it, though the epoch has risen meanwhile", async (_name, outcome, code) => {
+    const held = answer.deferred();
+    const { request, owner, heard } = recording({ [SESSION]: [held.answer] });
+    const waiting = request("GET", "/auth/session").catch(() => undefined);
+    owner.epoch = 1;
+    held.resolve(Promise.resolve().then(outcome));
+    await waiting;
+    expect(heard).toEqual([`/auth/session ${code} 0`]);
+  });
+
+  test("a refused token fetch is heard with the epoch the fetch was sent in", async () => {
+    const held = answer.deferred();
+    const { request, owner, heard } = recording({ [CSRF]: [held.answer], [START]: [ok] });
+    const waiting = request("POST", "/challenges/c1/start").catch(() => undefined);
+    await settle();
+    owner.epoch = 1;
+    held.resolve((await answer.problem(401, "session_invalid")()) as Response);
+    await waiting;
+    expect(heard).toEqual(["token session_invalid 0"]);
+  });
+
+  test("a login that waited for its token is heard with the epoch of its send", async () => {
+    const held = answer.deferred();
+    const { request, owner, heard } = recording({ [CSRF]: [held.answer], [LOGIN]: [ok] });
+    const waiting = request("POST", "/auth/login", { body: {} });
+    await settle();
+    owner.epoch = 1;
+    held.resolve((await tokenFor("tok-e")()) as Response);
+    await waiting;
+    expect(heard).toEqual(["/auth/login success 1"]);
+  });
+});

@@ -23,6 +23,10 @@ type Start = Operation<"/api/v1/challenges/{challenge_id}/start", "post">;
 type Flag = Operation<"/api/v1/challenges/{challenge_id}/flag", "post">;
 type Rewards = Operation<"/api/v1/me/team/rewards", "get">;
 type Rename = Operation<"/api/v1/teams/{team_id}", "patch">;
+type Dashboard = Operation<"/api/v1/dashboard/player", "get">;
+
+// What the player page reads: the one aggregate (api-surface.md §2.15), as the generated schema has it.
+export type PlayerDashboard = Answer<Dashboard>;
 
 export function readSession() {
   return request<Answer<Session>>("GET", "/auth/session");
@@ -55,6 +59,10 @@ export function startChallenge(challengeId: string, idempotencyKey: string) {
 
 export function submitFlag(challengeId: string, body: Payload<Flag>) {
   return request<Answer<Flag>>("POST", `/challenges/${encodeURIComponent(challengeId)}/flag`, { body });
+}
+
+export function readPlayerDashboard() {
+  return request<PlayerDashboard>("GET", "/dashboard/player");
 }
 
 export function readTeamRewards() {

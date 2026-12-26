@@ -40,7 +40,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 import playwright
 import yaml
@@ -58,6 +58,9 @@ from ..integration.h7.seat import players_machine
 from ..integration.h7.secret import Secret, opened
 from ..integration.harness import (
     BROWSER_IMAGE,
+    CALLBACK_WEB,
+    LIFECYCLE_WEB,
+    MANAGEMENT_PORT,
     STREAMING_WEB,
     STREAMING_WEB_PORT,
     Player,
@@ -413,6 +416,9 @@ class Person:
         self.account = account
         self.context = context
         self.page = context.new_page()
+        # Set by a way that paused the page's clock (screens.py, `provisioning`): whatever needs
+        # the page's timers afterwards starts it again.
+        self.clock_stopped = False
         self._console: list[str] = []
         self.page.on("console", lambda message: self._console.append(message.text))
 
@@ -514,6 +520,13 @@ class Person:
 # --- the stack a browser test plays on (T11-R2) ---------------------------------------------------
 
 GAME = STREAMING_WEB
+CALLBACK_GAME = CALLBACK_WEB
+LIFECYCLE_GAME = LIFECYCLE_WEB
+# A minigame serves at most one challenge of an event (sdk-contract-v1.md §3.2), so an event with
+# more callback challenges than one installs the callback image again under further ids.
+CALLBACK_GAME_TWO = f"{CALLBACK_WEB}-two"
+CALLBACK_GAME_THREE = f"{CALLBACK_WEB}-three"
+CALLBACK_GAMES = (CALLBACK_GAME, CALLBACK_GAME_TWO, CALLBACK_GAME_THREE)
 GAME_VERSION = "1.0.0"
 DOOR = "stream"
 # The import's first password is the user name (h7/event.py, `Player.join`). Each name is the
@@ -571,6 +584,263 @@ def event_document() -> str:
     return yaml.safe_dump(event, sort_keys=False)
 
 
+# --- the run a module plays on (M4 Task 16, PLAN-T16-004, 014, 015) ---------------------------
+
+
+@dataclass(frozen=True)
+class Event:
+    """An event a module names: its identity, the fixture games it needs, and its document."""
+
+    key: str
+    games: tuple[str, ...]
+    document: Callable[[], str]
+
+
+@dataclass(frozen=True)
+class Setup:
+    """What a module needs of the run: its event, the phase it is left in (`created` is left for the
+    test to start), and the roster, each team a tuple of names, the first its captain."""
+
+    event: Event
+    phase: Literal["created", "running"] = "running"
+    roster: tuple[tuple[str, ...], ...] = tuple((name,) for name in NAMES)
+
+
+def _challenge(
+    key: str,
+    order: int,
+    game: str,
+    label: str | None,
+    *,
+    depends: tuple[str, ...] = (),
+    title: dict[str, str] | None = None,
+    text: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """`label` is None for a game with no web surface, which may set none (§3.4, check 14)."""
+    produces = [] if game in CALLBACK_GAMES else [{"name": "flag", "type": "token"}]
+    minigame = {"id": game, "version": ">=1.0,<2.0"}
+    if label is not None:
+        minigame["host_label"] = label
+    return {
+        "id": key,
+        "order": order,
+        "title": title or {"en": f"Title of {key}"},
+        "text": text or {"en": f"Text of {key}"},
+        "minigame": minigame,
+        "points": 100,
+        "depends_on": list(depends),
+        "rewards": {"produces": produces, "consumes": []},
+    }
+
+
+def _document(
+    key: str,
+    challenges: list[dict[str, Any]],
+    *,
+    unlock: str = "manual",
+    name: dict[str, str] | None = None,
+    story: dict[str, str] | None = None,
+) -> str:
+    event = {
+        "schema_version": 1,
+        "contract": ">=0.1,<1.0",
+        "id": key,
+        "version": "0.1.0",
+        "name": name or {"en": f"Event {key}"},
+        "story": story or {"en": f"The story of {key}."},
+        "scoring": "challenge",
+        "unlock_mode": unlock,
+        "participation_mode": "teams",
+        "theme": "default",
+        "challenges": challenges,
+    }
+    return yaml.safe_dump(event, sort_keys=False, allow_unicode=True)
+
+
+BASE = Event("base", (GAME,), event_document)
+# A row in every state across its teams: a callback game's two challenges (the second behind the
+# first), and the lifecycle game's, which a switch can make fail.
+STATES = Event(
+    "states",
+    (CALLBACK_GAME, CALLBACK_GAME_TWO, LIFECYCLE_GAME),
+    lambda: _document(
+        "states",
+        [
+            _challenge(
+                "cb-one",
+                1,
+                CALLBACK_GAME,
+                "cbone",
+                title={"en": "The stable door"},
+                text={"en": "Open the stable door."},
+            ),
+            _challenge(
+                "cb-two",
+                2,
+                CALLBACK_GAME_TWO,
+                "cbtwo",
+                depends=("cb-one",),
+                title={"en": "The cellar"},
+                text={"en": "Find the cellar."},
+            ),
+            _challenge(
+                "life",
+                3,
+                LIFECYCLE_GAME,
+                None,
+                title={"en": "The dairy"},
+                text={"en": "Enter the dairy."},
+            ),
+        ],
+    ),
+)
+# Guided: two challenges are eligible and one is offered, the lowest order; the third waits on the
+# first.
+GUIDED = Event(
+    "guided",
+    CALLBACK_GAMES,
+    lambda: _document(
+        "guided",
+        [
+            _challenge("g-one", 1, CALLBACK_GAME, "gone", title={"en": "First"}),
+            _challenge("g-two", 2, CALLBACK_GAME_TWO, "gtwo", title={"en": "Second"}),
+            _challenge(
+                "g-three",
+                3,
+                CALLBACK_GAME_THREE,
+                "gthree",
+                depends=("g-one",),
+                title={"en": "Third"},
+            ),
+        ],
+        unlock="guided",
+    ),
+)
+# The review's language case (PLAN-012): the event's name in English alone, a story in two languages
+# with the way in in the German one alone, the challenge's text in German alone.
+LANGUAGE = Event(
+    "language",
+    (CALLBACK_GAME,),
+    lambda: _document(
+        "language",
+        [
+            _challenge(
+                "l-one",
+                1,
+                CALLBACK_GAME,
+                "lone",
+                title={"en": "The door", "de": "Die Tür"},
+                text={"de": "Der Text steht nur auf Deutsch."},
+            )
+        ],
+        name={"en": "Language event"},
+        story={
+            "en": "An English story without the way in.",
+            "de": "Eine deutsche Geschichte. Der Weg hinein: die Tür links.",
+        },
+    ),
+)
+BASE_SETUP = Setup(BASE)
+
+
+class Switcher:
+    """The run the browser tests play on, and the one way to change it: a module names the setup it
+    needs; when the current run is another, it is finished, through the route, and a new one is
+    prepared and started through H7. Accounts live as long as the stack, reused by name, so a login
+    and an activation of one module stand for the next (PLAN-T16-014)."""
+
+    def __init__(self, stack: Stack, staff: Staff, accounts: dict[str, Account], run: str) -> None:
+        self.stack, self.staff, self.accounts = stack, staff, accounts
+        # None once the run is finished, so until the next one is prepared there is none.
+        self.run: str | None = run
+        self.setup = BASE_SETUP
+        self.installed = {GAME}
+
+    def to(self, setup: Setup) -> str:
+        if setup != self.setup or self.run is None:
+            self.retire()
+            self.setup = setup
+            self.run = self._prepare(setup)
+        return self.run
+
+    def close(self) -> tuple[bool, list[Object]]:
+        """The current run finished, as the last act of the stack. Where there is none, a switch
+        failed: what it left on the daemon is listed."""
+        if self.run is None:
+            return True, objects()
+        if self.setup.phase == "created":
+            self.staff.start(self.run)
+            self.setup = Setup(self.setup.event, "running", self.setup.roster)
+        run, self.run = self.run, None
+        return finish(self.staff, run)
+
+    def retire(self) -> None:
+        through, still = self.close()
+        assert through and still == [], f"the run was not finished: {still}"
+
+    def _install(self, game: str) -> None:
+        if game in self.installed:
+            return
+        reference = self.stack.images[CALLBACK_GAME if game in CALLBACK_GAMES else game]
+        pulled = pull(self.stack, reference, time.monotonic() + PULLING_SECONDS)
+        assert pulled["digest"] == reference.rsplit("@", 1)[1], pulled
+        with tempfile.TemporaryDirectory() as manifests:
+            drop_in(Path(manifests), reference, game)
+            installed = self.staff.install(Path(manifests))
+        assert installed["errors"] == [], installed
+        assert f"minigame/{game}/{GAME_VERSION}" in installed["installed"], installed
+        self.installed.add(game)
+
+    def _prepare(self, setup: Setup) -> str:
+        for game in setup.event.games:
+            self._install(game)
+        run = self.staff.prepare(setup.event.document())
+        names = sorted({name for team in setup.roster for name in team})
+        people = self.staff.enrol(run, *names)
+        for name in names:
+            known = self.accounts.setdefault(
+                name, Account(name, people[name]["user_id"], Secret(name))
+            )
+            assert known.user_id == people[name]["user_id"], (
+                f"{name} is another account than before"
+            )
+        for team in setup.roster:
+            self.staff.team(run, f"Team {team[0]}", *[people[name]["user_id"] for name in team])
+        if setup.phase == "running":
+            self.staff.start(run)
+        return run
+
+    def game_container(self, game: str) -> str:
+        """The one container the agent made for `game` in the current run."""
+        found = [
+            each.id
+            for each in objects()
+            if (each.kind, each.run, each.game, each.part) == ("container", self.run, game, "main")
+        ]
+        assert len(found) == 1, found
+        return found[0]
+
+    def in_game(self, game: str, path: str) -> dict[str, Any]:
+        """One authenticated POST to a fixture game's own test hook, made from inside its container,
+        where its management credential is; the status and the body."""
+        call = (
+            "import json, sys, urllib.request, urllib.error\n"
+            "token = open('/run/gameframework/management-token').read().strip()\n"
+            "url = 'http://127.0.0.1:8080' + sys.argv[1]\n"
+            "request = urllib.request.Request(url, method='POST', data=b'',\n"
+            "    headers={'Authorization': 'Bearer ' + token})\n"
+            "try:\n"
+            "    response = urllib.request.urlopen(request, timeout=60)\n"
+            "    status, body = response.status, response.read()\n"
+            "except urllib.error.HTTPError as error:\n"
+            "    status, body = error.code, error.read()\n"
+            "print(json.dumps({'status': status, 'body': json.loads(body or b'null')}))\n"
+        )
+        out = docker("exec", self.game_container(game), "python", "-c", call, path).stdout
+        answer: dict[str, Any] = json.loads(out)
+        return answer
+
+
 @dataclass
 class BrowserStack:
     """The started run a browser test plays on, and the browser on the players' network."""
@@ -578,10 +848,10 @@ class BrowserStack:
     stack: Stack
     players: Player
     staff: Staff
-    run: str
     accounts: dict[str, Account]
     chromium: Chromium
     game: str  # the game's origin
+    switcher: Switcher
 
 
 def first_administrator(stack: Stack) -> tuple[str, Secret[str]]:
@@ -609,14 +879,38 @@ def operator(stack: Stack, admin: Seated, supervisor: Seated, runs: set[str]) ->
     return Staff(stack, admin, supervisor, runs)
 
 
-def drop_in(manifests: Path, reference: str) -> None:
+def fixture_manifest(name: str, reference: str) -> dict[str, Any]:
+    """A fixture game's manifest as a drop-in: `streaming-web` is the base event's, the callback and
+    the lifecycle games are those of the player page's runs (M4 Task 16)."""
+    if name == GAME:
+        return game_manifest(reference)
+    return {
+        "schema_version": 1,
+        "contract": ">=0.1,<1.0",
+        "id": name,
+        "version": GAME_VERSION,
+        "name": {"en": name},
+        "description": {"en": f"The suites' {name} fixture."},
+        "image": reference,
+        "solve_mode": "callback" if name in CALLBACK_GAMES else "flag",
+        "http": {"port": MANAGEMENT_PORT, "player_facing": name in CALLBACK_GAMES},
+        "tcp_ports": [],
+        "rewards": {
+            "consumes": [],
+            "produces": [] if name in CALLBACK_GAMES else [{"name": "flag", "type": "token"}],
+        },
+        "resources": RESOURCES,
+    }
+
+
+def drop_in(manifests: Path, reference: str, name: str = GAME) -> None:
     """The game's manifest in `manifests`, as an operator lays it out. A temporary directory is its
     owner's alone, and `compose cp` of its contents gives the backend's drop-in directory its mode:
     the backend's user reads it as a repository's, whatever the umask made of each part."""
-    game = manifests / GAME
+    game = manifests / name
     game.mkdir()
     manifest = game / "minigame.yaml"
-    manifest.write_text(yaml.safe_dump(game_manifest(reference)))
+    manifest.write_text(yaml.safe_dump(fixture_manifest(name, reference)))
     for directory in (manifests, game):
         os.chmod(directory, 0o755)
     os.chmod(manifest, 0o644)
@@ -674,12 +968,16 @@ def browser_stack(tell: Callable[[str], None]) -> Generator[BrowserStack]:
                         run, accounts = prepare(stack, staff)
                         game = f"https://{DOOR}.{REQUIRED['GF_EVENT_DOMAIN']}"
                         name = f"{stack.project}-browser"
+                        switcher = Switcher(stack, staff, accounts, run)
                         with chromium(name, players.network, players.proxy_address) as browser:
-                            yield BrowserStack(stack, players, staff, run, accounts, browser, game)
-                        through, still = finish(staff, run)
+                            yield BrowserStack(
+                                stack, players, staff, accounts, browser, game, switcher
+                            )
+                        run = switcher.run
+                        through, still = switcher.close()
                         cleared = through and still == []
                         if not cleared:
-                            jobs = staff.jobs("finish", run)
+                            jobs = [] if run is None else staff.jobs("finish", run)
                             unfinished = f"the finish left the run: {jobs}; still there: {still}"
                     finally:
                         admin.leave()

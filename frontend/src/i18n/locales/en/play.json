@@ -1,1 +1,37 @@
-{}
+{
+  "page": {
+    "title": "Your page",
+    "refresh": "Refresh",
+    "refreshing": "Refreshing",
+    "tryAgain": "Try again",
+    "noTeam": "You are not in a team yet. Ask a member of staff.",
+    "noRun": "No event was found. Ask a member of staff.",
+    "noRows": "The challenges appear when the event begins.",
+    "kept": "You see the last state it showed.",
+    "loading": "Loading"
+  },
+  "story": { "heading": "The story" },
+  "challenges": { "heading": "Challenges", "reloaded": "The list was reloaded." },
+  "row": {
+    "game": "Game:",
+    "requires": "Requires:",
+    "solved": "solved {{time}}",
+    "start": "Start",
+    "starting": "Starting",
+    "showText": "Show text",
+    "failed": "Preparing this challenge failed. Tell a member of staff."
+  },
+  "state": {
+    "locked": "Locked",
+    "startable": "Startable",
+    "provisioning": "Being prepared",
+    "active": "Active",
+    "provision_failed": "Failed",
+    "solved": "Solved"
+  },
+  "rail": { "solved": "Solved", "count": "{{solved}}/{{total}}" },
+  "run": {
+    "chip": "Event {{status}}",
+    "status": { "created": "created", "running": "running", "paused": "paused", "finished": "finished" }
+  }
+}

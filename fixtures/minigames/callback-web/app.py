@@ -20,6 +20,12 @@ Two management-authenticated test hooks stand in for the game noticing a win:
 - `...&mode=drop`: send the same request and read nothing of the answer — the response a game
   never saw — then close the connection.
 
+Two more hold a provision until a test releases it (M4 Task 16: the page's "being prepared" must be
+observed): `POST /internal/test/hold` makes every provision that follows answer `provisioning` on
+`/internal/status` and nothing else, and `POST /internal/test/release` ends the hold and the state
+of every team held by it. The report is held the same way by its nature: it leaves when a test fires
+it.
+
 `GET /internal/test/state` answers what the image holds for TLS (the number of CA certificates the
 default context loads) and, per team, the callback's URL and whether a token was received: never
 the token itself. Nothing is ever logged but the endpoint, the team and the status: no token, no
@@ -42,6 +48,9 @@ HANDLE = re.compile(r"^[a-z][a-z0-9-]{1,27}$")
 TEAMS: dict[str, dict] = {}
 # Kept past teardown, for the test hooks only.
 CALLBACKS: dict[str, dict] = {}
+# Whether provisions that follow are held, and the teams that one holds.
+HOLD = {"on": False}
+HELD: set[str] = set()
 
 
 def token() -> bytes:
@@ -148,16 +157,26 @@ class Game(BaseHTTPRequestHandler):
             return self.reply(200, {"ca_certificates": stats["x509_ca"], "callbacks": kept})
         team = parse_qs(url.query).get("team_id", [None])[0]
         if team is None:
-            teams = [{"team_id": t, "state": "ready"} for t in TEAMS]
+            teams = [
+                {"team_id": t, "state": "provisioning" if t in HELD else "ready"} for t in TEAMS
+            ]
             return self.reply(200, {"state": "ok", "teams": teams})
         if team not in TEAMS:
             return self.reply(404, None, team)
-        self.reply(200, {"team_id": team, "state": "ready"}, team)
+        state = "provisioning" if team in HELD else "ready"
+        self.reply(200, {"team_id": team, "state": state}, team)
 
     def do_POST(self) -> None:
         url = urlparse(self.path)
         if url.path == "/internal/test/fire":
             return self.fire(url)
+        if url.path in ("/internal/test/hold", "/internal/test/release"):
+            if not self.authorized():
+                return self.reply(401, None)
+            HOLD["on"] = url.path.endswith("/hold")
+            if not HOLD["on"]:
+                HELD.clear()
+            return self.reply(200, {"hold": HOLD["on"]})
         if url.path not in ("/internal/provision", "/internal/teardown"):
             return self.reply(404, None)
         if not self.authorized():
@@ -169,12 +188,15 @@ class Game(BaseHTTPRequestHandler):
         if url.path == "/internal/teardown":
             team = str(body.get("team_id"))
             TEAMS.pop(team, None)
+            HELD.discard(team)
             return self.reply(200, {"state": "removed"}, team)
         if not valid(body):
             return self.reply(400, None)
         team = body["team_id"]
         TEAMS[team] = {"handle": body["team_handle"], "players": len(body["players"])}
         CALLBACKS[team] = body["callback"]
+        if HOLD["on"]:
+            HELD.add(team)
         self.reply(202, {"state": "provisioning"}, team)
 
     def fire(self, url: ParseResult) -> None:

@@ -47,6 +47,10 @@ class DashboardTeamOut(BaseModel):
 
 
 class PlayerDashboardResponse(BaseModel):
+    """`user_id` is the caller's own id: the texts differ per reader (`{{player.handle}}`), so a
+    page publishes an answer only for the user it shows (api-surface.md §2.15)."""
+
+    user_id: str
     event: EventResponse
     challenges: list[ParticipantItem]
     team: DashboardTeamOut | None
@@ -116,6 +120,7 @@ def get_player_dashboard(
     ]
     occupying = [item for item in items if item.state.value in _OCCUPYING]
     return PlayerDashboardResponse(
+        user_id=str(auth.user.id),
         event=event_body(db, run, auth.user, team),
         challenges=items,
         team=(

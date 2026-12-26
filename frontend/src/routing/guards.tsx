@@ -8,7 +8,7 @@ import { destination, type Route } from "./routes";
 
 export type Screens = Readonly<Record<string, () => ReactNode>>;
 
-function SessionLoading() {
+export function SessionLoading() {
   const { t } = useTranslation("auth");
   return <div role="status" aria-label={t("session.loading")} className="mx-auto mt-16 size-8 animate-spin rounded-full border-2 border-border border-t-primary motion-reduce:animate-none" />;
 }

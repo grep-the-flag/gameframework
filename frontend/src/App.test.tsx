@@ -4,12 +4,26 @@ import App from "./App";
 import i18n from "./i18n";
 import indexHtml from "../index.html?raw";
 import { answer, createFakeFetch } from "./test/fetch";
+import { dashboard, entry } from "./test/play";
 
-// The shell reads the session when it mounts (M4 Task 13): a live participant's, so the scaffold's
-// page shows at /.
+// The shell reads the session when it mounts (M4 Task 13): a live participant's, so the player page
+// shows at / and reads the aggregate (M4 Task 16).
 beforeEach(() => {
-  const session = { user_id: "u-a", role: "player", team_id: null, is_captain: false, must_change_password: false };
-  vi.stubGlobal("fetch", createFakeFetch({ "GET /api/v1/auth/session": [answer.json(session)] }).fetch);
+  const session = {
+    user_id: "u-a",
+    username: "ada",
+    display_name: null,
+    preferred_language: "en",
+    role: "player",
+    team_id: "t-1",
+    is_captain: false,
+    must_change_password: false,
+  };
+  const fake = createFakeFetch({
+    "GET /api/v1/auth/session": [answer.json(session)],
+    "GET /api/v1/dashboard/player": [answer.json(dashboard({ challenges: [entry(1, "locked")] }))],
+  });
+  vi.stubGlobal("fetch", fake.fetch);
 });
 
 // A second language, in this test's own setup, with a title of its own: with the English fallback
@@ -20,9 +34,10 @@ afterEach(async () => {
   await act(() => i18n.changeLanguage("en"));
 });
 
-test("renders the translated app title", async () => {
+test("shows the player page to a live participant", async () => {
   render(<App />);
-  expect(await screen.findByRole("heading", { name: "Gameframework" })).toBeInTheDocument();
+  expect(await screen.findByRole("region", { name: "The story" })).toBeInTheDocument();
+  expect(await screen.findByRole("region", { name: "Challenges" })).toBeInTheDocument();
 });
 
 test("the document's title is the translated app.title", async () => {

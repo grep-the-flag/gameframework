@@ -47,6 +47,8 @@ class TeamRewardOut(BaseModel):
 
 
 class TeamRewardsResponse(BaseModel):
+    # The caller, so a page shows the loot only for the account it shows (§2.7).
+    user_id: str
     items: list[TeamRewardOut]
 
 
@@ -92,4 +94,4 @@ def team_rewards(
                 value=project(json.loads(stored), reward.type, Direction.produces),
             )
         )
-    return TeamRewardsResponse(items=items)
+    return TeamRewardsResponse(user_id=str(auth.user.id), items=items)

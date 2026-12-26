@@ -51,7 +51,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from ..integration.h7.clearing import Images, clear, last_words, sweep
 from ..integration.h7.event import FINISH_SECONDS, PROVISIONED_SECONDS, ROUTED_SECONDS, Staff
 from ..integration.h7.look import Object, objects
-from ..integration.h7.person import Answer, until
+from ..integration.h7.person import Answer, Machine, until
 from ..integration.h7.person import Person as Seated
 from ..integration.h7.released import PULLING_SECONDS, pull
 from ..integration.h7.seat import players_machine
@@ -527,6 +527,10 @@ LIFECYCLE_GAME = LIFECYCLE_WEB
 CALLBACK_GAME_TWO = f"{CALLBACK_WEB}-two"
 CALLBACK_GAME_THREE = f"{CALLBACK_WEB}-three"
 CALLBACK_GAMES = (CALLBACK_GAME, CALLBACK_GAME_TWO, CALLBACK_GAME_THREE)
+# The lifecycle image again, as a flag game that also earns its team a key pair (M4 Task 17).
+LOOT_GAME = f"{LIFECYCLE_WEB}-loot"
+# The image of each game installed under an id other than its image's name.
+IMAGE_OF = {**dict.fromkeys(CALLBACK_GAMES, CALLBACK_GAME), LOOT_GAME: LIFECYCLE_GAME}
 GAME_VERSION = "1.0.0"
 DOOR = "stream"
 # The import's first password is the user name (h7/event.py, `Player.join`). Each name is the
@@ -543,6 +547,14 @@ ROSTER = (*NAMES, *FIRST_CHANGE)
 FIRST_PASSWORD = "handed-over-by-the-admin"
 OWN_PASSWORD = "chosen-by-supervisor"
 RESOURCES = {"cpu": "0.5", "memory": "128M", "pids": 64}
+
+
+def _produces(game: str) -> list[dict[str, str]]:
+    """What a fixture game's manifest and the challenge that runs it both declare it produces."""
+    if game in CALLBACK_GAMES:
+        return []
+    flag = [{"name": "flag", "type": "token"}]
+    return flag + [{"name": "player_key", "type": "ssh_keypair"}] if game == LOOT_GAME else flag
 
 
 def game_manifest(reference: str) -> dict[str, Any]:
@@ -625,7 +637,6 @@ def _challenge(
     text: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """`label` is None for a game with no web surface, which may set none (§3.4, check 14)."""
-    produces = [] if game in CALLBACK_GAMES else [{"name": "flag", "type": "token"}]
     minigame = {"id": game, "version": ">=1.0,<2.0"}
     if label is not None:
         minigame["host_label"] = label
@@ -637,7 +648,7 @@ def _challenge(
         "minigame": minigame,
         "points": 100,
         "depends_on": list(depends),
-        "rewards": {"produces": produces, "consumes": []},
+        "rewards": {"produces": _produces(game), "consumes": []},
     }
 
 
@@ -749,6 +760,19 @@ LANGUAGE = Event(
     ),
 )
 BASE_SETUP = Setup(BASE, roster=tuple((name,) for name in ROSTER))
+# A flag game whose solve earns loot, and a second row no test solves, so that the run stays open:
+# a callback game's, since a reward's name is produced once in an event.
+LOOT = Event(
+    "loot",
+    (LOOT_GAME, CALLBACK_GAME),
+    lambda: _document(
+        "loot",
+        [
+            _challenge("safe", 1, LOOT_GAME, None, title={"en": "The safe"}),
+            _challenge("loft", 2, CALLBACK_GAME, "loft", title={"en": "The loft"}),
+        ],
+    ),
+)
 
 
 class Switcher:
@@ -795,7 +819,7 @@ class Switcher:
     def _install(self, game: str) -> None:
         if game in self.installed:
             return
-        reference = self.stack.images[CALLBACK_GAME if game in CALLBACK_GAMES else game]
+        reference = self.stack.images[IMAGE_OF.get(game, game)]
         pulled = pull(self.stack, reference, time.monotonic() + PULLING_SECONDS)
         assert pulled["digest"] == reference.rsplit("@", 1)[1], pulled
         with tempfile.TemporaryDirectory() as manifests:
@@ -866,6 +890,7 @@ class BrowserStack:
     chromium: Chromium
     game: str  # the game's origin
     switcher: Switcher
+    machine: Machine  # where people sit, with its own `ssh` tools
 
 
 def first_administrator(stack: Stack) -> tuple[str, Secret[str]]:
@@ -909,10 +934,7 @@ def fixture_manifest(name: str, reference: str) -> dict[str, Any]:
         "solve_mode": "callback" if name in CALLBACK_GAMES else "flag",
         "http": {"port": MANAGEMENT_PORT, "player_facing": name in CALLBACK_GAMES},
         "tcp_ports": [],
-        "rewards": {
-            "consumes": [],
-            "produces": [] if name in CALLBACK_GAMES else [{"name": "flag", "type": "token"}],
-        },
+        "rewards": {"consumes": [], "produces": _produces(name)},
         "resources": RESOURCES,
     }
 
@@ -985,7 +1007,7 @@ def browser_stack(tell: Callable[[str], None]) -> Generator[BrowserStack]:
                         switcher = Switcher(stack, staff, accounts, run)
                         with chromium(name, players.network, players.proxy_address) as browser:
                             yield BrowserStack(
-                                stack, players, staff, accounts, browser, game, switcher
+                                stack, players, staff, accounts, browser, game, switcher, machine
                             )
                         run = switcher.run
                         through, still = switcher.close()

@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import type { PlayerDashboard } from "@/api/endpoints";
 import type { ApiProblem } from "@/api/problem";
 import { pickText } from "@/i18n/content";
@@ -54,7 +55,7 @@ function Again({ label, refreshing, onClick }: { label: string; refreshing: bool
 export function PlayerPage() {
   const { t } = useTranslation("play");
   const { view } = useSession();
-  const { page, refreshing, starting, refusal, held, refresh, start } = usePlayerDashboard();
+  const { page, refreshing, starting, refusal, held, refresh, start, submit, submitting, flagRefusal, unread } = usePlayerDashboard();
   const shown = page.status === "shown" ? page.dashboard : null;
   const languages = [view.status === "live" ? view.session.preferred_language : null, shown?.event.run.language_default];
   const withTeam = shown !== null && shown.team !== null;
@@ -118,23 +119,32 @@ export function PlayerPage() {
             notice={<Kept problem={failure} className="mx-4 my-2" />}
             onStart={start}
             onRefresh={refresh}
+            flags={{ submitting, refusal: flagRefusal, onSubmit: submit }}
+            unread={unread}
           />
         )}
       </div>
-      {entries.length > 0 && <Rail entries={entries} />}
+      <Rail entries={entries} unread={unread} />
     </div>
   );
 }
 
-// "Solved x of y", counted from the served states (Q16); the team block and the way to the loot
-// join it with Tasks 17 and 18.
-function Rail({ entries }: { entries: PlayerDashboard["challenges"] }) {
+// "Solved x of y", counted from the served states where there are rows, and the way to the team's
+// loot, there for every page with a team (Q16); the team block joins it with Task 18.
+function Rail({ entries, unread }: { entries: PlayerDashboard["challenges"]; unread: string | null }) {
   const { t } = useTranslation("play");
-  const solved = entries.filter((entry) => entry.state === "solved").length;
+  const solved = entries.filter((entry) => entry.state === "solved" || entry.id === unread).length;
   return (
     <aside className="rounded-lg border border-border bg-card p-5">
-      <div className="text-2xl font-bold">{t("rail.count", { solved, total: entries.length })}</div>
-      <div className="text-xs uppercase tracking-wide text-muted-foreground">{t("rail.solved")}</div>
+      {entries.length > 0 && (
+        <>
+          <div className="text-2xl font-bold">{t("rail.count", { solved, total: entries.length })}</div>
+          <div className="text-xs uppercase tracking-wide text-muted-foreground">{t("rail.solved")}</div>
+        </>
+      )}
+      <Link to="/loot" className="mt-3 block text-sm underline">
+        {t("rail.loot")}
+      </Link>
     </aside>
   );
 }

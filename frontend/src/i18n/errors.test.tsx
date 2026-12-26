@@ -31,6 +31,11 @@ describe("the map of codes (Q8)", () => {
     run_not_running: "runNotRunning",
     team_occupied: "teamOccupied",
     challenge_not_offered: "challengeNotOffered",
+    flag_incorrect: "flagIncorrect",
+    rate_limited: "rateLimited",
+    run_paused: "runPaused",
+    challenge_not_active: "challengeNotActive",
+    solve_mode_mismatch: "solveModeMismatch",
   };
 
   test("names every code of both unions", () => {

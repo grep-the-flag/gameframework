@@ -7,8 +7,8 @@ import { expect } from "vitest";
 import states from "../routing/states.json";
 import type { PlayerDashboard } from "../api/endpoints";
 import { answer } from "./fetch";
-import { AGGREGATE, dashboard, entry, served as aggregate } from "./play";
-import { CSRF, LOGIN, PASSWORD, PRIVACY, SESSION, live, loadApp, loadShell, ok, restricted, signedOut, staff } from "./shell";
+import { AGGREGATE, FLAG, dashboard, entry, served as aggregate } from "./play";
+import { CSRF, LOGIN, PASSWORD, PRIVACY, REWARDS, SESSION, live, loadApp, loadShell, ok, restricted, signedOut, staff } from "./shell";
 
 export type State = { id: string; route: string };
 export type Way = (state: State) => Promise<{ served: readonly string[] }>;
@@ -253,6 +253,7 @@ export const ways: Record<string, Way> = {
     return { served: servedOf(body) };
   },
   ...playWays(),
+  ...lootWays(),
 };
 
 // The caller's username as `live()` serves it, which the user menu's trigger shows.
@@ -268,6 +269,34 @@ function servedOf(body: PlayerDashboard): string[] {
     lines.push(String(item.points));
   }
   return [...lines, ...maps.flatMap((map) => Object.values(map))].filter((line) => line !== "");
+}
+
+// A flag typed into the one field shown, and submitted.
+async function submitFlag() {
+  fireEvent.change(await screen.findByRole("textbox", { name: /Flag/ }), { target: { value: "not-a-flag" } });
+  fireEvent.click(screen.getByRole("button", { name: /Submit/ }));
+}
+const submitting = (answered: ReturnType<typeof answer.json>) => ({ [CSRF]: [answer.csrf("tok", "u-a")],[FLAG("c3")]: [answered] });
+
+// The loot view's states (M4 Task 17), each served as the rewards read answers.
+function lootWays(): Record<string, Way> {
+  const items = [
+    { challenge_id: "c1", name: "terminal_flag", type: "token", value: "gf_synthetic" },
+    { challenge_id: "c2", name: "stall_door", type: "ssh_keypair", value: { private_key: "private half", public_key: "public half" } },
+  ];
+  const lines = items.flatMap((item) => [item.name, ...(typeof item.value === "string" ? [item.value] : Object.entries(item.value).flat())]);
+  const on =
+    (rewards: ReturnType<typeof answer.json>, wait: () => Promise<unknown>, served: string[] = []): Way =>
+    async (state) => {
+      await open(state, { [SESSION]: [live()], [REWARDS]: [rewards] });
+      await wait();
+      return { served: [USERNAME, ...served] };
+    };
+  return {
+    "loot.items": on(answer.json({ user_id: "u-a", items }), () => screen.findByText("gf_synthetic"), lines),
+    "loot.empty": on(answer.json({ user_id: "u-a", items: [] }), () => screen.findByText(/no loot yet/)),
+    "loot.read-failed": on(answer.problem(409, "run_not_running", { run_status: "created" }), () => screen.findByRole("alert")),
+  };
 }
 
 // The states of the player page (M4 Task 16): each served as the aggregate, reached through the
@@ -292,6 +321,27 @@ function playWays(): Record<string, Way> {
     "play.row-provision-failed": on(rows(entry(3, "provision_failed")), () => screen.findByRole("alert")),
     "play.row-active": on(rows(entry(3, "active", { accepts_flag: false })), row("Challenge 3")),
     "play.row-solved": on(rows(entry(1, "solved")), row("Challenge 1")),
+    // The field, drawn with a refusal at it.
+    "play.row-active-flag-field": async (state) => {
+      const body = rows(entry(3, "active"));
+      await open(state, { [SESSION]: [live()], [AGGREGATE]: [aggregate(body)], ...submitting(answer.problem(422, "flag_incorrect")) });
+      await submitFlag();
+      await screen.findByText(/That is not the right flag/);
+      return { served: servedOf(body) };
+    },
+    // Solved by the answer to the flag, and the read that follows it failed.
+    "play.row-solved-unread": async (state) => {
+      const body = rows(entry(3, "active"));
+      await open(state, {
+        [SESSION]: [live()],
+        [AGGREGATE]: [aggregate(body), answer.problem(503, "internal_error")],
+        ...submitting(answer.json({ state: "solved" })),
+      });
+      await submitFlag();
+      await screen.findByRole("alert");
+      expect(screen.queryByRole("textbox")).toBeNull();
+      return { served: servedOf(body) };
+    },
     "play.row-solved-open": async (state) => {
       const body = rows(entry(1, "solved"));
       await open(state, { [SESSION]: [live()], [AGGREGATE]: [aggregate(body)] });

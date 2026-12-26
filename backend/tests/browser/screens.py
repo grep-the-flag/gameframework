@@ -240,6 +240,91 @@ def solved_open(person: Person, route: str) -> None:
     _visible("the served text", person.page.get_by_text("Text of 1"))
 
 
+FLAG = "**/api/v1/challenges/*/flag"
+REWARDS = "**/api/v1/me/team/rewards"
+
+
+def _submit_a_flag(person: Person) -> None:
+    """A flag typed into the one field shown, and submitted."""
+    page = person.page
+    act(
+        "typing a flag",
+        lambda: page.get_by_role("textbox", name="Flag").fill("not-a-flag", timeout=ACTION_MS),
+    )
+    act(
+        "submitting",
+        lambda: page.get_by_role("button", name="Submit").click(timeout=ACTION_MS),
+    )
+
+
+def _flag_field(person: Person, route: str, reads: list[tuple[int, dict[str, Any]]]) -> None:
+    """The page of an active challenge that takes a flag, its aggregate answered by `reads`."""
+    _page(person, route, reads, lambda page: page.get_by_role("textbox", name="Flag"))
+
+
+def _open_challenge(person: Person) -> dict[str, Any]:
+    return _dashboard(person, _entry(3, "active", accepts_flag=True))
+
+
+def flag_field(person: Person, route: str) -> None:
+    """The field, drawn with a refusal at it: the route's own answer is made in the browser."""
+    _answers(person.page, FLAG, [(422, _problem(422, "flag_incorrect"))])
+    _flag_field(person, route, [(200, _open_challenge(person))])
+    _submit_a_flag(person)
+    _visible("the refusal at the field", person.page.get_by_text("That is not the right flag."))
+
+
+def solved_unread(person: Person, route: str) -> None:
+    """Solved by the answer to the flag, and the read that follows it failed."""
+    _answers(person.page, FLAG, [(200, {"state": "solved"})])
+    _flag_field(
+        person, route, [(200, _open_challenge(person)), (503, _problem(503, "internal_error"))]
+    )
+    _submit_a_flag(person)
+    _visible("the failure beside the page", person.page.get_by_role("alert"))
+
+
+# Synthetic loot: a one-line token, and a key pair whose private half ends in a newline.
+LOOT = [
+    {"challenge_id": "c1", "name": "terminal_flag", "type": "token", "value": "gf_synthetic"},
+    {
+        "challenge_id": "c2",
+        "name": "stall_door",
+        "type": "ssh_keypair",
+        "value": {
+            "private_key": "-----BEGIN SYNTHETIC KEY-----\nc3ludGhldGlj\n-----END-----\n",
+            "public_key": "ssh-ed25519 AAAAsynthetic stall@synthetic",
+        },
+    },
+]
+
+
+def _loot(
+    person: Person,
+    route: str,
+    status: int,
+    body: dict[str, Any],
+    waits: Callable[[Page], Locator],
+) -> None:
+    """A signed-in person whose loot read is answered in the browser, and what shows then."""
+    person.log_in()
+    _answers(person.page, REWARDS, [(status, body)])
+    _go(person, route)
+    _visible("the view's state", waits(person.page))
+
+
+def _held_loot(items: list[dict[str, Any]], waits: Callable[[Page], Locator]) -> Way:
+    def way(person: Person, route: str) -> None:
+        _loot(person, route, 200, {"user_id": person.account.user_id, "items": items}, waits)
+
+    return way
+
+
+def loot_read_failed(person: Person, route: str) -> None:
+    refused = _problem(409, "run_not_running", run_status="created")
+    _loot(person, route, 409, refused, _role("button", "Try again"))
+
+
 def _stop_the_clock(page: Page) -> None:
     """An installed clock still runs until it is paused; the pause must lie ahead of it."""
     page.clock.pause_at(page.evaluate("() => Date.now()") / 1000 + 1)
@@ -494,6 +579,11 @@ WAYS: dict[str, Way] = {
     "play.row-active": _shown([_entry(3, "active")], _text("Text of 3")),
     "play.row-solved": _shown([_entry(1, "solved")], _text("Show text")),
     "play.row-solved-open": solved_open,
+    "play.row-active-flag-field": flag_field,
+    "play.row-solved-unread": solved_unread,
+    "loot.items": _held_loot(LOOT, _text("terminal_flag")),
+    "loot.empty": _held_loot([], _text("no loot yet")),
+    "loot.read-failed": loot_read_failed,
     "play.read-refused-keeps-page": read_refused_keeps_page,
     "play.first-read-failed": first_read_failed,
     "play.no-team": _shown([], _text("not in a team yet"), team=False),

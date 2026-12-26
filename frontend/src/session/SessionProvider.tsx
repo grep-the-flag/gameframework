@@ -36,7 +36,9 @@ const NAMES_SESSION: ReadonlySet<string> = new Set([
 const NO_SESSION: ReadonlySet<string> = new Set(["session_required", "session_invalid", "session_cookie_ambiguous"]);
 const SESSION_ROUTE = "/auth/session";
 const LOGIN = "/auth/login";
-const AGGREGATE = "/dashboard/player";
+// The reads whose answer names its reader: after one the session is read, since the cookie is shared
+// between tabs and the account may have changed (PLAN-T16-019; M4 Task 17).
+const NAMING_READS: ReadonlySet<string> = new Set(["/dashboard/player", "/me/team/rewards"]);
 
 function asProblem(error: unknown): ApiProblem {
   return error instanceof ApiProblem ? error : new ApiProblem({ status: 0, code: "no_answer" });
@@ -201,9 +203,9 @@ function createOwner() {
           show(null);
           keep(null);
           publish({ view: { status: "signed-out", ended: false }, held: false });
-        } else if (method === "GET" && route === AGGREGATE) read();
+        } else if (method === "GET" && NAMING_READS.has(route)) read();
       } else if (NAMES_SESSION.has(problem.code)) hold();
-      else if (method === "GET" && route === AGGREGATE) read();
+      else if (method === "GET" && NAMING_READS.has(route)) read();
     },
     tokenRefused(problem, sentIn) {
       if (!NAMES_SESSION.has(problem.code) || !isCurrent(sentIn)) return;

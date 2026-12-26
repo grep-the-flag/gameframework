@@ -18,6 +18,7 @@ export const LOGOUT = `POST ${API}/auth/logout`;
 export const PASSWORD = `POST ${API}/auth/password`;
 export const AGGREGATE = `GET ${API}/dashboard/player`;
 export const PRIVACY = `GET ${API}/privacy-notice`;
+export const REWARDS = `GET ${API}/me/team/rewards`;
 
 // The full table of six routes, each with the audience of the task that builds its screen.
 export const SIX: readonly Route[] = [

@@ -1,4 +1,5 @@
 import { LoginScreen } from "@/screens/login/LoginScreen";
+import { LootScreen } from "@/screens/loot/LootScreen";
 import { PasswordScreen } from "@/screens/password/PasswordScreen";
 import { PlayerPage } from "@/screens/play/PlayerPage";
 import { PrivacyScreen } from "@/screens/privacy/PrivacyScreen";
@@ -12,5 +13,6 @@ export const SCREENS: Screens = {
   "/password": () => <PasswordScreen />,
   "/staff": () => <StaffPlaceholder />,
   "/": () => <PlayerPage />,
+  "/loot": () => <LootScreen />,
   "/privacy": () => <PrivacyScreen />,
 };

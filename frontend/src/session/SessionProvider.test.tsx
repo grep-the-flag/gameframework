@@ -7,6 +7,7 @@ import {
   LOGIN,
   LOGOUT,
   PASSWORD,
+  REWARDS,
   SESSION,
   ask,
   asking,
@@ -666,6 +667,18 @@ describe("the owner acts only on an answer of its current epoch", () => {
     expect(menuShown()).toBe(true);
   }
 
+  test.each(LATE)("a loot read sent before the hold, %s answered after it has cleared, starts nothing", async (_name, outcome) => {
+    const late = answer.deferred();
+    const shell = await held({ [REWARDS]: [late.answer] });
+    const sent = shell.endpoints.readTeamRewards().catch(() => undefined);
+    await waitFor(() => expect(count(shell.fake, REWARDS)).toBe(1));
+    await shell.hold();
+    await settle();
+    late.resolve((await outcome()) as Response);
+    await sent;
+    await noThirdRead(shell.fake);
+  });
+
   test.each(LATE)("%s sent before the hold and answered under it starts nothing", async (_name, outcome) => {
     const late = answer.deferred();
     const deciding = answer.deferred();
@@ -906,5 +919,46 @@ describe("the owner publishes its epoch (PLAN-T16-025)", () => {
     expect(epoch()).toBe(first);
     await client.request("GET", "/dashboard/player").catch(() => undefined);
     await waitFor(() => expect(epoch()).toBe(first + 1));
+  });
+});
+
+// A loot answer names its reader, and the session may have changed under it: the owner reads the
+// session for it as it does for the aggregate (api-surface.md §2.7; M4 Task 17).
+describe("a loot read is a reason to read the session", () => {
+  async function shell(rewards: Answer[], session: Answer[] = [live()]) {
+    const loaded = await loadShell({ [SESSION]: session, [REWARDS]: rewards });
+    await waitFor(() => expect(menuShown()).toBe(true));
+    return { ...loaded, read: () => loaded.endpoints.readTeamRewards().catch(() => undefined) };
+  }
+
+  test.each([
+    ["a success", ok],
+    ["an ordinary refusal", answer.problem(409, "run_not_running", { run_status: "created" })],
+  ])("%s reads it once", async (_name, outcome) => {
+    const { fake, read } = await shell([outcome]);
+    await read();
+    await waitFor(() => expect(count(fake, SESSION)).toBe(2));
+    await settle();
+    await quietFor();
+    expect(count(fake, SESSION)).toBe(2);
+  });
+
+  test("a refusal that names the session holds, and the deciding read decides", async () => {
+    const { fake, read } = await shell([answer.problem(403, "session_restricted")], [live(), restricted()]);
+    await read();
+    await waitFor(() => expect(location()).toBe("/password"));
+    expect(count(fake, SESSION)).toBe(2);
+  });
+
+  test("a second answer while that read is out sends no second one", async () => {
+    const deciding = answer.deferred();
+    const { fake, read } = await shell([ok], [live(), deciding.answer, live()]);
+    await read();
+    await waitFor(() => expect(count(fake, SESSION)).toBe(2));
+    await read();
+    deciding.resolve((await live()()) as Response);
+    await settle();
+    await quietFor();
+    expect(count(fake, SESSION)).toBe(2);
   });
 });

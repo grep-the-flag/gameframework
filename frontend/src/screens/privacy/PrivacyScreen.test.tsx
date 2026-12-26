@@ -47,7 +47,7 @@ describe("the privacy page (Q14)", () => {
   });
 
   test.each([
-    ["another 404 code", answer.problem(404, "challenge_not_active"), "Request ID req-challenge_not_active"],
+    ["another 404 code", answer.problem(404, "route_not_found"), "Request ID req-route_not_found"],
     ["a server error", answer.problem(503, "internal_error"), "Request ID req-internal_error"],
     ["no answer", answer.reject(), null],
   ])("%s shows the generic failure with a way to try again, never the no-notice page", async (_name, failure, requestId) => {

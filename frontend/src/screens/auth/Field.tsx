@@ -11,6 +11,7 @@ export function Field({
   error = null,
   mono = false,
   autoComplete,
+  readOnly = false,
 }: {
   label: string;
   value: string;
@@ -19,6 +20,7 @@ export function Field({
   error?: string | null;
   mono?: boolean;
   autoComplete?: string;
+  readOnly?: boolean;
 }) {
   const id = useId();
   const messageId = `${id}-message`;
@@ -33,6 +35,7 @@ export function Field({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         autoComplete={autoComplete}
+        readOnly={readOnly}
         autoCapitalize="none"
         spellCheck={false}
         aria-invalid={error === null ? undefined : true}

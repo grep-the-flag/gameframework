@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import type { ApiProblem } from "@/api/problem";
+import { AuthoredText } from "@/content/AuthoredText";
 import { ProblemNotice } from "@/layout/ProblemNotice";
 import type { Issued } from "@/play/usePlayerDashboard";
 import { TeamDialog } from "./TeamDialog";
@@ -88,7 +89,7 @@ export function OtpDialog({
 
   const offersAnother = busy || (eligible && (code !== null || expired || unknown));
   return (
-    <TeamDialog title={t("otp.title", { name: member })} onClose={onClose}>
+    <TeamDialog title={<Trans t={t} i18nKey="otp.title" components={{ name: <AuthoredText text={member} /> }} />} onClose={onClose}>
       {problem !== null && <ProblemNotice problem={problem} message={problem.code === "object_not_found" ? t("otp.notInTeam") : undefined} />}
       {unknown && <p className="mt-3">{t("otp.unknown")}</p>}
       {code !== null && (

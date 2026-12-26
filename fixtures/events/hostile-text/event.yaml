@@ -1,0 +1,69 @@
+# H10's event (M4 Task 19): every language-map field carries the payloads of
+# backend/tests/browser/payloads.py, in two languages, each behind its own field and language so that
+# one is not taken for another. The story and the texts stand beside a real placeholder. Check 13
+# refuses `{{` in the name and the titles and any placeholder it does not know in the story and the
+# texts, so the interpolation example is not here. The third challenge is left unsolved, which keeps
+# the run open.
+schema_version: 1
+contract: ">=0.1,<1.0"
+id: hostile-text
+version: 0.1.0
+name:
+  en: |-
+    name-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+  de: |-
+    name-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+story:
+  en: |-
+    story-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{player.handle}}
+  de: |-
+    story-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{player.handle}}
+scoring: challenge
+unlock_mode: manual
+participation_mode: teams
+theme: default
+challenges:
+  - id: first
+    order: 1
+    title:
+      en: |-
+        title-1-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+      de: |-
+        title-1-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+    text:
+      en: |-
+        text-1-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{team.handle}}
+      de: |-
+        text-1-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{team.handle}}
+    minigame: { id: hostile-text, version: ">=1.0,<2.0" }
+    points: 100
+  - id: second
+    order: 2
+    title:
+      en: |-
+        title-2-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+      de: |-
+        title-2-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+    text:
+      en: |-
+        text-2-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{team.handle}}
+      de: |-
+        text-2-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{team.handle}}
+    minigame: { id: callback-web-two, version: ">=1.0,<2.0" }
+    points: 100
+    depends_on: [first]
+  - id: third
+    order: 3
+    title:
+      en: |-
+        title-3-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+      de: |-
+        title-3-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+    text:
+      en: |-
+        text-3-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{team.handle}}
+      de: |-
+        text-3-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid {{team.handle}}
+    minigame: { id: callback-web-three, version: ">=1.0,<2.0" }
+    points: 100
+    depends_on: [second]

@@ -18,7 +18,7 @@
     "saving": "Saving …"
   },
   "otp": {
-    "title": "Access code for {{name}}",
+    "title": "Access code for <name/>",
     "shown": "Valid until {{time}}. Shown once: read it out or hand it over in person. It is gone when you close this dialog.",
     "expired": "This access code has expired.",
     "unknown": "It is unknown whether a new code was issued.",

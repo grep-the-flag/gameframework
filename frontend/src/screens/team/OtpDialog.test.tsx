@@ -86,6 +86,17 @@ describe("issuing an access code (inventory #45, #46)", () => {
     expect(count(fake, OTP)).toBe(1);
   });
 
+  // Sequencing decision 4: the line break shows which component renders. `AuthoredText` keeps it as
+  // one; a plain string in a text node does not.
+  test("the heading shows the member's name through the one renderer of such text", async () => {
+    const named = member("u-r", { display_name: "Reto\nKeller" });
+    await start({ [AGGREGATE]: [withTeam(teamOf([CAPTAIN, named]))], [OTP]: [issued(CODE, FAR)] });
+    const [, row] = within(panel()).getAllByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: /^Issu/ }));
+    await flush();
+    expect(within(dialog()).getByRole("heading").querySelectorAll("br")).toHaveLength(1);
+  });
+
   test.each([10, 95])("the expiry shown is the served one (%s minutes on)", async (minutes) => {
     const expiry = inMinutes(minutes);
     await start({ [OTP]: [issued(CODE, expiry)] });

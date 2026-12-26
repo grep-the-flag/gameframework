@@ -2,6 +2,7 @@
 of the framework or a page of a game, each taken by the person it belongs to."""
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,7 @@ class Staff:
         self.admin = admin
         self.supervisor = supervisor
         self._runs = runs
+        self._definitions: dict[str, str] = {}
 
     def install(self, manifests: Path) -> dict[str, Any]:
         self._stack.compose("cp", f"{manifests}/.", f"backend:{DROP_IN}")
@@ -103,11 +105,22 @@ class Staff:
         self.admin.api("POST", f"/event-definitions/{definition}/publish")
         run = self.admin.api("POST", f"/event-definitions/{definition}/runs")["id"]
         self._runs.add(run)
+        self._definitions[run] = definition
         return run
 
-    def enrol(self, run: str, *names: str) -> dict[str, dict[str, str]]:
-        """Whom the import made of the names: the ids and handles, by name."""
-        rows = [{"username": name, "name": DISPLAY_NAMES[name]} for name in names]
+    def write_notice(self, run: str, text: str) -> None:
+        """The privacy notice of the definition the run is of, written as the route takes it: with
+        the revision the definition has (api-surface.md §2.6)."""
+        path = f"/event-definitions/{self._definitions[run]}"
+        read = {"If-Match": str(self.admin.api("GET", path)["revision"])}
+        self.admin.api("PATCH", path, json={"privacy_notice_md": text}, headers=read)
+
+    def enrol(
+        self, run: str, *names: str, shown: Mapping[str, str] = DISPLAY_NAMES
+    ) -> dict[str, dict[str, str]]:
+        """Whom the import made of the names: the ids and handles, by name. Each is shown by the
+        name `shown` has for them."""
+        rows = [{"username": name, "name": shown[name]} for name in names]
         answer = self.supervisor.api("POST", f"/runs/{run}/users/import", json=rows)
         return {person["username"]: person for person in answer["participants"]}
 

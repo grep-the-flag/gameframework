@@ -49,7 +49,13 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from ..integration.h7.clearing import Images, clear, last_words, sweep
-from ..integration.h7.event import FINISH_SECONDS, PROVISIONED_SECONDS, ROUTED_SECONDS, Staff
+from ..integration.h7.event import (
+    DISPLAY_NAMES,
+    FINISH_SECONDS,
+    PROVISIONED_SECONDS,
+    ROUTED_SECONDS,
+    Staff,
+)
 from ..integration.h7.look import Object, objects
 from ..integration.h7.person import Answer, Machine, until
 from ..integration.h7.person import Person as Seated
@@ -59,8 +65,10 @@ from ..integration.h7.secret import Secret, opened
 from ..integration.harness import (
     BROWSER_IMAGE,
     CALLBACK_WEB,
+    FIXTURES,
     LIFECYCLE_WEB,
     MANAGEMENT_PORT,
+    REPO,
     STREAMING_WEB,
     STREAMING_WEB_PORT,
     Player,
@@ -529,8 +537,13 @@ CALLBACK_GAME_THREE = f"{CALLBACK_WEB}-three"
 CALLBACK_GAMES = (CALLBACK_GAME, CALLBACK_GAME_TWO, CALLBACK_GAME_THREE)
 # The lifecycle image again, as a flag game that also earns its team a key pair (M4 Task 17).
 LOOT_GAME = f"{LIFECYCLE_WEB}-loot"
+# H10's game (M4 Task 19): the callback image once more, under the manifest in fixtures/minigames/.
+HOSTILE_GAME = "hostile-text"
 # The image of each game installed under an id other than its image's name.
-IMAGE_OF = {**dict.fromkeys(CALLBACK_GAMES, CALLBACK_GAME), LOOT_GAME: LIFECYCLE_GAME}
+IMAGE_OF = {
+    **dict.fromkeys((*CALLBACK_GAMES, HOSTILE_GAME), CALLBACK_GAME),
+    LOOT_GAME: LIFECYCLE_GAME,
+}
 GAME_VERSION = "1.0.0"
 DOOR = "stream"
 # The import's first password is the user name (h7/event.py, `Player.join`). Each name is the
@@ -619,11 +632,15 @@ class Event:
 @dataclass(frozen=True)
 class Setup:
     """What a module needs of the run: its event, the phase it is left in (`created` is left for the
-    test to start), and the roster, each team a tuple of names, the first its captain."""
+    test to start), and the roster, each team a tuple of names, the first its captain. A name is
+    shown by the one H7 has for it, or by the one `shown` gives, and a team is named for its
+    captain, or by its place in `team_names`."""
 
     event: Event
     phase: Literal["created", "running"] = "running"
     roster: tuple[tuple[str, ...], ...] = tuple((name,) for name in NAMES)
+    shown: tuple[tuple[str, str], ...] = ()
+    team_names: tuple[str, ...] = ()
 
 
 def _challenge(
@@ -760,6 +777,13 @@ LANGUAGE = Event(
     ),
 )
 BASE_SETUP = Setup(BASE, roster=tuple((name,) for name in ROSTER))
+# H10's event (M4 Task 19), read from fixtures/events/: every language-map field carries the
+# payloads, and its third challenge stays unsolved.
+HOSTILE = Event(
+    "hostile-text",
+    (HOSTILE_GAME, CALLBACK_GAME_TWO, CALLBACK_GAME_THREE),
+    lambda: (REPO / "fixtures" / "events" / "hostile-text" / "event.yaml").read_text(),
+)
 # A flag game whose solve earns loot, and a second row no test solves, so that the run stays open:
 # a callback game's, since a reward's name is produced once in an event.
 LOOT = Event(
@@ -834,7 +858,7 @@ class Switcher:
             self._install(game)
         run = self.staff.prepare(setup.event.document())
         names = sorted({name for team in setup.roster for name in team})
-        people = self.staff.enrol(run, *names)
+        people = self.staff.enrol(run, *names, shown={**DISPLAY_NAMES, **dict(setup.shown)})
         for name in names:
             known = self.accounts.setdefault(
                 name, Account(name, people[name]["user_id"], Secret(name))
@@ -842,8 +866,9 @@ class Switcher:
             assert known.user_id == people[name]["user_id"], (
                 f"{name} is another account than before"
             )
-        for team in setup.roster:
-            self.staff.team(run, f"Team {team[0]}", *[people[name]["user_id"] for name in team])
+        called = setup.team_names or tuple(f"Team {team[0]}" for team in setup.roster)
+        for team, named in zip(setup.roster, called, strict=True):
+            self.staff.team(run, named, *[people[name]["user_id"] for name in team])
         if setup.phase == "running":
             self.staff.start(run)
         return run
@@ -920,9 +945,13 @@ def operator(stack: Stack, admin: Seated, supervisor: Seated, runs: set[str]) ->
 
 def fixture_manifest(name: str, reference: str) -> dict[str, Any]:
     """A fixture game's manifest as a drop-in: `streaming-web` is the base event's, the callback and
-    the lifecycle games are those of the player page's runs (M4 Task 16)."""
+    the lifecycle games are those of the player page's runs (M4 Task 16), and H10's is the one in
+    fixtures/minigames/, under the name it carries there (M4 Task 19)."""
     if name == GAME:
         return game_manifest(reference)
+    if name == HOSTILE_GAME:
+        authored = yaml.safe_load((FIXTURES / HOSTILE_GAME / "minigame.yaml").read_text())
+        return {**authored, "image": reference}
     return {
         "schema_version": 1,
         "contract": ">=0.1,<1.0",

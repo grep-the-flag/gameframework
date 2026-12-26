@@ -2,7 +2,7 @@ import { Dialog } from "@base-ui/react/dialog";
 import type { ReactNode } from "react";
 
 // The frame of the team's two dialogs: modal, closed by its own buttons or Escape.
-export function TeamDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function TeamDialog({ title, onClose, children }: { title: ReactNode; onClose: () => void; children: ReactNode }) {
   return (
     <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
       <Dialog.Portal>

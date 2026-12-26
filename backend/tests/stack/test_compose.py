@@ -104,6 +104,14 @@ def proxy_static_ports(stack: dict[str, Any]) -> list[int]:
     return [int(part) for part in value.split(",")]
 
 
+def web_ports(stack: dict[str, Any]) -> list[int]:
+    """The static entrypoints players reach: all of them but the one the ping answers on."""
+    ping = environment(stack, "agent").get("GF_AGENT_PROXY_PING_PORT")
+    web = [port for port in proxy_static_ports(stack) if str(port) != ping]
+    assert web
+    return web
+
+
 # --- the ledger and the zones -------------------------------------------------------------
 
 
@@ -192,10 +200,7 @@ def test_production_publishes_traefik_alone_on_its_web_entrypoints(stack: dict[s
     # The edge is the installation's one way in: Traefik's static entrypoints, each published as
     # itself, except the one its ping answers on, which the agent reaches over the probe network
     # and nothing reaches from the host.
-    ping = environment(stack, "agent").get("GF_AGENT_PROXY_PING_PORT")
-    web = [port for port in proxy_static_ports(stack) if str(port) != ping]
-    assert web
-    assert published(stack) == {"traefik": [("", str(port), port) for port in web]}
+    assert published(stack) == {"traefik": [("", str(port), port) for port in web_ports(stack)]}
 
 
 def test_development_publishes_the_host_side_ports(
@@ -675,13 +680,18 @@ def test_the_proxy_and_the_backend_hold_one_proxy_secret(secret: str) -> None:
         assert environment(stack, name)["GF_PROXY_SECRET"] == secret, name
 
 
-def test_the_entrypoints_bind_address_is_the_agents_default_unless_set(
-    stack: dict[str, Any],
-) -> None:
-    # `:-`: blank is the agent's own default, every interface (contract §11).
-    assert environment(stack, "agent").get("GF_AGENT_PROXY_BIND_ADDRESS") == ""
-    bound = config(GF_AGENT_PROXY_BIND_ADDRESS="192.0.2.7")
-    assert environment(bound, "agent").get("GF_AGENT_PROXY_BIND_ADDRESS") == "192.0.2.7"
+@pytest.mark.parametrize("address", [None, "", "192.0.2.7", "2001:db8::7"])
+def test_one_bind_address_places_the_web_ports_and_the_entrypoints(address: str | None) -> None:
+    # Contract §5.6 and §11: one setting for the proxy's static 80 and 443 and every entrypoint
+    # port. Unset or blank is no host address in the composition, which Docker publishes on every
+    # interface, IPv4 and IPv6; `0.0.0.0` would leave IPv6 out. The entrypoint ports are the
+    # agent's to publish, so the composition hands it the same value.
+    stack = config() if address is None else config(GF_AGENT_PROXY_BIND_ADDRESS=address)
+    expected = address or ""
+    assert environment(stack, "agent").get("GF_AGENT_PROXY_BIND_ADDRESS") == expected
+    assert published(stack) == {
+        "traefik": [(expected, str(port), port) for port in web_ports(stack)]
+    }
 
 
 def test_the_agent_probes_the_proxy_over_the_network_they_alone_share(

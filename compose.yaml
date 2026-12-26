@@ -205,9 +205,12 @@ services:
       # is its operator's.
       - --global.checknewversion=false
       - --global.sendanonymoususage=false
+    # On the one bind address the agent places a run's entrypoint ports on (contract §5.6, §11); its
+    # recreation of the proxy carries these two as they are. Blank is no address at all, which is
+    # every interface, IPv4 and IPv6.
     ports:
-      - "80:80"
-      - "443:443"
+      - "${GF_AGENT_PROXY_BIND_ADDRESS:-}:80:80"
+      - "${GF_AGENT_PROXY_BIND_ADDRESS:-}:443:443"
     # What the agent reports as the proxy's health (contract §6): healthy on an empty route set.
     healthcheck:
       test: ["CMD", "traefik", "healthcheck", "--ping"]
@@ -264,8 +267,8 @@ services:
       # §11): the traefik entrypoint's port, over the network the two of them alone share.
       GF_AGENT_PROXY_PING_PORT: "8080"
       GF_AGENT_PROXY_PROBE_NETWORK: &proxy-probe gameframework-proxy-probe
-      # The host address a run's entrypoint ports are published on (contract §5.6, §11). `:-`:
-      # blank is the agent's own default, every interface.
+      # The host address a run's entrypoint ports are published on, the same one the proxy's 80 and
+      # 443 are (above; contract §5.6, §11). `:-`: blank is the agent's own default, every interface.
       GF_AGENT_PROXY_BIND_ADDRESS: ${GF_AGENT_PROXY_BIND_ADDRESS:-}
       GF_AGENT_PEER_WORKER: *peer-worker
       GF_AGENT_PEER_INGRESS: *peer-ingress

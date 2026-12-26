@@ -19,6 +19,7 @@ two-container fixture is deployed through the agent, as the worker will.
 """
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from datetime import datetime
@@ -205,6 +206,18 @@ def test_the_api_and_the_worker_start_only_after_the_migrations_completed(
     container = stack.inspect(stack.container(name))
     assert container["RestartCount"] == 0
     assert timestamp(container, "StartedAt") > timestamp(migrate, "FinishedAt")
+
+
+def test_the_edge_is_published_on_the_bind_address_of_the_run(stack: Stack) -> None:
+    # Contract §5.6 and §11. The harness hands Compose an environment of its own, so the CI jobs'
+    # address reaches the stack only if the harness passes it on. Without it the daemon is given no
+    # address, and a runner that holds 443 on another loopback address refuses the bind.
+    bound = os.environ.get("GF_AGENT_PROXY_BIND_ADDRESS", "")
+    held = stack.inspect(stack.container("traefik"))["HostConfig"]["PortBindings"]
+    assert {port: [b["HostIp"] for b in held[port]] for port in ("80/tcp", "443/tcp")} == {
+        "80/tcp": [bound],
+        "443/tcp": [bound],
+    }
 
 
 def test_the_data_directory_belongs_to_the_user_the_api_runs_as(stack: Stack) -> None:

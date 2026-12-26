@@ -29,6 +29,7 @@ rather than skipping it.
 
 import ipaddress
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -257,6 +258,10 @@ def production_stack(*, fixtures: bool = True) -> Generator[Stack]:
     env = {
         **REQUIRED,
         **NO_DISK_BOUND,
+        # The one setting taken from the run's own environment: the CI jobs bind the edge to
+        # loopback, since a runner may already hold 443 on another address. No test reaches the
+        # edge through its published 80 and 443; the clients are on the players' network.
+        "GF_AGENT_PROXY_BIND_ADDRESS": os.environ.get("GF_AGENT_PROXY_BIND_ADDRESS", ""),
         "GF_VAULT_KEY": VAULT_KEY,
         "DOCKER_SOCKET_GID": socket_gid(CLIENT_IMAGE),
     }

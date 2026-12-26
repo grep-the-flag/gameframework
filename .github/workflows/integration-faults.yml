@@ -19,6 +19,9 @@ on:
 jobs:
   integration-faults:
     runs-on: ubuntu-latest
+    # The stack's edge on loopback, as in ci.yml's stack jobs.
+    env:
+      GF_AGENT_PROXY_BIND_ADDRESS: 127.0.0.1
     defaults:
       run:
         working-directory: backend

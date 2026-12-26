@@ -1,1 +1,31 @@
-{}
+{
+  "panel": {
+    "title": "Team",
+    "rename": "Rename team",
+    "captain": "Captain",
+    "activated": "Activated",
+    "notActivated": "Not activated",
+    "deletedUser": "Deleted user",
+    "issue": "Issue access code",
+    "issuing": "Issuing …"
+  },
+  "rename": {
+    "title": "Rename team",
+    "name": "Team name",
+    "fieldInvalid": "This input is not accepted.",
+    "cancel": "Cancel",
+    "save": "Save",
+    "saving": "Saving …"
+  },
+  "otp": {
+    "title": "Access code for {{name}}",
+    "shown": "Valid until {{time}}. Shown once: read it out or hand it over in person. It is gone when you close this dialog.",
+    "expired": "This access code has expired.",
+    "unknown": "It is unknown whether a new code was issued.",
+    "notInTeam": "This member is not in your team.",
+    "close": "Close",
+    "again": "Issue a new code",
+    "retry": "Issue again",
+    "issuing": "Issuing …"
+  }
+}

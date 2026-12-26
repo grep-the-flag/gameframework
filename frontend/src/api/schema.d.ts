@@ -1274,7 +1274,10 @@ export interface components {
             captain_user_id: string;
             /** Member User Ids */
             member_user_ids: string[];
-            /** Name */
+            /**
+             * Name
+             * @description 1 to 64 characters once surrounding whitespace is trimmed, with no control character
+             */
             name: string;
         };
         /**
@@ -1957,7 +1960,10 @@ export interface components {
         ReleaseBlockedAddressResponse: Record<string, never>;
         /** RenameTeamRequest */
         RenameTeamRequest: {
-            /** Name */
+            /**
+             * Name
+             * @description 1 to 64 characters once surrounding whitespace is trimmed, with no control character
+             */
             name: string;
         };
         /**

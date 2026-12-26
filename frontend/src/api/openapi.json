@@ -371,6 +371,7 @@
             "type": "array"
           },
           "name": {
+            "description": "1 to 64 characters once surrounding whitespace is trimmed, with no control character",
             "title": "Name",
             "type": "string"
           }
@@ -2310,6 +2311,7 @@
       "RenameTeamRequest": {
         "properties": {
           "name": {
+            "description": "1 to 64 characters once surrounding whitespace is trimmed, with no control character",
             "title": "Name",
             "type": "string"
           }

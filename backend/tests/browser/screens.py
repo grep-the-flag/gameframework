@@ -425,7 +425,13 @@ _FORCED: dict[tuple[str, str, str], str] = dict(
     )
 )
 # The states a modal dialog stands over: the page behind it is not reachable, the toggle with it.
-DIALOG_STATES = ("auth.change-voluntary", "auth.change-voluntary-success")
+DIALOG_STATES = (
+    "auth.change-voluntary",
+    "auth.change-voluntary-success",
+    "team.rename-dialog",
+    "team.otp-dialog-issued",
+    "team.otp-dialog-expired",
+)
 
 
 def account_for(state: State, scheme: str, purpose: str) -> str:
@@ -549,7 +555,107 @@ def staff_placeholder(person: Person, route: str) -> None:
     _visible("the staff area", person.page.get_by_role("heading", name="Staff area"))
 
 
+# --- the captain surfaces (M4 Task 18) ---------------------------------------------------------
+
+CODES = "**/api/v1/auth/otp"
+# Served in the browser in place of a code of the server's: no account has it.
+MADE_UP_CODE = "H8-CODE-0000"
+
+
+def _member(
+    user_id: str,
+    username: str | None,
+    name: str | None,
+    *,
+    captain: bool = False,
+    activated: bool = False,
+) -> dict[str, Any]:
+    """A member as the aggregate's roster serves one (api-surface.md §2.15)."""
+    return {
+        "user_id": user_id,
+        "username": username,
+        "display_name": name,
+        "is_captain": captain,
+        "activated": activated,
+    }
+
+
+ACTIVATED = _member("m-a", "anna.meier", "Anna Meier", activated=True)
+WAITING = _member("m-r", "reto.keller", "Reto Keller")
+ERASED = _member("m-g", None, None)
+
+
+def _teamed(person: Person, team_id: str, *roster: dict[str, Any]) -> dict[str, Any]:
+    team = {"id": team_id, "name": "Hornusser", "roster": list(roster)}
+    return {**_dashboard(person, _entry(1, "locked")), "team": team}
+
+
+def _captains(person: Person, route: str, *others: dict[str, Any]) -> None:
+    """The signed-in account on its own team's captain surfaces. The session is the server's own,
+    and the account captains its team of one; the aggregate, answered in the browser, names that
+    team, so the two agree as the actions require (PLAN-T18-013), with `others` beside it."""
+    person.log_in()
+    session = person.session()
+    assert session["is_captain"], "the account is no captain"
+    own = _member(person.account.user_id, person.account.name, None, captain=True, activated=True)
+    body = _teamed(person, session["team_id"], own, *others)
+    _answers(person.page, AGGREGATE, [(200, body)])
+    _go(person, route)
+    _visible("the captain's action", person.page.get_by_role("button", name="Rename team"))
+
+
+def panel_player(person: Person, route: str) -> None:
+    captain = _member("m-c", "res.mueller", "Res Müller", captain=True, activated=True)
+    own = _member(person.account.user_id, person.account.name, None)
+    body = _teamed(person, "00000000-0000-4000-8000-000000000002", captain, own, ERASED)
+    _page(person, route, [(200, body)], _text("Deleted user"))
+
+
+def panel_captain(person: Person, route: str) -> None:
+    _captains(person, route, ACTIVATED, WAITING, ERASED)
+    _visible("the code's action", person.page.get_by_role("button", name="Issue access code"))
+
+
+def panel_captain_no_eligible_member(person: Person, route: str) -> None:
+    _captains(person, route, ACTIVATED, ERASED)
+
+
+def rename_dialog(person: Person, route: str) -> None:
+    """A name of spaces only, which the server itself refuses, so nothing is renamed."""
+    page = person.page
+    _captains(person, route, ACTIVATED)
+    act(
+        "opening the rename",
+        lambda: page.get_by_role("button", name="Rename team").click(timeout=ACTION_MS),
+    )
+    dialog = page.get_by_role("dialog", name="Rename team")
+    act("typing", lambda: dialog.get_by_label("Team name").fill("   ", timeout=ACTION_MS))
+    act("saving", lambda: dialog.get_by_role("button", name="Save").click(timeout=ACTION_MS))
+    _visible("the refusal at the field", dialog.get_by_text("This input is not accepted."))
+
+
+def _code_dialog(person: Person, route: str, expires_at: str, shows: str) -> None:
+    page = person.page
+    _answers(page, CODES, [(200, {"otp": MADE_UP_CODE, "expires_at": expires_at})])
+    _captains(person, route, WAITING)
+    act(
+        "asking for a code",
+        lambda: page.get_by_role("button", name="Issue access code").click(timeout=ACTION_MS),
+    )
+    _visible("the dialog's content", page.get_by_role("dialog").get_by_text(shows))
+
+
 WAYS: dict[str, Way] = {
+    "team.panel-player": panel_player,
+    "team.panel-captain": panel_captain,
+    "team.panel-captain-no-eligible-member": panel_captain_no_eligible_member,
+    "team.rename-dialog": rename_dialog,
+    "team.otp-dialog-issued": partial(
+        _code_dialog, expires_at="2999-01-01T16:42:00Z", shows=MADE_UP_CODE
+    ),
+    "team.otp-dialog-expired": partial(
+        _code_dialog, expires_at="2000-01-01T00:00:00Z", shows="This access code has expired."
+    ),
     "auth.login-form": login_form,
     "auth.login-session-ended": login_session_ended,
     "auth.change-forced-plain": change_forced_plain,

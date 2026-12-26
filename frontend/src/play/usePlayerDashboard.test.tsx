@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { answer } from "../test/fetch";
 import { count, live, settle } from "../test/shell";
 import { AGGREGATE, SESSION, START, csrf, dashboard, entry, fakeClock, focusWindow, mount, served, tick, visibility } from "../test/play";
+import { RENAME, mountCaptain, panel, renamed, withTeam } from "../test/team";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -321,5 +322,47 @@ describe("while the session is held (PLAN-T16-013)", () => {
     await tick(2_000);
     await flush();
     expect(count(fake, AGGREGATE)).toBeGreaterThan(before);
+  });
+});
+
+// Task 18's one mutation that publishes what it was answered: a read begun before the answer may
+// still carry the old name, and lands while the read after the answer is still out (PLAN-T18-014).
+describe("a rename's answer and the reads around it", () => {
+  const names = () => [within(panel()).queryByText("Die Adler"), within(screen.getByRole("banner")).queryByText("Die Adler")];
+
+  async function renameBesideARead() {
+    const older = answer.deferred();
+    const follow = answer.deferred();
+    const { fake } = await mountCaptain({ [AGGREGATE]: [withTeam(), older.answer, follow.answer], [RENAME()]: [renamed("Die Adler")] });
+    fireEvent.click(await screen.findByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "Rename team" }));
+    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "die adler" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(count(fake, AGGREGATE)).toBe(3));
+    await settle();
+    return { older, follow };
+  }
+
+  test("a read begun before the answer is dropped, and a failed read after it keeps the answered name", async () => {
+    const { older, follow } = await renameBesideARead();
+    older.resolve(withTeam()());
+    await settle();
+    await settle();
+    for (const name of names()) expect(name).toBeInTheDocument();
+    follow.resolve(answer.problem(503, "internal_error")());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Request ID req-internal_error");
+    for (const name of names()) expect(name).toBeInTheDocument();
+  });
+
+  test("the failure of a read begun before the answer is dropped too", async () => {
+    const { older, follow } = await renameBesideARead();
+    older.resolve(answer.problem(503, "internal_error")());
+    await settle();
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
+    follow.resolve(withTeam(undefined)());
+    await settle();
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

@@ -155,6 +155,21 @@ def test_no_assertion_of_the_play_through_reads_a_route_inside_itself() -> None:
     assert lines == []
 
 
+def test_no_assertion_of_a_browser_test_opens_a_secret() -> None:
+    """pytest shows what the calls in a failed assertion were given, so a secret opened inside one
+    is printed with it: what is compared is taken out of it first."""
+    opened_in = [
+        f"{module.name}:{node.lineno}"
+        for module in sorted((REPO / "backend/tests/browser").glob("*.py"))
+        for node in ast.walk(ast.parse(module.read_text()))
+        if isinstance(node, ast.Assert)
+        for inner in ast.walk(node)
+        if isinstance(inner, ast.Attribute) and inner.attr == "value"
+    ]
+
+    assert opened_in == []
+
+
 def test_a_secret_goes_out_as_what_it_is() -> None:
     sent = json.dumps({"flag": Secret(FLAG), "other": 1}, default=opened)
     assert json.loads(sent) == {"flag": FLAG, "other": 1}

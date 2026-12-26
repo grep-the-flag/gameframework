@@ -20,8 +20,8 @@ async function served(code: string) {
 
 describe("the map of codes (Q8)", () => {
   // The codes a screen has given a key of its own, each moved in the PR that built the screen (Q8,
-  // "Ruled after the rewrite", point 1): the login's and the change's (Task 15) and the three
-  // refusals of a start (Task 16).
+  // "Ruled after the rewrite", point 1): the login's and the change's (Task 15), the three refusals
+  // of a start (Task 16) and the captain's two (Task 18).
   const OWN = {
     account_deactivated: "accountDeactivated",
     activation_required: "activationRequired",
@@ -36,6 +36,8 @@ describe("the map of codes (Q8)", () => {
     run_paused: "runPaused",
     challenge_not_active: "challengeNotActive",
     solve_mode_mismatch: "solveModeMismatch",
+    otp_not_applicable: "otpNotApplicable",
+    run_destroyed: "runDestroyed",
   };
 
   test("names every code of both unions", () => {

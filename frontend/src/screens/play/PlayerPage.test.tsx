@@ -189,21 +189,38 @@ describe("the page's own states", () => {
     expect(screen.getByRole("button", { name: "Refresh" })).toBeInTheDocument();
   });
 
-  test("a team without rows: the story and one line, the way to the loot and no counter, the status in the bar", async () => {
+  test("a team without rows: the story and one line, the way to the loot, the team block and no counter, the status in the bar", async () => {
     await mount({ [AGGREGATE]: [served(dashboard({ challenges: [] }, { status: "created" }))] });
     await shown("Once upon a time.");
     expect(screen.getByText("The challenges appear when the event begins.")).toBeInTheDocument();
     const rail = screen.getByRole("complementary");
-    expect(within(rail).getByRole("link", { name: "Team loot" })).toBeInTheDocument();
-    expect(rail.textContent).toBe("Team loot");
+    // The loot's card holds its link alone.
+    expect(within(rail).getByRole("link", { name: "Team loot" }).parentElement?.textContent).toBe("Team loot");
+    expect(within(rail).getByRole("region", { name: "Team" })).toBeInTheDocument();
+    expect(within(rail).queryByText("Solved")).toBeNull();
     expect(screen.getByText("Event created")).toBeInTheDocument();
+  });
+
+  test("the rail holds the counter and, under it, the team block with the served name", async () => {
+    await mount({ [AGGREGATE]: [served(dashboard({ challenges: [entry(1, "solved"), entry(2, "locked")] }))] });
+    await shown("Challenge 1");
+    const rail = screen.getByRole("complementary");
+    expect(within(rail).getByText("1/2")).toBeInTheDocument();
+    expect(within(within(rail).getByRole("region", { name: "Team" })).getByText("Hornusser")).toBeInTheDocument();
+  });
+
+  test("without a team there is no rail and no team block", async () => {
+    await mount({ [AGGREGATE]: [served(dashboard({ team: null }))] });
+    await shown("You are not in a team yet. Ask a member of staff.");
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Team" })).toBeNull();
   });
 
   test.each(["created", "running", "paused", "finished"])("the run's status %s is one chip in the bar of this page alone", async (status) => {
     await mount({ [AGGREGATE]: [served(dashboard({ challenges: [entry(1, "locked")] }, { status }))] });
     await shown(`Event ${status}`);
     expect(screen.getByText("The Event")).toBeInTheDocument();
-    expect(screen.getByText("Hornusser")).toBeInTheDocument();
+    expect(within(screen.getByRole("banner")).getByText("Hornusser")).toBeInTheDocument();
   });
 
   // A later read that is refused keeps the page and says what happened (Q33, point 4; RULING-003),

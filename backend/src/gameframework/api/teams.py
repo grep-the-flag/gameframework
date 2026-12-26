@@ -3,10 +3,12 @@
 §2.17; data-model.md §3.11; M2-Task-Plan.md Task 8).
 """
 
+import unicodedata
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel, StringConstraints, WithJsonSchema
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
@@ -103,8 +105,31 @@ def list_teams(
     )
 
 
+def _without_control_characters(name: str) -> str:
+    if any(unicodedata.category(character) == "Cc" for character in name):
+        raise ValueError("must not contain a control character")
+    return name
+
+
+# A team's name (data-model.md §3.11). The bound holds what is left once surrounding whitespace is
+# trimmed, which a schema's `maxLength` cannot say: it would refuse a padded name the routes accept.
+# The generated schema, the body's contract (api-surface.md §1), states the rule in words instead.
+TeamName = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=64),
+    AfterValidator(_without_control_characters),
+    WithJsonSchema(
+        {
+            "type": "string",
+            "description": "1 to 64 characters once surrounding whitespace is trimmed, "
+            "with no control character",
+        }
+    ),
+]
+
+
 class CreateTeamRequest(BaseModel):
-    name: str
+    name: TeamName
     member_user_ids: list[uuid.UUID]
     captain_user_id: uuid.UUID
 
@@ -139,7 +164,7 @@ def create_team_route(
 
 
 class RenameTeamRequest(BaseModel):
-    name: str
+    name: TeamName
 
 
 @router.patch("/teams/{team_id}")

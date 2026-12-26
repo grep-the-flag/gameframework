@@ -60,6 +60,11 @@ DISPLAY_NAMES = {
     "toni": "Benedek Ashcombe",
     "ursi": "Quentin Vale",
     "vroni": "Saskia Thornbury",
+    # The captains' teams, one for each walk (M4 Task 18; backend/tests/browser/test_captain.py).
+    "willi": "Nils Quarterdeck",
+    "xeno": "Ottilie Reefpoint",
+    "yara": "Lorenz Windlass",
+    "zeno": "Theres Spindrift",
 }
 
 # Where an operator puts the manifests (backend/Dockerfile, GF_DATA_DIR; api-surface.md §2.18).

@@ -14,5 +14,7 @@
   "rateLimited": "Too many attempts. Try again in {{wait}}.",
   "runPaused": "The event is paused.",
   "challengeNotActive": "This challenge is no longer active.",
-  "solveModeMismatch": "This challenge is not solved with a flag."
+  "solveModeMismatch": "This challenge is not solved with a flag.",
+  "otpNotApplicable": "This account needs no access code.",
+  "runDestroyed": "This event no longer exists."
 }

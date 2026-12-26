@@ -8,7 +8,7 @@ import states from "../routing/states.json";
 import type { PlayerDashboard } from "../api/endpoints";
 import { answer } from "./fetch";
 import { AGGREGATE, dashboard, entry, served as aggregate } from "./play";
-import { PRIVACY, SESSION, live, loadShell, signedOut } from "./shell";
+import { CSRF, LOGIN, PASSWORD, PRIVACY, SESSION, live, loadApp, loadShell, ok, restricted, signedOut, staff } from "./shell";
 
 export type State = { id: string; route: string };
 export type Way = (state: State) => Promise<{ served: readonly string[] }>;
@@ -62,6 +62,43 @@ export function unmarked(root: HTMLElement, served: readonly string[]): string[]
 const open = (state: State, routes: Parameters<typeof loadShell>[0]) =>
   loadShell(routes, { path: state.route, beforeRender: mark, screens: ({ shipped }) => shipped.SCREENS });
 
+// The auth screens' ways in run the shipped app, on the shipped table and screens, from `path`.
+const app = (routes: Parameters<typeof loadShell>[0], path: string) => loadApp(routes, { path, beforeRender: mark });
+const PRE = answer.csrf("pre", null);
+const CAPTAIN = restricted("u-a", { role: "player", is_captain: true });
+// Under the marked catalogue every string is wrapped, so the ways find elements by pattern.
+const type = (label: RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+// A player who is no captain, so asked for an access code.
+const PLAYER = restricted("u-a", { role: "player", is_captain: false });
+
+// The login answered `run_not_started` with `scheduledStart`, which the splash is drawn from.
+const splash =
+  (scheduledStart: string | null, title: RegExp): Way =>
+  async () => {
+    const refused = answer.problem(409, "run_not_started", { scheduled_start: scheduledStart });
+    await app({ [SESSION]: [signedOut], [CSRF]: [PRE], [LOGIN]: [refused] }, "/login");
+    await screen.findByRole("heading", { name: /Sign in/ });
+    type(/Username/, "anna");
+    type(/Password/, "typed-secret");
+    fireEvent.click(screen.getByRole("button", { name: /Sign in/ }));
+    await screen.findByRole("heading", { name: title });
+    return { served: [] };
+  };
+const DAY = 86_400_000;
+
+// The voluntary change's dialog, opened from the menu of a live participant over the player page;
+// what that page and the menu show from the server is returned, for the marked scan.
+async function openDialog(state: State, routes: Parameters<typeof loadShell>[0]): Promise<string[]> {
+  const body = dashboard({ challenges: [entry(1, "locked")] });
+  await open(state, { [SESSION]: [live()], [CSRF]: [answer.csrf("tok", "u-a")], [AGGREGATE]: [aggregate(body)], ...routes });
+  await screen.findByRole("region", { name: /The story/ });
+  fireEvent.click(screen.getByRole("button", { name: /Account/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Change password/ }));
+  await screen.findByRole("dialog", { name: /Change password/ });
+  return servedOf(body);
+}
+
 export const ways: Record<string, Way> = {
   "shell.session-loading": async (state) => {
     await open(state, { [SESSION]: [answer.deferred().answer] });
@@ -96,6 +133,113 @@ export const ways: Record<string, Way> = {
     await screen.findByRole("alert");
     return { served: [] };
   },
+  // The login form, drawn with one refusal (the fields stay with every refusal).
+  "auth.login-form": async () => {
+    await app({ [SESSION]: [signedOut], [CSRF]: [PRE], [LOGIN]: [answer.problem(401, "invalid_credentials")] }, "/login");
+    await screen.findByRole("heading", { name: /Sign in/ });
+    type(/Username/, "anna");
+    type(/Password/, "typed-secret");
+    fireEvent.click(screen.getByRole("button", { name: /Sign in/ }));
+    await screen.findByRole("alert");
+    return { served: [] };
+  },
+  "auth.login-session-ended": async () => {
+    await app({ [SESSION]: [answer.problem(401, "session_invalid")] }, "/login");
+    await screen.findByText(/Your session has ended/);
+    return { served: [] };
+  },
+  // A captain or a member of staff, the password typed at login held: the new password alone,
+  // drawn with `request_invalid` at the field.
+  "auth.change-forced-plain": async () => {
+    await app(
+      {
+        [SESSION]: [signedOut, CAPTAIN],
+        [CSRF]: [PRE, answer.csrf("tok", "u-a")],
+        [LOGIN]: [ok],
+        [PASSWORD]: [answer.problem(422, "request_invalid", { fields: [{ field: "body.new_password", message: "FIELD-PROSE" }] })],
+      },
+      "/login",
+    );
+    await screen.findByRole("heading", { name: /Sign in/ });
+    type(/Username/, "anna");
+    type(/Password/, "typed-secret");
+    fireEvent.click(screen.getByRole("button", { name: /Sign in/ }));
+    await screen.findByRole("heading", { name: /Set a new password/ });
+    type(/New password/, "x");
+    fireEvent.click(screen.getByRole("button", { name: /Save password/ }));
+    await screen.findByText(/This input is not accepted/);
+    return { served: [] };
+  },
+  // The same after a reload: nothing is held, so the current password is asked for too.
+  "auth.change-forced-plain-current": async () => {
+    await app(
+      { [SESSION]: [CAPTAIN], [CSRF]: [answer.csrf("tok", "u-a")], [PASSWORD]: [answer.problem(401, "invalid_credentials")] },
+      "/password",
+    );
+    await screen.findByRole("heading", { name: /Set a new password/ });
+    type(/Current password/, "wrong");
+    type(/New password/, "x");
+    fireEvent.click(screen.getByRole("button", { name: /Save password/ }));
+    await screen.findByText(/The current password is wrong/);
+    return { served: [] };
+  },
+  "auth.splash-countdown": splash(new Date(Date.now() + 2 * DAY).toISOString(), /The event starts soon/),
+  "auth.splash-no-countdown": splash(null, /The event has not begun/),
+  "auth.splash-countdown-ended": splash(new Date(Date.now() - DAY).toISOString(), /The event should have begun/),
+  // A player signing in, the password held: the access code and the new password, the code refused.
+  "auth.change-forced-code": async () => {
+    await app(
+      {
+        [SESSION]: [signedOut, PLAYER],
+        [CSRF]: [PRE, answer.csrf("tok", "u-a")],
+        [LOGIN]: [ok],
+        [PASSWORD]: [answer.problem(403, "otp_invalid")],
+      },
+      "/login",
+    );
+    await screen.findByRole("heading", { name: /Sign in/ });
+    type(/Username/, "anna");
+    type(/Password/, "typed-secret");
+    fireEvent.click(screen.getByRole("button", { name: /Sign in/ }));
+    await screen.findByRole("heading", { name: /Set a new password/ });
+    type(/Access code/, "wrong-code");
+    type(/New password/, "x");
+    fireEvent.click(screen.getByRole("button", { name: /Save password/ }));
+    await screen.findByText(/This access code is wrong/);
+    return { served: [] };
+  },
+  // The same after a reload: the current password is asked for too.
+  "auth.change-forced-code-current": async () => {
+    await app({ [SESSION]: [PLAYER], [CSRF]: [answer.csrf("tok", "u-a")], [PASSWORD]: [answer.problem(401, "invalid_credentials")] }, "/password");
+    await screen.findByRole("heading", { name: /Set a new password/ });
+    type(/Access code/, "a-code");
+    type(/Current password/, "wrong");
+    type(/New password/, "x");
+    fireEvent.click(screen.getByRole("button", { name: /Save password/ }));
+    await screen.findByText(/The current password is wrong/);
+    return { served: [] };
+  },
+  "auth.change-voluntary": async (state) => {
+    const served = await openDialog(state, { [PASSWORD]: [answer.problem(401, "invalid_credentials")] });
+    type(/Current password/, "wrong");
+    type(/New password/, "x");
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    await screen.findByText(/The current password is wrong/);
+    return { served };
+  },
+  "auth.change-voluntary-success": async (state) => {
+    const served = await openDialog(state, { [PASSWORD]: [ok] });
+    type(/Current password/, "right");
+    type(/New password/, "x");
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    await screen.findByText(/Your password has been changed/);
+    return { served };
+  },
+  "staff.placeholder": async () => {
+    await app({ [SESSION]: [staff()] }, "/staff");
+    await screen.findByRole("heading", { name: /Staff area/ });
+    return { served: ["name-of-s-1"] };
+  },
   "shell.user-menu-open": async (state) => {
     const body = dashboard({ challenges: [entry(1, "locked")] });
     await open(state, { [SESSION]: [live()], [AGGREGATE]: [aggregate(body)] });
@@ -111,10 +255,14 @@ export const ways: Record<string, Way> = {
   ...playWays(),
 };
 
-// Every authored string and number of an aggregate, as the lines the marked scan may see unmarked.
+// The caller's username as `live()` serves it, which the user menu's trigger shows.
+const USERNAME = "name-of-u-a";
+
+// Every authored string and number of an aggregate, as the lines the marked scan may see unmarked,
+// and the username beside the player page.
 function servedOf(body: PlayerDashboard): string[] {
   const maps = [body.event.definition.name, body.event.definition.story];
-  const lines: string[] = [body.team?.name ?? ""];
+  const lines: string[] = [USERNAME, body.team?.name ?? ""];
   for (const item of body.challenges) {
     maps.push(item.title, item.game_title, ..."text" in item ? [item.text] : [], ...item.requires.map((required) => required.title));
     lines.push(String(item.points));
@@ -159,12 +307,12 @@ function playWays(): Record<string, Way> {
     "play.no-run": async (state) => {
       await open(state, { [SESSION]: [live()], [AGGREGATE]: [answer.problem(404, "object_not_found")] });
       await screen.findByText(/No event was found/);
-      return { served: [] };
+      return { served: [USERNAME] };
     },
     "play.first-read-failed": async (state) => {
       await open(state, { [SESSION]: [live()], [AGGREGATE]: [answer.problem(503, "internal_error")] });
       await screen.findByRole("button", { name: /Try again/ });
-      return { served: [] };
+      return { served: [USERNAME] };
     },
     "play.read-refused-keeps-page": async (state) => {
       const body = rows(entry(1, "locked"));

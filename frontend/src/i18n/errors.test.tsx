@@ -19,15 +19,27 @@ async function served(code: string) {
 }
 
 describe("the map of codes (Q8)", () => {
-  // A screen task moves the codes it gives a sentence of their own, in the same PR (Task 16: the
-  // three refusals of a start); every other code stays on the generic message.
-  const OWN = { run_not_running: "runNotRunning", team_occupied: "teamOccupied", challenge_not_offered: "challengeNotOffered" };
+  // The codes a screen has given a key of its own, each moved in the PR that built the screen (Q8,
+  // "Ruled after the rewrite", point 1): the login's and the change's (Task 15) and the three
+  // refusals of a start (Task 16).
+  const OWN = {
+    account_deactivated: "accountDeactivated",
+    activation_required: "activationRequired",
+    invalid_credentials: "invalidCredentials",
+    otp_invalid: "otpInvalid",
+    source_blocked: "sourceBlocked",
+    run_not_running: "runNotRunning",
+    team_occupied: "teamOccupied",
+    challenge_not_offered: "challengeNotOffered",
+  };
 
-  test("names every code of both unions, each on the generic message but those a screen has given a sentence of their own", () => {
+  test("names every code of both unions", () => {
     expect(Object.keys(errorKeys).sort()).toEqual([...SERVER_CODES, ...CLIENT_CODES].sort());
-    const [own, rest] = [Object.entries(errorKeys).filter(([code]) => code in OWN), Object.entries(errorKeys).filter(([code]) => !(code in OWN))];
+  });
+
+  test("every code is on the generic message but the ones a screen has given a key of its own", () => {
+    const own = Object.entries(errorKeys).filter(([, key]) => key !== "generic");
     expect(Object.fromEntries(own)).toEqual(OWN);
-    expect(new Set(rest.map(([, key]) => key))).toEqual(new Set(["generic"]));
   });
 
   test("a code on the generic message renders it with the request id, never the detail or a field's message", async () => {

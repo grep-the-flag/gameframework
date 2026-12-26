@@ -38,11 +38,22 @@ describe("landing(), against the full table of six routes", () => {
     expect(landing({ role, must_change_password: false }, SIX)).toBe("/");
   });
 
-  test("before Task 15, a landing whose route the shipped table does not hold stays on /", () => {
-    expect(routes.map((route) => route.path).sort()).toEqual(["/", "/privacy"]);
-    for (const session of [NONE, RESTRICTED, RESTRICTED_STAFF, STAFF, ADMIN, PARTICIPANT]) {
-      expect(landing(session, routes)).toBe("/");
-    }
+  // PLAN-T13-004: the interim by which a landing not yet built stayed on / ended with Task 15. The
+  // shipped table holds every landing, and no landing falls back.
+  test("the shipped table holds the routes that are built, and each landing is its own place", () => {
+    expect(routes.map((route) => route.path).sort()).toEqual(["/", "/login", "/password", "/privacy", "/staff"]);
+    expect(landing(NONE, routes)).toBe("/login");
+    expect(landing(RESTRICTED, routes)).toBe("/password");
+    expect(landing(RESTRICTED_STAFF, routes)).toBe("/password");
+    expect(landing(STAFF, routes)).toBe("/staff");
+    expect(landing(ADMIN, routes)).toBe("/staff");
+    expect(landing(PARTICIPANT, routes)).toBe("/");
+  });
+
+  test("no landing falls back any more: a table that lacks the place is an error, not a made-up destination", () => {
+    const without = routes.filter((route) => route.path !== "/login");
+    expect(() => landing(NONE, without)).toThrow(/no route for the landing \/login/);
+    expect(() => destination(NONE, "/", without)).toThrow();
   });
 });
 
@@ -64,10 +75,11 @@ describe("destination(), one row per session state and route", () => {
     expect(PATHS.map((path) => destination(session, path, SIX))).toEqual(places);
   });
 
-  test("the shipped table: each landing it does not hold stays on /, and /privacy is public", () => {
-    expect(["/", "/privacy", "/login"].map((path) => destination(NONE, path, routes))).toEqual(["/", "/privacy", "/"]);
-    expect(["/", "/privacy"].map((path) => destination(RESTRICTED, path, routes))).toEqual(["/", "/"]);
-    expect(["/", "/privacy"].map((path) => destination(STAFF, path, routes))).toEqual(["/", "/privacy"]);
-    expect(["/", "/privacy"].map((path) => destination(PARTICIPANT, path, routes))).toEqual(["/", "/privacy"]);
+  test("the shipped table: every session lands on a route the table holds, and /privacy is public", () => {
+    const PATHS = ["/login", "/password", "/staff", "/", "/privacy"];
+    expect(PATHS.map((path) => destination(NONE, path, routes))).toEqual(["/login", "/login", "/login", "/login", "/privacy"]);
+    expect(PATHS.map((path) => destination(RESTRICTED, path, routes))).toEqual(["/password", "/password", "/password", "/password", "/password"]);
+    expect(PATHS.map((path) => destination(STAFF, path, routes))).toEqual(["/staff", "/staff", "/staff", "/staff", "/privacy"]);
+    expect(PATHS.map((path) => destination(PARTICIPANT, path, routes))).toEqual(["/", "/", "/", "/", "/privacy"]);
   });
 });

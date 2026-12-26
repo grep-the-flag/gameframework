@@ -532,6 +532,14 @@ DOOR = "stream"
 # The import's first password is the user name (h7/event.py, `Player.join`). Each name is the
 # captain of a team of its own, and logs in without a code.
 NAMES = ("anna", "ben", "cora", "dora", "emil")
+# Accounts that have never changed their password, for the screens a forced change consumes one
+# of: the account is restricted until it changes, and changes once (M4 Task 15). Each use takes a
+# name of its own (`screens.account_for`), so no test depends on another's account.
+FIRST_CHANGE = (
+    "fritz", "greta", "henrik", "ines", "jana", "karl", "lena", "maja",
+    "nico", "olga", "pia", "quirin",
+)  # fmt: skip
+ROSTER = (*NAMES, *FIRST_CHANGE)
 FIRST_PASSWORD = "handed-over-by-the-admin"
 OWN_PASSWORD = "chosen-by-supervisor"
 RESOURCES = {"cpu": "0.5", "memory": "128M", "pids": 64}
@@ -740,7 +748,7 @@ LANGUAGE = Event(
         },
     ),
 )
-BASE_SETUP = Setup(BASE)
+BASE_SETUP = Setup(BASE, roster=tuple((name,) for name in ROSTER))
 
 
 class Switcher:
@@ -763,14 +771,20 @@ class Switcher:
             self.run = self._prepare(setup)
         return self.run
 
+    def start(self) -> None:
+        """The run left in `created`, started: what a test does to it, and what comes before its
+        finish."""
+        assert self.run is not None and self.setup.phase == "created", self.setup
+        self.staff.start(self.run)
+        self.setup = Setup(self.setup.event, "running", self.setup.roster)
+
     def close(self) -> tuple[bool, list[Object]]:
         """The current run finished, as the last act of the stack. Where there is none, a switch
         failed: what it left on the daemon is listed."""
         if self.run is None:
             return True, objects()
         if self.setup.phase == "created":
-            self.staff.start(self.run)
-            self.setup = Setup(self.setup.event, "running", self.setup.roster)
+            self.start()
         run, self.run = self.run, None
         return finish(self.staff, run)
 
@@ -927,9 +941,9 @@ def prepare(stack: Stack, staff: Staff) -> tuple[str, dict[str, Account]]:
         installed = staff.install(Path(manifests))
     assert installed == {"installed": [f"minigame/{GAME}/{GAME_VERSION}"], "errors": []}, installed
     run = staff.prepare(event_document())
-    people = staff.enrol(run, *NAMES)
+    people = staff.enrol(run, *ROSTER)
     accounts: dict[str, Account] = {}
-    for name in NAMES:
+    for name in ROSTER:
         user_id = people[name]["user_id"]
         staff.team(run, f"Team {name}", user_id)
         accounts[name] = Account(name, user_id, Secret(name))

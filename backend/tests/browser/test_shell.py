@@ -1,8 +1,11 @@
 """The shell as the browser serves it (M4-Task-Plan.md Task 13 Step 7; M4-Plan-Findings.md Q15,
-Q17, Q19, Q24, PLAN-032, PLAN-059): the served paths, both token sets and the toggle, a way into
-every state, the accessibility scan, and the logo."""
+Q17, Q19, Q24, PLAN-032, PLAN-059): the served paths, both token sets and the toggle and the
+accessibility scan over every state `screens.py` reaches, and the logo. `test_auth_runs.py` reads
+the states of its own runs the same way, and compares the registry with both (PLAN-T15-014)."""
 
 import re
+from collections.abc import Callable
+from functools import partial
 
 import pytest
 from playwright.sync_api import Page
@@ -10,9 +13,11 @@ from playwright.sync_api import Page
 from . import scan
 from .conftest import Arrives, Scheme
 from .harness import FRAMEWORK, NAVIGATION_MS, Person, act
-from .screens import STATES_FILE, WAYS, reach, routes, states, unreachable
+from .screens import DIALOG_STATES, STATES_FILE, WAYS, account_for, reach, routes, states
 
 pytestmark = pytest.mark.browser
+
+SHELL_STATES = [state for state in states() if state["id"] in WAYS]
 
 INDEX_CSS = STATES_FILE.parents[1] / "index.css"
 TOGGLE = "Switch between light and dark mode"
@@ -115,21 +120,24 @@ def test_the_two_token_sets_differ() -> None:
     assert tokens()["dark"] != tokens()["light"]
 
 
-@pytest.mark.parametrize("scheme", SCHEMES)
-@pytest.mark.parametrize("state", states(), ids=lambda state: state["id"])
-def test_both_token_sets_render_and_the_toggle_is_client_only(
-    person: Arrives, state: dict[str, str], scheme: Scheme
+def read_in_both_token_sets(
+    visitor: Person, scheme: Scheme, way: Callable[[], None], *, dialog: bool = False
 ) -> None:
     """Under a system setting the page shows that setting's tokens and holds nothing in storage;
     the toggle switches to the other set, sends no request, writes no cookie, and leaves storage
-    with the one key `gf-theme` in `localStorage`, holding the mode it switched to."""
-    visitor = person("emil", color_scheme=scheme)
+    with the one key `gf-theme` in `localStorage`, holding the mode it switched to. Where a
+    modal dialog stands over the page the toggle is not reachable, which is the dialog's doing:
+    the colours are read under both system settings, one in each run, and the toggle is shown
+    to be out of reach (PLAN-T15-006)."""
     sent: list[str] = []
     visitor.page.on("request", lambda request: sent.append(request.url))
-    reach(visitor, state)
+    way()
     assert shows_tokens_of(visitor.page, scheme)
     assert not shows_tokens_of(visitor.page, OPPOSITE[scheme])
     assert act("reading storage", lambda: visitor.page.evaluate(STORAGE)) == [{}, {}, ""]
+    if dialog:
+        assert visitor.page.get_by_role("button", name=TOGGLE).count() == 0
+        return
 
     jar = visitor.jar()
     sent.clear()
@@ -143,6 +151,16 @@ def test_both_token_sets_render_and_the_toggle_is_client_only(
         {},
         "",
     ]
+
+
+@pytest.mark.parametrize("scheme", SCHEMES)
+@pytest.mark.parametrize("state", SHELL_STATES, ids=lambda state: state["id"])
+def test_both_token_sets_render_and_the_toggle_is_client_only(
+    person: Arrives, state: dict[str, str], scheme: Scheme
+) -> None:
+    visitor = person(account_for(state, scheme, "tokens"), color_scheme=scheme)
+    way = partial(reach, visitor, state)
+    read_in_both_token_sets(visitor, scheme, way, dialog=state["id"] in DIALOG_STATES)
 
 
 @pytest.mark.parametrize("scheme", SCHEMES)
@@ -163,14 +181,6 @@ def test_a_mode_toggled_away_from_the_system_setting_holds_across_a_reload(
     assert not shows_tokens_of(visitor.page, scheme)
 
 
-def test_every_state_has_a_way_in() -> None:
-    """A state registered in `states.json` that `screens.py` cannot reach fails; no state is an
-    exception. The control: a state planted in the registry is the one that fails."""
-    assert unreachable(states()) == []
-    assert sorted(WAYS) == sorted(state["id"] for state in states())
-    assert unreachable([*states(), {"id": "shell.planted", "route": "/"}]) == ["shell.planted"]
-
-
 def test_the_scan_finds_a_planted_violation(person: Arrives) -> None:
     """The scan's control: a clean state reports nothing blocking; the same page with an image
     that has no alternative text reports `image-alt`, critical."""
@@ -184,17 +194,21 @@ def test_the_scan_finds_a_planted_violation(person: Arrives) -> None:
     ]
 
 
-@pytest.mark.parametrize("scheme", SCHEMES)
-@pytest.mark.parametrize("state", states(), ids=lambda state: state["id"])
-def test_no_state_has_a_serious_or_critical_violation(
-    person: Arrives, state: dict[str, str], scheme: Scheme
-) -> None:
-    visitor = person("emil", color_scheme=scheme)
-    reach(visitor, state)
+def scan_state(visitor: Person, way: Callable[[], None]) -> None:
+    way()
     if visitor.clock_stopped:
         # axe schedules its work on the page's timers: on a stopped clock the scan never ends.
         act("starting the page's clock again", visitor.page.clock.resume)
     assert scan.blocking(scan.scan(visitor.page)) == []
+
+
+@pytest.mark.parametrize("scheme", SCHEMES)
+@pytest.mark.parametrize("state", SHELL_STATES, ids=lambda state: state["id"])
+def test_no_state_has_a_serious_or_critical_violation(
+    person: Arrives, state: dict[str, str], scheme: Scheme
+) -> None:
+    visitor = person(account_for(state, scheme, "scan"), color_scheme=scheme)
+    scan_state(visitor, partial(reach, visitor, state))
 
 
 def test_the_logo_is_served_with_the_app(person: Arrives) -> None:

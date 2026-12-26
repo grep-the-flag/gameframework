@@ -40,6 +40,26 @@ DISPLAY_NAMES = {
     "iris": "Pavel Gunwale",
     "jonas": "Edda Cleat",
     "kira": "Sven Bilge",
+    # The accounts a forced change consumes, one for each use (M4 Task 15;
+    # backend/tests/browser/harness.py).
+    "fritz": "Ada Brambleton",
+    "greta": "Bruno Oakhollow",
+    "henrik": "Clara Pennywhistle",
+    "ines": "Dario Thornfield",
+    "jana": "Elin Wrenfall",
+    "karl": "Frieda Dunmore",
+    "lena": "Gustav Ashgrove",
+    "maja": "Hedda Coldwater",
+    "nico": "Ivo Fernwick",
+    "olga": "Jutta Ravenhill",
+    "pia": "Konrad Stonebridge",
+    "quirin": "Liv Larkspur",
+    # The run left in `created`, and the team with the players who are asked for a code (M4 Task 15;
+    # backend/tests/browser/test_auth_runs.py).
+    "rosa": "Mira Stonewort",
+    "toni": "Benedek Ashcombe",
+    "ursi": "Quentin Vale",
+    "vroni": "Saskia Thornbury",
 }
 
 # Where an operator puts the manifests (backend/Dockerfile, GF_DATA_DIR; api-surface.md §2.18).

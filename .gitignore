@@ -8,6 +8,7 @@ AGENTS.md
 .github/skills
 .impeccable
 .superpowers
+.playwright-mcp
 ui-mocks
 
 # impeccable writes these into the repository root and documents no way to move

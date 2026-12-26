@@ -4,5 +4,10 @@
   "runNotRunning": "The event is {{status}} right now.",
   "teamOccupied": "Your team is already working on «<title/>» ({{state}}).",
   "teamOccupiedUnnamed": "Your team is already working on a challenge ({{state}}).",
-  "challengeNotOffered": "This challenge cannot be started now."
+  "challengeNotOffered": "This challenge cannot be started now.",
+  "invalidCredentials": "Username or password is wrong.",
+  "activationRequired": "Your account is not activated yet. Ask your captain or an admin for an access code.",
+  "accountDeactivated": "This account has been deactivated.",
+  "sourceBlocked": "Too many attempts from this address. Try again in {{wait}}.",
+  "otpInvalid": "This access code is wrong, expired or already used."
 }

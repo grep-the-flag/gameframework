@@ -9,8 +9,8 @@ import type catalogue from "./locales/en/errors.json";
 export type ErrorKey = Exclude<keyof typeof catalogue, "requestId">;
 
 export const errorKeys: Readonly<Record<ProblemCode | ClientCode, ErrorKey>> = {
-  account_deactivated: "generic",
-  activation_required: "generic",
+  account_deactivated: "accountDeactivated",
+  activation_required: "activationRequired",
   archive_entry_unsafe: "generic",
   archive_too_large: "generic",
   callback_token_invalid: "generic",
@@ -33,14 +33,14 @@ export const errorKeys: Readonly<Record<ProblemCode | ClientCode, ErrorKey>> = {
   forward_auth_denied: "generic",
   idempotency_key_invalid: "generic",
   internal_error: "generic",
-  invalid_credentials: "generic",
+  invalid_credentials: "invalidCredentials",
   invalid_status_transition: "generic",
   job_key_live: "generic",
   job_not_dead: "generic",
   method_not_allowed: "generic",
   object_not_found: "generic",
   otp_not_applicable: "generic",
-  otp_invalid: "generic",
+  otp_invalid: "otpInvalid",
   participation_held: "generic",
   participation_not_found: "generic",
   placeholder_unresolved: "generic",
@@ -67,7 +67,7 @@ export const errorKeys: Readonly<Record<ProblemCode | ClientCode, ErrorKey>> = {
   session_required: "generic",
   session_restricted: "generic",
   solve_mode_mismatch: "generic",
-  source_blocked: "generic",
+  source_blocked: "sourceBlocked",
   source_not_https: "generic",
   source_unreachable: "generic",
   staff_account: "generic",
@@ -87,8 +87,18 @@ export function messageOf(problem: ApiProblem): { key: ErrorKey; requestId: stri
   return { key, requestId: problem.requestId };
 }
 
+// What is left of a block, as the person reads it (`Retry-After`, whole seconds): minutes and
+// seconds, or seconds alone; "a moment" where the answer carried none.
+export function useWait(seconds: number | null): string {
+  const { t } = useTranslation("common");
+  if (seconds === null) return t("wait.unknown");
+  const minutes = Math.floor(seconds / 60);
+  return minutes > 0 ? t("wait.minutesSeconds", { minutes, seconds: seconds % 60 }) : t("wait.seconds", { seconds });
+}
+
 export function useProblemText(problem: ApiProblem): { message: string; requestId: string | null } {
   const { t } = useTranslation("errors");
+  const wait = useWait(problem.retryAfter);
   const { key, requestId } = messageOf(problem);
-  return { message: t(key), requestId: requestId === null ? null : t("requestId", { requestId }) };
+  return { message: t(key, { wait }), requestId: requestId === null ? null : t("requestId", { requestId }) };
 }

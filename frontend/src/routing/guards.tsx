@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, useLocation } from "react-router";
 import type { ApiProblem } from "@/api/problem";
@@ -42,5 +42,10 @@ export function Guard({ table, screens }: { table: readonly Route[]; screens: Sc
   if (view.status === "unanswered" && route?.audience !== "public") return <SessionUnanswered problem={view.problem} />;
   const place = destination(view.status === "live" ? view.session : null, pathname, table);
   if (place !== pathname) return <Navigate to={place} replace />;
-  return screens[pathname]?.() ?? null;
+  // Every screen is keyed by the session's user (PLAN-T15-018; Q33 point 1): a change of account on
+  // the same route unmounts the screen and mounts a new one, so typed fields, a refusal and any
+  // answer still in flight of the old one are dropped and never shown. The same user keeps the
+  // screen, and with it what was typed.
+  const user = view.status === "live" ? view.session.user_id : "none";
+  return <Fragment key={user}>{screens[pathname]?.() ?? null}</Fragment>;
 }

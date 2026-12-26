@@ -8,7 +8,7 @@ import { MemoryRouter } from "react-router";
 import { vi } from "vitest";
 import { answer, createFakeFetch, sent, type Answer, type Fake } from "./fetch";
 import { Placeholder, Probe } from "./probes";
-import type { Route } from "../routing/routes";
+import { routes as SHIPPED, type Route } from "../routing/routes";
 
 export const API = "/api/v1";
 export const SESSION = `GET ${API}/auth/session`;
@@ -31,29 +31,30 @@ export const SIX: readonly Route[] = [
 
 type SessionBody = {
   user_id: string;
-  username: string;
-  display_name: string | null;
-  preferred_language: string;
   role: string;
   team_id: string | null;
   is_captain: boolean;
   must_change_password: boolean;
+  username: string;
+  display_name: string | null;
+  preferred_language: string;
 };
 
+// The session as `GET /auth/session` serves it, the caller's own names among it (Task 9, Q5).
 export function live(userId = "u-a", over: Partial<SessionBody> = {}): Answer {
   return answer.json({
     user_id: userId,
-    username: "ada",
-    display_name: null,
-    preferred_language: "en",
     role: "player",
     team_id: "t-1",
     is_captain: false,
     must_change_password: false,
+    username: `name-of-${userId}`,
+    display_name: null,
+    preferred_language: "en",
     ...over,
   });
 }
-export const restricted = (userId = "u-a") => live(userId, { must_change_password: true });
+export const restricted = (userId = "u-a", over: Partial<SessionBody> = {}) => live(userId, { must_change_password: true, ...over });
 export const staff = (userId = "s-1") => live(userId, { role: "admin", team_id: null });
 export const signedOut = answer.problem(401, "session_required");
 export const ok = answer.json({});
@@ -109,6 +110,35 @@ export async function loadShell(
     </MemoryRouter>,
   );
   return { ...modules, fake };
+}
+
+// A consumer of the owner beside the shell that keeps its `retry`: the way a test starts the session
+// read a person asks for, which the loading and the signed-out views do not offer, so that a read in
+// flight is not made by an aggregate answer (PLAN-T16-011, 023).
+export let ask: () => void = () => undefined;
+export const asking = {
+  beside: ({ session }: { session: { useSession: () => { retry: () => void } } }) => {
+    function Ask() {
+      ask = session.useSession().retry;
+      return null;
+    }
+    return <Ask />;
+  },
+};
+
+// The app as shipped, which the auth screens' tests drive through the owner as a person does: the
+// shipped table of routes and the shipped screens, but for `/`, where a screen that reads nothing
+// stands in for the player page. That page reads the aggregate by itself and each of its answers
+// brings a session read (Task 16); these tests count the reads of the auth flow alone.
+export function loadApp(
+  routes: Record<string, Answer[]>,
+  options: Pick<NonNullable<Parameters<typeof loadShell>[1]>, "path" | "beforeRender" | "beside"> = {},
+) {
+  return loadShell(routes, {
+    ...options,
+    table: SHIPPED,
+    screens: ({ shipped }) => ({ ...shipped.SCREENS, "/": () => <Placeholder path="/" /> }),
+  });
 }
 
 export const location = () => screen.getByTestId("location").textContent;

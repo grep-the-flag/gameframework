@@ -37,7 +37,8 @@ export function TopBar() {
       <span className="flex-1" />
       <ModeToggle />
       {/* A restricted session has no menu: the server refuses its log out (409 session_restricted). */}
-      {view.status === "live" && !view.session.must_change_password && <UserMenu />}
+      {/* Keyed by the session's user: a change of account drops the menu and its dialog (PLAN-T15-016). */}
+      {view.status === "live" && !view.session.must_change_password && <UserMenu key={view.session.user_id} />}
     </header>
   );
 }

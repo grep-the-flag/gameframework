@@ -7,7 +7,7 @@ import { answer } from "../test/fetch";
 import { AGGREGATE, CSRF, LOGIN, LOGOUT, PRIVACY, SESSION, count, live, loadShell, location, ok, rejection, settle, signedOut } from "../test/shell";
 
 const START = (id: string) => `POST /api/v1/challenges/${id}/start`;
-const menuShown = () => screen.queryByRole("button", { name: "Account" }) !== null;
+const menuShown = () => screen.queryByRole("button", { name: /^Account/ }) !== null;
 
 // CODE-011: a token naming A that arrives after the page lost its identity is refused and starts
 // nothing: a signed-out answer ends the chain, and an unanswered read waits for the person's retry
@@ -41,7 +41,7 @@ describe("a delayed token after the page lost its identity (CODE-011)", () => {
 });
 
 const logOutFromTheMenu = () => {
-  fireEvent.click(screen.getByRole("button", { name: "Account" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
   fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Log out" }));
 };
 

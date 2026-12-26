@@ -8,6 +8,8 @@ import {
   LOGOUT,
   PASSWORD,
   SESSION,
+  ask,
+  asking,
   count,
   live,
   loadShell,
@@ -24,21 +26,7 @@ import {
 const GENERIC = "That did not work. Please try again.";
 const unansweredShown = () => screen.queryByRole("button", { name: "Try again" }) !== null;
 const loginFormShown = () => shownScreen() === "/login";
-const menuShown = () => screen.queryByRole("button", { name: "Account" }) !== null;
-
-// A consumer of the owner beside the shell that keeps its `retry`: the way a test starts the session
-// read a person asks for, which the loading and the signed-out views do not offer, so that a read in
-// flight is not made by an aggregate answer (PLAN-T16-011, 023).
-let ask: () => void = () => undefined;
-const asking = {
-  beside: ({ session }: { session: { useSession: () => { retry: () => void } } }) => {
-    function Ask() {
-      ask = session.useSession().retry;
-      return null;
-    }
-    return <Ask />;
-  },
-};
+const menuShown = () => screen.queryByRole("button", { name: /^Account/ }) !== null;
 
 // The outcomes of a deciding session read, and where each lands (Q33, point 4).
 const OUTCOMES: Array<[string, Answer, string, boolean]> = [
@@ -221,7 +209,7 @@ describe("an answer that arrives after the session's identity changed is discard
     });
     await waitFor(() => expect(menuShown()).toBe(true));
     await client.request("GET", "/dashboard/player");
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Log out" }));
     await waitFor(() => expect(location()).toBe("/login"));
     held.resolve(staff()());
@@ -379,15 +367,15 @@ describe("the public /privacy", () => {
 describe("the user menu (PLAN-T13-005, 011)", () => {
   async function openMenu() {
     await waitFor(() => expect(menuShown()).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     return screen.getByRole("menu");
   }
 
-  test("holds log out alone, and its trigger carries a key of its own and no name", async () => {
-    await loadShell({ [SESSION]: [live("u-a")] });
+  test("holds the voluntary change and log out; its trigger keeps its own name and shows the username the session serves (PLAN-T13-005, 011)", async () => {
+    await loadShell({ [SESSION]: [live("u-a", { username: "res.mueller" })] });
     const menu = await openMenu();
-    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Log out"]);
-    expect(screen.queryByText(/u-a/)).toBeNull();
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Change password", "Log out"]);
+    expect(screen.getByRole("button", { name: /^Account/ })).toHaveTextContent("res.mueller");
   });
 
   test("log out sends one request, disables its control while busy, and leaves nothing of the session on screen", async () => {
@@ -498,7 +486,7 @@ describe("the owner acts on an answer only while its view is live (PLAN-T16-002,
   }
   async function logOut() {
     await waitFor(() => expect(menuShown()).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Log out" }));
   }
 
@@ -590,7 +578,7 @@ describe("the owner acts on an answer only while its view is live (PLAN-T16-002,
 describe("a log out belongs to the account that began it (PLAN-T16-024)", () => {
   async function openMenu() {
     await waitFor(() => expect(menuShown()).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     return screen.getByRole("menu");
   }
   const refuse = () => answer.problem(500, "internal_error")();
@@ -608,12 +596,16 @@ describe("a log out belongs to the account that began it (PLAN-T16-024)", () => 
     await waitFor(() => expect(count(fake, LOGOUT)).toBe(1));
     await client.request("GET", "/dashboard/player").catch(() => undefined);
     await waitFor(() => expect(count(fake, SESSION)).toBe(2));
-    await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeEnabled());
+    // The menu is keyed by the session's user (PLAN-T15-018): the next account's is a new one,
+    // and it reads the owner's log out state, which the change of account ended.
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Account/ })).toHaveTextContent("name-of-u-b"));
+    const other = await openMenu();
+    expect(within(other).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
     held.resolve(refuse());
     await settle();
     await settle();
-    expect(within(menu).queryByRole("alert")).toBeNull();
-    expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
+    expect(within(other).queryByRole("alert")).toBeNull();
+    expect(within(other).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
   });
 
   test("the same holds through an unanswered state and through a return to the first account", async () => {
@@ -636,7 +628,7 @@ describe("a log out belongs to the account that began it (PLAN-T16-024)", () => 
     held.resolve(refuse());
     await settle();
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     const again = screen.getByRole("menu");
     expect(within(again).queryByRole("alert")).toBeNull();
     expect(within(again).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
@@ -751,7 +743,7 @@ describe("the owner acts only on an answer of its current epoch", () => {
   test("a log out that a hold has overtaken, answered with success, still leaves nothing of the session", async () => {
     const late = answer.deferred();
     const shell = await held({ [AGGREGATE]: [answer.problem(403, "role_denied")], [CSRF]: [answer.csrf("tok-a", "u-a")], [LOGOUT]: [late.answer] });
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Log out" }));
     await waitFor(() => expect(count(shell.fake, LOGOUT)).toBe(1));
     await shell.hold();
@@ -832,7 +824,7 @@ describe("the owner acts only on an answer of its current epoch", () => {
   // A log out that never left reads nothing after a hold came between; one that was sent and failed
   // still reads once, since it may have ended the session.
   const logOut = () => {
-    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Log out" }));
   };
 

@@ -72,6 +72,11 @@ jobs:
   # package in-process.
   integration:
     runs-on: ubuntu-latest
+    # The stack's edge on loopback, here and in the other jobs that bring the stack up: some
+    # runners hold 127.0.0.2:443 from boot, which refuses a bind on every interface. The test
+    # harness hands the address to the stack (contract §5.6).
+    env:
+      GF_AGENT_PROXY_BIND_ADDRESS: 127.0.0.1
     defaults:
       run:
         working-directory: backend
@@ -88,12 +93,6 @@ jobs:
           sudo ss -ltnp 'sport = :443' || true
           docker ps -a || true
       - run: uv run pytest -m "integration and not fault" --no-cov
-      - name: Show what holds port 443 after a failure
-        if: failure()
-        run: |
-          sudo ss -ltnp || true
-          sudo lsof -nP -iTCP:443 || true
-          docker ps -a || true
 
   # H7 (M3-Task-Plan.md Task 19): the demo event played from the operator's first login to the last
   # solve, with two teams and with two people alone, over a stack of its own with the two released
@@ -105,6 +104,8 @@ jobs:
     runs-on: ubuntu-latest
     # An image may take the agent ten minutes to pull, and is then still an image that came.
     timeout-minutes: 30
+    env:
+      GF_AGENT_PROXY_BIND_ADDRESS: 127.0.0.1
     defaults:
       run:
         working-directory: backend
@@ -121,12 +122,6 @@ jobs:
           sudo ss -ltnp 'sport = :443' || true
           docker ps -a || true
       - run: uv run pytest -m playthrough -x --no-cov -v --durations=10
-      - name: Show what holds port 443 after a failure
-        if: failure()
-        run: |
-          sudo ss -ltnp || true
-          sudo lsof -nP -iTCP:443 || true
-          docker ps -a || true
 
   # H4/H6 (M3-Task-Plan.md Task 18): the suite stands inside the games' containers and tries to get
   # out, and watches open sessions across a pause and a finish (ADR-0018), over the same stack. The
@@ -136,6 +131,8 @@ jobs:
   isolation:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      GF_AGENT_PROXY_BIND_ADDRESS: 127.0.0.1
     defaults:
       run:
         working-directory: backend
@@ -152,12 +149,6 @@ jobs:
           sudo ss -ltnp 'sport = :443' || true
           docker ps -a || true
       - run: uv run pytest -m isolation --no-cov -v -rP --durations=10
-      - name: Show what holds port 443 after a failure
-        if: failure()
-        run: |
-          sudo ss -ltnp || true
-          sudo lsof -nP -iTCP:443 || true
-          docker ps -a || true
 
   # H8 (M4-Task-Plan.md Task 11): a real Chromium from the pinned browser image, on the players'
   # network, driven by the Playwright client of the backend's dev group over the production stack
@@ -166,6 +157,8 @@ jobs:
   # keys, and the repository is public.
   browser:
     runs-on: ubuntu-latest
+    env:
+      GF_AGENT_PROXY_BIND_ADDRESS: 127.0.0.1
     defaults:
       run:
         working-directory: backend
@@ -191,12 +184,6 @@ jobs:
           sudo ss -ltnp 'sport = :443' || true
           docker ps -a || true
       - run: uv run pytest -m browser --no-cov -v
-      - name: Show what holds port 443 after a failure
-        if: failure()
-        run: |
-          sudo ss -ltnp || true
-          sudo lsof -nP -iTCP:443 || true
-          docker ps -a || true
 
   # The owned Traefik plugin (ADR-0008; M3-Task-Plan.md Task 7): standard library only, formatted,
   # vetted and tested in the toolchain stage of deploy/traefik-plugin/Dockerfile — the Go release

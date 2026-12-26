@@ -104,10 +104,12 @@ def _answered(response: httpx.Response, status: int) -> None:
     assert response.status_code == status, _safe(response)
 
 
-def _serves(response: httpx.Response, items: list[dict[str, Any]]) -> None:
-    """The answer is `200` and carries exactly `items`, compared closed."""
+def _serves(response: httpx.Response, reader: User, items: list[dict[str, Any]]) -> None:
+    """The answer is `200`, names `reader` as the caller and carries exactly `items`, compared
+    closed."""
     _answered(response, 200)
-    answered, expected = closed(response.json()), closed({"items": items})
+    answered = closed(response.json())
+    expected = closed({"user_id": str(reader.id), "items": items})
     assert answered == expected
 
 
@@ -212,7 +214,7 @@ def test_every_member_reads_the_produced_values_after_a_solve(
 
     response = _read(client)
 
-    _serves(response, [_item(challenge, reward, value["token"])])
+    _serves(response, getattr(game, member), [_item(challenge, reward, value["token"])])
 
 
 @pytest.mark.parametrize("status", [RunStatus.paused, RunStatus.finished])
@@ -225,7 +227,7 @@ def test_a_paused_or_finished_run_still_serves_the_loot(
 
     response = _read(client)
 
-    _serves(response, [_item(challenge, reward, value["token"])])
+    _serves(response, game.player, [_item(challenge, reward, value["token"])])
 
 
 def test_a_run_finished_by_its_last_solve_serves_that_solves_loot(
@@ -237,14 +239,14 @@ def test_a_run_finished_by_its_last_solve_serves_that_solves_loot(
     status itself, and shows it moved."""
     challenge, reward, value = game.earn("flag", state=TeamChallengeState.active)
     _login(client, game.player)
-    _serves(_read(client), [])
+    _serves(_read(client), game.player, [])
 
     outcome = solve_challenge(game.db, game.run, game.team, challenge, solver=game.player)
 
     assert outcome is SolveOutcome.solved
     game.db.refresh(game.run)
     assert game.run.status is RunStatus.finished
-    _serves(_read(client), [_item(challenge, reward, value["token"])])
+    _serves(_read(client), game.player, [_item(challenge, reward, value["token"])])
 
 
 def test_the_loot_of_every_solved_challenge_is_served_in_challenge_order(
@@ -260,6 +262,7 @@ def test_the_loot_of_every_solved_challenge_is_served_in_challenge_order(
 
     _serves(
         response,
+        game.player,
         [
             _item(first[0], first[1], first[2]["token"]),
             _item(second[0], extra[1], extra[2]["token"]),
@@ -275,7 +278,7 @@ def test_a_team_with_no_solved_challenge_is_served_an_empty_set(
 
     response = _read(client)
 
-    _serves(response, [])
+    _serves(response, game.player, [])
 
 
 def test_a_solved_challenge_whose_value_is_not_in_the_vault_serves_nothing(
@@ -288,7 +291,7 @@ def test_a_solved_challenge_whose_value_is_not_in_the_vault_serves_nothing(
 
     response = _read(client)
 
-    _serves(response, [])
+    _serves(response, game.player, [])
 
 
 # ============================================================ absent by construction: unsolved
@@ -308,7 +311,7 @@ def test_an_unsolved_challenges_value_is_absent_though_it_is_in_the_vault(
 
     response = _read(client)
 
-    _serves(response, [_item(solved_challenge, solved_reward, solved_value["token"])])
+    _serves(response, game.player, [_item(solved_challenge, solved_reward, solved_value["token"])])
     shown = _shows(response, hidden["token"])
     assert not shown, "the unearned value is in the answer"
 
@@ -324,6 +327,7 @@ def test_the_ssh_keypair_is_served_as_the_loot_it_is(game: Game, client: TestCli
 
     _serves(
         response,
+        game.player,
         [
             _item(
                 challenge,
@@ -340,7 +344,7 @@ def test_the_password_is_served_without_its_hash_or_scheme(game: Game, client: T
 
     response = _read(client)
 
-    _serves(response, [_item(challenge, reward, {"password": value["password"]})])
+    _serves(response, game.player, [_item(challenge, reward, {"password": value["password"]})])
     hash_shown = _shows(response, value["password_hash"])  # the verifier a consumer is given
     scheme_shown = _shows(response, "sha512-crypt")
     assert not hash_shown
@@ -355,13 +359,8 @@ def test_the_certificate_is_served_without_its_private_key(game: Game, client: T
 
     served = holds(response.json(), value["private_key"])  # the one member only the consumer holds
     assert not served
-    # Compared closed: a failure here shows what differs and none of the values.
     public = {"certificate": value["certificate"], "ca_certificate": value["ca_certificate"]}
-    answered, expected = (
-        closed(response.json()),
-        closed({"items": [_item(challenge, reward, public)]}),
-    )
-    assert answered == expected
+    _serves(response, game.player, [_item(challenge, reward, public)])
 
 
 # ======================================================== absent by construction: another team
@@ -375,7 +374,7 @@ def test_another_teams_session_is_served_an_empty_set_and_never_these_values(
 
     response = _read(client)
 
-    _serves(response, [])
+    _serves(response, game.rival_player, [])
     shown = _shows(response, value["token"])
     assert not shown, "another team's value is in the answer"
 
@@ -393,8 +392,8 @@ def test_two_teams_that_solved_the_same_challenge_are_each_served_their_own_valu
     _login(client, game.player)
     own_response = _read(client)
 
-    _serves(rival_response, [_item(challenge, reward, theirs["token"])])
-    _serves(own_response, [_item(challenge, reward, mine["token"])])
+    _serves(rival_response, game.rival_player, [_item(challenge, reward, theirs["token"])])
+    _serves(own_response, game.player, [_item(challenge, reward, mine["token"])])
 
 
 def test_a_team_holding_its_own_value_for_a_challenge_only_another_team_solved_is_served_nothing(
@@ -412,10 +411,10 @@ def test_a_team_holding_its_own_value_for_a_challenge_only_another_team_solved_i
     _login(client, game.player)
     own_response = _read(client)
 
-    _serves(rival_response, [])
+    _serves(rival_response, game.rival_player, [])
     shown = _shows(rival_response, theirs["token"])
     assert not shown, "the team's own unearned value is in the answer"
-    _serves(own_response, [_item(challenge, reward, mine["token"])])
+    _serves(own_response, game.player, [_item(challenge, reward, mine["token"])])
 
 
 # ============================================================ absent by construction: a parameter
@@ -434,7 +433,7 @@ def test_no_query_parameter_selects_a_team(game: Game, client: TestClient, param
 
     response = _read(client, **{parameter: names_the_first_team[parameter]})
 
-    _serves(response, [])
+    _serves(response, game.rival_player, [])
     shown = _shows(response, value["token"])
     assert not shown, "the other team's value is in the answer"
 

@@ -3,5 +3,6 @@
   { "path": "/password", "audience": "restricted", "authored_text": false },
   { "path": "/staff", "audience": "staff", "authored_text": false },
   { "path": "/privacy", "audience": "public", "authored_text": true },
-  { "path": "/", "audience": "participant", "authored_text": true }
+  { "path": "/", "audience": "participant", "authored_text": true },
+  { "path": "/loot", "audience": "participant", "authored_text": false }
 ]

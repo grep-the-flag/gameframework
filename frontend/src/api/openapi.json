@@ -3133,9 +3133,14 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
           }
         },
         "required": [
+          "user_id",
           "items"
         ],
         "title": "TeamRewardsResponse",

@@ -16,6 +16,9 @@ PLAN-026): `POST /internal/test/refuse` arms it and `POST /internal/test/accept`
 created through the public routes has a handle nobody chose, so no scripted handle can fail it; the
 switch does, and the scripted `team-fail` keeps failing its first provision as before.
 
+`POST /internal/test/flag?team_id=` answers the flag a provisioned team was given, to the management
+credential alone, so that a browser test can type it (M4 Task 17); teardown forgets both together.
+
 Every lifecycle call is logged to stdout as `lifecycle <endpoint> team=<id> status=<code>`: never a
 credential, never a reward value.
 """
@@ -97,6 +100,13 @@ class Game(BaseHTTPRequestHandler):
                 return self.reply(401, None)
             SWITCH["refuse"] = path.endswith("/refuse")
             return self.reply(200, {"refuse": SWITCH["refuse"]})
+        if path == "/internal/test/flag":
+            if not self.authorized():
+                return self.reply(401, None)
+            team = parse_qs(urlparse(self.path).query).get("team_id", [""])[0]
+            if team not in TEAMS:
+                return self.reply(404, None, team)
+            return self.reply(200, {"flag": TEAMS[team]["flag"]}, team)
         if path not in ("/internal/provision", "/internal/teardown"):
             return self.reply(404, None)
         if not self.authorized():
@@ -117,7 +127,11 @@ class Game(BaseHTTPRequestHandler):
         if body["team_handle"] == FAILS_ONCE and team not in FAILED:
             FAILED.add(team)
             return self.reply(422, None, team)
-        TEAMS[team] = {"handle": body["team_handle"], "players": len(body["players"])}
+        TEAMS[team] = {
+            "handle": body["team_handle"],
+            "players": len(body["players"]),
+            "flag": body["rewards"]["flag"]["value"],
+        }
         self.reply(202, {"state": "provisioning"}, team)
 
 

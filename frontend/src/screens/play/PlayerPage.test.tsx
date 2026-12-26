@@ -189,11 +189,13 @@ describe("the page's own states", () => {
     expect(screen.getByRole("button", { name: "Refresh" })).toBeInTheDocument();
   });
 
-  test("a team without rows: the story and one line, no counter, the status in the bar", async () => {
+  test("a team without rows: the story and one line, the way to the loot and no counter, the status in the bar", async () => {
     await mount({ [AGGREGATE]: [served(dashboard({ challenges: [] }, { status: "created" }))] });
     await shown("Once upon a time.");
     expect(screen.getByText("The challenges appear when the event begins.")).toBeInTheDocument();
-    expect(screen.queryByRole("complementary")).toBeNull();
+    const rail = screen.getByRole("complementary");
+    expect(within(rail).getByRole("link", { name: "Team loot" })).toBeInTheDocument();
+    expect(rail.textContent).toBe("Team loot");
     expect(screen.getByText("Event created")).toBeInTheDocument();
   });
 

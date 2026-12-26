@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { readPlayerDashboard, startChallenge, type PlayerDashboard } from "@/api/endpoints";
+import { readPlayerDashboard, startChallenge, submitFlag, type PlayerDashboard } from "@/api/endpoints";
 import { ApiProblem } from "@/api/problem";
 import { useSession } from "@/session/useSession";
 
@@ -34,6 +34,10 @@ export function usePlayerDashboard() {
 
   const [page, setPage] = useState<PageState>({ status: "loading" });
   const [refusal, setRefusal] = useState<Refusal | null>(null);
+  const [flagRefusal, setFlagRefusal] = useState<Refusal | null>(null);
+  const [submitting, setSubmitting] = useState<ReadonlySet<string>>(new Set());
+  // The challenge the flag route answered solved and no read has shown yet (RULING-022).
+  const [unread, setUnread] = useState<string | null>(null);
   const [starting, setStarting] = useState<ReadonlySet<string>>(new Set());
   const [refreshing, setRefreshing] = useState(false);
   const [stopped, setStopped] = useState(false);
@@ -53,6 +57,7 @@ export function usePlayerDashboard() {
   const person = useRef(0);
   const keys = useRef(new Map<string, string>());
   const busy = useRef(new Set<string>());
+  const sending = useRef(new Set<string>());
   const deadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // The answer belongs to the page's own time: the user the owner shows, and no session boundary
@@ -87,6 +92,9 @@ export function usePlayerDashboard() {
           if (seq <= floor.current || seq < rendered.current) return;
           rendered.current = seq;
           setStopped(false);
+          setUnread(null);
+          // A flag's refusal goes with its form: a challenge read as anything but active has none.
+          setFlagRefusal((was) => (body.challenges.some((entry) => entry.id === was?.challengeId && entry.state === "active") ? was : null));
           setPage({ status: "shown", dashboard: body, failure: null });
         },
         (error: unknown) => {
@@ -114,6 +122,7 @@ export function usePlayerDashboard() {
   const personal = useCallback(
     (busyLabel: boolean) => {
       setRefusal(null);
+      setFlagRefusal(null);
       setStopped(false);
       read(busyLabel);
     },
@@ -182,6 +191,7 @@ export function usePlayerDashboard() {
       const began = { userId: now.current.userId, epoch: now.current.epoch };
       if (began.userId === null || now.current.held || busy.current.has(challengeId)) return;
       setRefusal(null);
+      setFlagRefusal(null);
       setStopped(false);
       const key = keys.current.get(challengeId) ?? crypto.randomUUID();
       keys.current.set(challengeId, key);
@@ -205,5 +215,36 @@ export function usePlayerDashboard() {
     [current, read],
   );
 
-  return { page, refreshing, starting, refusal, held, refresh, start };
+  // One submission per challenge at a time. The flag is passed on as typed and kept nowhere here.
+  // Null where nothing was sent. A success ends every read begun before it, which would show the
+  // row as it was, and every answered submission is followed by one read (RULING-022).
+  const submit = useCallback(
+    (challengeId: string, flag: string): Promise<void> | null => {
+      const began = { userId: now.current.userId, epoch: now.current.epoch };
+      if (began.userId === null || now.current.held || sending.current.has(challengeId)) return null;
+      setRefusal(null);
+      setFlagRefusal(null);
+      setStopped(false);
+      sending.current.add(challengeId);
+      setSubmitting(new Set(sending.current));
+      const done = (problem: ApiProblem | null) => {
+        sending.current.delete(challengeId);
+        if (!alive.current) return;
+        setSubmitting(new Set(sending.current));
+        if (!current(began)) return;
+        if (problem === null) {
+          floor.current = started.current;
+          setUnread(challengeId);
+        } else setFlagRefusal({ problem, challengeId });
+        if (problem === null || !UNANSWERED.has(problem.code)) read(false);
+      };
+      return submitFlag(challengeId, { flag }).then(
+        () => done(null),
+        (error: unknown) => done(asProblem(error)),
+      );
+    },
+    [current, read],
+  );
+
+  return { page, refreshing, starting, refusal, held, refresh, start, submit, submitting, flagRefusal, unread };
 }

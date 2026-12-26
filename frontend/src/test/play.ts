@@ -9,6 +9,7 @@ import { AGGREGATE, API, CSRF, SESSION, live, loadShell } from "./shell";
 
 export { AGGREGATE, API, CSRF, SESSION };
 export const START = (id: string) => `POST ${API}/challenges/${id}/start`;
+export const FLAG = (id: string) => `POST ${API}/challenges/${id}/flag`;
 export const csrf = () => answer.csrf("tok-a", "u-a");
 
 export type Entry = PlayerDashboard["challenges"][number];

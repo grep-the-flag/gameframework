@@ -9,5 +9,10 @@
   "activationRequired": "Your account is not activated yet. Ask your captain or an admin for an access code.",
   "accountDeactivated": "This account has been deactivated.",
   "sourceBlocked": "Too many attempts from this address. Try again in {{wait}}.",
-  "otpInvalid": "This access code is wrong, expired or already used."
+  "otpInvalid": "This access code is wrong, expired or already used.",
+  "flagIncorrect": "That is not the right flag.",
+  "rateLimited": "Too many attempts. Try again in {{wait}}.",
+  "runPaused": "The event is paused.",
+  "challengeNotActive": "This challenge is no longer active.",
+  "solveModeMismatch": "This challenge is not solved with a flag."
 }

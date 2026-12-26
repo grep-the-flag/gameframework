@@ -29,7 +29,17 @@
     "provision_failed": "Failed",
     "solved": "Solved"
   },
-  "rail": { "solved": "Solved", "count": "{{solved}}/{{total}}" },
+  "flag": { "label": "Flag", "submit": "Submit", "submitting": "Submitting", "notAccepted": "This input is not accepted." },
+  "rail": { "solved": "Solved", "count": "{{solved}}/{{total}}", "loot": "Team loot" },
+  "loot": {
+    "heading": "Team loot",
+    "back": "Back to the page",
+    "empty": "Your team has no loot yet.",
+    "copy": "Copy",
+    "copied": "Copied",
+    "retrying": "Trying again",
+    "type": { "token": "token", "ssh_keypair": "key pair", "password": "password", "ssl_cert": "certificate" }
+  },
   "run": {
     "chip": "Event {{status}}",
     "status": { "created": "created", "running": "running", "paused": "paused", "finished": "finished" }

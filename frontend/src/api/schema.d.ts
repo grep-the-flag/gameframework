@@ -2259,6 +2259,8 @@ export interface components {
         TeamRewardsResponse: {
             /** Items */
             items: components["schemas"]["TeamRewardOut"][];
+            /** User Id */
+            user_id: string;
         };
         /** TransitionRequest */
         TransitionRequest: {

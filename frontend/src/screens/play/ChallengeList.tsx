@@ -17,6 +17,13 @@ export type ListProps = {
   notice?: React.ReactNode;
   onStart: (challengeId: string) => void;
   onRefresh: () => void;
+  // The flag submissions of the page's hook, and the challenge answered solved and not yet read.
+  flags?: {
+    submitting: ReadonlySet<string>;
+    refusal: { problem: ApiProblem; challengeId: string } | null;
+    onSubmit: (challengeId: string, flag: string) => Promise<void> | null;
+  };
+  unread?: string | null;
 };
 
 const RUN_STATUSES = ["created", "running", "paused", "finished"] as const;
@@ -61,7 +68,7 @@ function StartRefusal({ problem, entries, languages }: { problem: ApiProblem; en
 }
 
 export function ChallengeList(props: ListProps) {
-  const { entries, languages, starting, refusal, refreshing, held = false, notice, onStart, onRefresh } = props;
+  const { entries, languages, starting, refusal, refreshing, held = false, notice, onStart, onRefresh, flags, unread = null } = props;
   const { t } = useTranslation("play");
   return (
     <section aria-labelledby="challenges-heading" className="rounded-lg border border-border bg-card">
@@ -77,7 +84,23 @@ export function ChallengeList(props: ListProps) {
       {refusal !== null && <StartRefusal problem={refusal.problem} entries={entries} languages={languages} />}
       <ul>
         {entries.map((entry) => (
-          <ChallengeRow key={entry.id} entry={entry} languages={languages} busy={starting.has(entry.id)} held={held} onStart={onStart} />
+          <ChallengeRow
+            key={entry.id}
+            entry={entry}
+            languages={languages}
+            busy={starting.has(entry.id)}
+            held={held}
+            onStart={onStart}
+            unread={entry.id === unread}
+            flag={
+              flags && {
+                busy: flags.submitting.has(entry.id),
+                held,
+                refusal: flags.refusal?.challengeId === entry.id ? flags.refusal.problem : null,
+                onSubmit: (flag) => flags.onSubmit(entry.id, flag),
+              }
+            }
+          />
         ))}
       </ul>
     </section>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { readPlayerDashboard, startChallenge, submitFlag, type PlayerDashboard } from "@/api/endpoints";
+import { issueOtp, readPlayerDashboard, renameTeam, startChallenge, submitFlag, type PlayerDashboard } from "@/api/endpoints";
 import { ApiProblem } from "@/api/problem";
 import { useSession } from "@/session/useSession";
 
@@ -12,6 +12,8 @@ export type PageState =
   | { status: "failed"; problem: ApiProblem }
   | { status: "shown"; dashboard: PlayerDashboard; failure: ApiProblem | null };
 export type Refusal = { problem: ApiProblem; challengeId: string };
+export type Renamed = { problem: ApiProblem | null };
+export type Issued = { otp: string; expiresAt: string } | { problem: ApiProblem };
 
 const POLL_MS = 2_000;
 const WINDOW_MS = 30_000;
@@ -20,16 +22,27 @@ const UNANSWERED = new Set<string>(["no_answer", "not_a_problem", "csrf_unavaila
 
 const asProblem = (error: unknown) => (error instanceof ApiProblem ? error : new ApiProblem({ status: 0, code: "no_answer" }));
 
+const LOADING: PageState = { status: "loading" };
+
+// The page with its team under the answered name, where it still shows that team (PLAN-T18-002).
+function withName(was: PageState, teamId: string, name: string): PageState {
+  if (was.status !== "shown" || was.dashboard.team?.id !== teamId) return was;
+  return { ...was, dashboard: { ...was.dashboard, team: { ...was.dashboard.team, name } } };
+}
+
 // The one read of the player page and what goes with it (api-surface.md §2.15; Q18, Q32, Q33).
 //
 // Reads: every 2 s while a challenge is being prepared or the window is open — one interval, one
 // 30 s deadline for the window — otherwise on the person's own action, once after an answered
-// start, and when the window is focused again. An answer is published only for the user the owner
+// start, flag, rename or access code, and when the window is focused again. An answer is published only for the user the owner
 // shows and under the epoch the read began in (PLAN-T16-019, 025); one that a newer read has
 // already overtaken is discarded, and a failure ends every read that was out (PLAN-T16-029). A
-// failed or unanswered read ends the polling: the next read is the person's.
+// failed or unanswered read ends the polling: the next read is the person's. So does an answer
+// that names another user, which also hides the page until a session read decides and voids the
+// reads still out, on a page still loading too; such a page is read once more by itself and ends in
+// "Try again" at the second such answer (CODE-T18-001, 007).
 export function usePlayerDashboard() {
-  const { view, held, epoch } = useSession();
+  const { view, held, epoch, doubted, anotherUser } = useSession();
   const userId = view.status === "live" ? view.session.user_id : null;
 
   const [page, setPage] = useState<PageState>({ status: "loading" });
@@ -39,6 +52,8 @@ export function usePlayerDashboard() {
   // The challenge the flag route answered solved and no read has shown yet (RULING-022).
   const [unread, setUnread] = useState<string | null>(null);
   const [starting, setStarting] = useState<ReadonlySet<string>>(new Set());
+  const [renaming, setRenaming] = useState(false);
+  const [issuing, setIssuing] = useState<ReadonlySet<string>>(new Set());
   const [refreshing, setRefreshing] = useState(false);
   const [stopped, setStopped] = useState(false);
   const [focusOpen, setFocusOpen] = useState(false);
@@ -49,6 +64,8 @@ export function usePlayerDashboard() {
   useLayoutEffect(() => {
     now.current = { userId, held, epoch };
   });
+  // The answers of this page's own time that named another user.
+  const disputes = useRef(0);
   const alive = useRef(false);
   const started = useRef(0);
   const rendered = useRef(0);
@@ -58,6 +75,8 @@ export function usePlayerDashboard() {
   const keys = useRef(new Map<string, string>());
   const busy = useRef(new Set<string>());
   const sending = useRef(new Set<string>());
+  const naming = useRef(false);
+  const coding = useRef(new Set<string>());
   const deadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // The answer belongs to the page's own time: the user the owner shows, and no session boundary
@@ -84,9 +103,26 @@ export function usePlayerDashboard() {
       readPlayerDashboard().then(
         (body) => {
           settle();
-          if (!current(began) || body.user_id !== began.userId) {
-            // A read that a session boundary made void leaves the page to read again.
-            if (alive.current && body.user_id === now.current.userId) setNudge((n) => n + 1);
+          const another = body.user_id !== began.userId;
+          const ofThisTime = current(began);
+          // News of the session, unless the answer is of an epoch the owner has since decided past:
+          // the doubt goes up whatever the page shows, and the hold voids the reads still out.
+          if (alive.current && another && (now.current.held || ofThisTime)) {
+            setStopped(true);
+            anotherUser();
+          }
+          if (!ofThisTime) {
+            // A read that a session boundary made void leaves a loading page to read again.
+            if (alive.current) setNudge((n) => n + 1);
+            return;
+          }
+          if (another) {
+            // One read follows by itself; at the second such answer a loading page ends in "Try again".
+            disputes.current += 1;
+            if (disputes.current > 1) {
+              const problem = new ApiProblem({ status: 0, code: "no_answer" });
+              setPage((was) => (was.status === "loading" ? { status: "failed", problem } : was));
+            }
             return;
           }
           if (seq <= floor.current || seq < rendered.current) return;
@@ -114,7 +150,7 @@ export function usePlayerDashboard() {
         },
       );
     },
-    [current],
+    [current, anotherUser],
   );
 
   // The person's own read: the refresh action, an action of their own, the window focused again. Only
@@ -184,6 +220,15 @@ export function usePlayerDashboard() {
     return () => clearInterval(interval);
   }, [polling, read]);
 
+  // A mutation the server answered, a success or a refusal, is followed by one read; one it never
+  // answered, or that never left, by none (RULING-022).
+  const readAfter = useCallback(
+    (problem: ApiProblem | null) => {
+      if (problem === null || !UNANSWERED.has(problem.code)) read(false);
+    },
+    [read],
+  );
+
   // One start per intent. The key of an intent that got no answer is the person's repeat's; any
   // other answer ends the intent (Q32, PLAN-023).
   const start = useCallback(
@@ -205,14 +250,14 @@ export function usePlayerDashboard() {
         // What a session boundary made void shows nothing and sends nothing (PLAN-T16-028).
         if (!current(began)) return;
         if (problem !== null) setRefusal({ problem, challengeId });
-        if (problem === null || !UNANSWERED.has(problem.code)) read(false);
+        readAfter(problem);
       };
       startChallenge(challengeId, key).then(
         () => done(null),
         (error: unknown) => done(asProblem(error)),
       );
     },
-    [current, read],
+    [current, readAfter],
   );
 
   // One submission per challenge at a time. The flag is passed on as typed and kept nowhere here.
@@ -246,5 +291,81 @@ export function usePlayerDashboard() {
     [current, read],
   );
 
-  return { page, refreshing, starting, refusal, held, refresh, start, submit, submitting, flagRefusal, unread };
+  // The captain's rename. It answers null where there is nothing to show: nothing was sent, or the
+  // answer belongs to an earlier time of the page.
+  const rename = useCallback(
+    async (teamId: string, name: string): Promise<Renamed | null> => {
+      const began = { userId: now.current.userId, epoch: now.current.epoch };
+      if (began.userId === null || now.current.held || naming.current) return null;
+      setRefusal(null);
+      setStopped(false);
+      naming.current = true;
+      setRenaming(true);
+      let answered: string | null = null;
+      let problem: ApiProblem | null = null;
+      try {
+        answered = (await renameTeam(teamId, { name })).name;
+      } catch (error) {
+        problem = asProblem(error);
+      }
+      naming.current = false;
+      if (!alive.current) return null;
+      setRenaming(false);
+      if (!current(began)) return null;
+      if (answered !== null) {
+        // What was read before this answer may still carry the old name: it is dropped.
+        floor.current = started.current;
+        const shown = answered;
+        setPage((was) => withName(was, teamId, shown));
+      }
+      readAfter(problem);
+      return { problem };
+    },
+    [current, readAfter],
+  );
+
+  // The captain's access code for a member. The code passes through to the caller: nothing of it is
+  // kept here.
+  const issue = useCallback(
+    async (memberId: string): Promise<Issued | null> => {
+      const began = { userId: now.current.userId, epoch: now.current.epoch };
+      if (began.userId === null || now.current.held || coding.current.has(memberId)) return null;
+      setRefusal(null);
+      setStopped(false);
+      coding.current.add(memberId);
+      setIssuing(new Set(coding.current));
+      let answer: Issued;
+      try {
+        const body = await issueOtp({ user_id: memberId });
+        answer = { otp: body.otp, expiresAt: body.expires_at };
+      } catch (error) {
+        answer = { problem: asProblem(error) };
+      }
+      coding.current.delete(memberId);
+      if (!alive.current) return null;
+      setIssuing(new Set(coding.current));
+      if (!current(began)) return null;
+      readAfter("problem" in answer ? answer.problem : null);
+      return answer;
+    },
+    [current, readAfter],
+  );
+
+  return {
+    page: doubted ? LOADING : page,
+    refreshing,
+    starting,
+    refusal,
+    held,
+    refresh,
+    start,
+    submit,
+    submitting,
+    flagRefusal,
+    unread,
+    renaming,
+    issuing,
+    rename,
+    issue,
+  };
 }

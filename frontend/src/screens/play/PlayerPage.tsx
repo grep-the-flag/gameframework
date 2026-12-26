@@ -9,6 +9,7 @@ import { publishBar, type RunStatus } from "@/play/bar";
 import { usePlayerDashboard } from "@/play/usePlayerDashboard";
 import { SessionLoading } from "@/routing/guards";
 import { useSession } from "@/session/useSession";
+import { TeamPanel } from "../team/TeamPanel";
 import { ChallengeList } from "./ChallengeList";
 import { StoryPanel } from "./StoryPanel";
 
@@ -55,7 +56,8 @@ function Again({ label, refreshing, onClick }: { label: string; refreshing: bool
 export function PlayerPage() {
   const { t } = useTranslation("play");
   const { view } = useSession();
-  const { page, refreshing, starting, refusal, held, refresh, start, submit, submitting, flagRefusal, unread } = usePlayerDashboard();
+  const { page, refreshing, starting, refusal, held, refresh, start, submit, submitting, flagRefusal, unread, renaming, issuing, rename, issue } =
+    usePlayerDashboard();
   const shown = page.status === "shown" ? page.dashboard : null;
   const languages = [view.status === "live" ? view.session.preferred_language : null, shown?.event.run.language_default];
   const withTeam = shown !== null && shown.team !== null;
@@ -124,18 +126,21 @@ export function PlayerPage() {
           />
         )}
       </div>
-      <Rail entries={entries} unread={unread} />
+      <aside className="flex min-w-0 flex-col gap-4">
+        <Rail entries={entries} unread={unread} />
+        <TeamPanel key={dashboard.team.id} team={dashboard.team} actions={{ held, renaming, issuing, rename, issue }} />
+      </aside>
     </div>
   );
 }
 
 // "Solved x of y", counted from the served states where there are rows, and the way to the team's
-// loot, there for every page with a team (Q16); the team block joins it with Task 18.
+// loot, there for every page with a team (Q16).
 function Rail({ entries, unread }: { entries: PlayerDashboard["challenges"]; unread: string | null }) {
   const { t } = useTranslation("play");
   const solved = entries.filter((entry) => entry.state === "solved" || entry.id === unread).length;
   return (
-    <aside className="rounded-lg border border-border bg-card p-5">
+    <div className="rounded-lg border border-border bg-card p-5">
       {entries.length > 0 && (
         <>
           <div className="text-2xl font-bold">{t("rail.count", { solved, total: entries.length })}</div>
@@ -145,6 +150,6 @@ function Rail({ entries, unread }: { entries: PlayerDashboard["challenges"]; unr
       <Link to="/loot" className="mt-3 block text-sm underline">
         {t("rail.loot")}
       </Link>
-    </aside>
+    </div>
   );
 }

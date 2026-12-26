@@ -20,8 +20,9 @@ type LogoutState = { busy: boolean; failed: ApiProblem | null };
 // `epoch` counts the events after which no earlier read may decide; a page that reads on its own
 // records it when a read starts and discards an answer that arrives under another (PLAN-T16-025).
 // `heldFor` is the user the password typed at a login is bound to, null when none is: the password
-// itself never leaves the owner (Q20, PLAN-T15-002).
-type State = { view: SessionView; held: boolean; logoutState: LogoutState; epoch: number; heldFor: string | null };
+// itself never leaves the owner (Q20, PLAN-T15-002). `doubted` is up from a dashboard answer that
+// names another user until a session read decides; the player page shows nothing meanwhile.
+type State = { view: SessionView; held: boolean; doubted: boolean; logoutState: LogoutState; epoch: number; heldFor: string | null };
 
 // The codes that name the session or the role (Q33; Task 12's ruling on `csrf_token_invalid`).
 const NAMES_SESSION: ReadonlySet<string> = new Set([
@@ -45,7 +46,7 @@ function asProblem(error: unknown): ApiProblem {
 }
 
 function createOwner() {
-  let state: State = { view: { status: "loading" }, held: false, logoutState: { busy: false, failed: null }, epoch: 0, heldFor: null };
+  let state: State = { view: { status: "loading" }, held: false, doubted: false, logoutState: { busy: false, failed: null }, epoch: 0, heldFor: null };
   const listeners = new Set<() => void>();
   // `epoch` counts the events after which no earlier read may decide: a code that names the
   // session, a login, a password change or a log out. `generation` counts the changes of the
@@ -137,6 +138,8 @@ function createOwner() {
     }
     wanted = false;
     settleTyped(session, problem);
+    // This read decides: whatever it says is published below, with the doubt gone.
+    state = { ...state, doubted: false };
     // A role that is none of the four is a session the page does not understand: the state that
     // the server did not answer, never a participant's page.
     if (session !== null && !isKnownRole(session.role)) {
@@ -159,6 +162,15 @@ function createOwner() {
     epoch += 1;
     publish({ held: true });
     read();
+  }
+
+  // A dashboard that names another user than the page shows is news of the session, as a token
+  // that does (`admit`): the hold starts, unless one is up whose read is still to decide. A read
+  // already out when the answer came decides nothing, as after any hold (CODE-T18-001).
+  function anotherUser() {
+    if (!isLive()) return;
+    publish({ doubted: true });
+    if (!state.held) hold();
   }
 
   const hooks: SessionHooks = {
@@ -276,6 +288,7 @@ function createOwner() {
 
   return {
     hooks,
+    anotherUser,
     start: read,
     retry: read,
     login,

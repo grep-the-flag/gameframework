@@ -9,6 +9,7 @@ import type { PlayerDashboard } from "../api/endpoints";
 import { answer } from "./fetch";
 import { AGGREGATE, FLAG, dashboard, entry, served as aggregate } from "./play";
 import { CSRF, LOGIN, PASSWORD, PRIVACY, REWARDS, SESSION, live, loadApp, loadShell, ok, restricted, signedOut, staff } from "./shell";
+import { ANNA, ERASED, OTP, RENAME, RETO, captain as captainSession, issued, member, teamOf, type Member } from "./team";
 
 export type State = { id: string; route: string };
 export type Way = (state: State) => Promise<{ served: readonly string[] }>;
@@ -254,7 +255,68 @@ export const ways: Record<string, Way> = {
   },
   ...playWays(),
   ...lootWays(),
+  ...teamWays(),
 };
+
+// The states of the team block and its dialogs (M4 Task 18). The roster's names are served content;
+// each dialog is reached with what it also has to show: the rename's refused field, the refused
+// replacement above the standing code, the code whose time has passed.
+function teamWays(): Record<string, Way> {
+  const own = member("u-a", { username: "res.mueller", display_name: "Res Müller", is_captain: true, activated: true });
+  const CODE = "K7QM4X2P";
+  const captain = async (state: State, roster: Member[], routes: Parameters<typeof loadShell>[0] = {}) => {
+    const body = dashboard({ team: teamOf(roster) });
+    await open(state, { [SESSION]: [captainSession()], [CSRF]: [answer.csrf("tok", "u-a")], [AGGREGATE]: [aggregate(body)], ...routes });
+    await screen.findByRole("region", { name: /⟦Team⟧/ });
+    return servedOf(body);
+  };
+  const issue = async (state: State, routes: Parameters<typeof loadShell>[0]) => {
+    const served = await captain(state, [own, RETO], routes);
+    fireEvent.click(await screen.findByRole("button", { name: /Issue access code/ }));
+    return served;
+  };
+  return {
+    "team.panel-player": async (state) => {
+      const body = dashboard({ team: teamOf([member("u-c", { is_captain: true, activated: true }), { ...own, is_captain: false }, ERASED]) });
+      await open(state, { [SESSION]: [live()], [AGGREGATE]: [aggregate(body)] });
+      await screen.findByText(/Deleted user/);
+      expect(screen.queryByRole("button", { name: /Rename team/ })).toBeNull();
+      return { served: servedOf(body) };
+    },
+    "team.panel-captain": async (state) => {
+      const served = await captain(state, [own, ANNA, RETO, ERASED]);
+      await screen.findByRole("button", { name: /Issue access code/ });
+      return { served };
+    },
+    "team.panel-captain-no-eligible-member": async (state) => {
+      const served = await captain(state, [own, ANNA, ERASED]);
+      await screen.findByRole("button", { name: /Rename team/ });
+      expect(screen.queryByRole("button", { name: /Issue access code/ })).toBeNull();
+      return { served };
+    },
+    "team.rename-dialog": async (state) => {
+      const refused = answer.problem(422, "request_invalid", { fields: [{ field: "body.name", message: "Value error" }] });
+      const served = await captain(state, [own, RETO], { [RENAME()]: [refused] });
+      fireEvent.click(await screen.findByRole("button", { name: /Rename team/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /Save/ }));
+      await screen.findByText(/This input is not accepted/);
+      return { served };
+    },
+    "team.otp-dialog-issued": async (state) => {
+      const routes = { [OTP]: [issued(CODE, "2999-01-01T16:42:00Z"), answer.problem(404, "object_not_found")] };
+      const served = await issue(state, routes);
+      fireEvent.click(await screen.findByRole("button", { name: /Issue a new code/ }));
+      await screen.findByRole("alert");
+      expect(screen.getByText(CODE)).toBeInTheDocument();
+      return { served: [...served, CODE] };
+    },
+    "team.otp-dialog-expired": async (state) => {
+      const served = await issue(state, { [OTP]: [issued(CODE, "2000-01-01T00:00:00Z")] });
+      await screen.findByText(/has expired/);
+      return { served };
+    },
+  };
+}
 
 // The caller's username as `live()` serves it, which the user menu's trigger shows.
 const USERNAME = "name-of-u-a";
@@ -264,6 +326,7 @@ const USERNAME = "name-of-u-a";
 function servedOf(body: PlayerDashboard): string[] {
   const maps = [body.event.definition.name, body.event.definition.story];
   const lines: string[] = [USERNAME, body.team?.name ?? ""];
+  for (const person of body.team?.roster ?? []) lines.push(person.display_name ?? "", person.username ?? "");
   for (const item of body.challenges) {
     maps.push(item.title, item.game_title, ..."text" in item ? [item.text] : [], ...item.requires.map((required) => required.title));
     lines.push(String(item.points));

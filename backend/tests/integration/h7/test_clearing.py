@@ -3,12 +3,15 @@ while the worker runs it can still deploy, while the agent runs it can still be 
 somebody else has on the same daemon is theirs. Everything that would touch the daemon is a
 stand-in here; the play-through's mutations are where it is seen to work."""
 
+import ast
 import json
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from gameframework.api import forward_auth
 from gameframework.services.rewards import (
     _generate_ssh_keypair,  # pyright: ignore[reportPrivateUsage]
 )
@@ -42,6 +45,7 @@ class Daemon:
         self.fails: dict[str, Exception | int] = {}  # by the first word of the command
         self.timeouts: list[float] = []
         self.logs: dict[str, str] = {}  # by the container asked for
+        self.errors: dict[str, str] = {}  # what it wrote to its other stream
         self.takes: dict[str, float] = {}  # seconds each command adds to the clock
         self.now = 1000.0  # the clock the clearing up reads
         monkeypatch.setattr(clearing.time, "monotonic", lambda: self.now)
@@ -62,7 +66,8 @@ class Daemon:
             assert "label=com.docker.compose.project=p" in args
             return subprocess.CompletedProcess(args, 0, self.stack_left, "")
         if args[0] == "logs":
-            return subprocess.CompletedProcess(args, 0, self.logs.get(args[-1], ""), "")
+            out, err = self.logs.get(args[-1], ""), self.errors.get(args[-1], "")
+            return subprocess.CompletedProcess(args, 0, out, err)
         self.timeouts.append(timeout)
         if args[:2] == ("image", "inspect"):
             return subprocess.CompletedProcess(args, 1, "", "Error response: No such image: x")
@@ -163,23 +168,33 @@ def test_a_database_that_is_gone_stops_nothing_and_takes_no_run_away(daemon: Dae
     assert runs == {OURS}
 
 
+def access(request: str, status: int | str = 200, client: str = "172.18.0.5:40712") -> str:
+    """A line of the API's access log, as uvicorn writes it."""
+    return f'INFO:     {client} - "{request} HTTP/1.1" {status} OK'
+
+
+def spoke(status: int) -> tuple[str, str]:
+    """A line that is shown, and how it is shown: each speaker's own status tells them apart."""
+    return access("GET /api/v1/health", status), f"GET /api/v1/health {status}"
+
+
 def test_the_last_words_are_those_of_the_tests_own_games_and_the_stacks_services(
     daemon: Daemon,
 ) -> None:
     daemon.held = [BOX, THEIR_BOX, NAMELESS, NETWORK]
-    daemon.logs = {"c1": "ours spoke", "c2": "theirs spoke", "c3": "whose is this"}
-    daemon.logs |= {"the-worker": "worker spoke", "the-backend": "backend spoke"}
+    daemon.logs = {"c1": spoke(201)[0], "c2": spoke(202)[0], "c3": spoke(203)[0]}
+    daemon.logs |= {"the-worker": spoke(204)[0], "the-backend": spoke(205)[0]}
 
     said = "\n".join(last_words(STACK, {OURS}))
 
-    for expected in ("ours spoke", "worker spoke", "backend spoke"):
-        assert expected in said
-    assert "theirs spoke" not in said and "whose is this" not in said
+    for status in (201, 204, 205):  # ours, the worker's, the backend's
+        assert spoke(status)[1] in said
+    assert spoke(202)[1] not in said and spoke(203)[1] not in said
 
 
 def test_before_a_run_is_known_only_the_services_have_last_words(daemon: Daemon) -> None:
     daemon.held, daemon.rows = [BOX, THEIR_BOX], None
-    daemon.logs = {"c1": "ours spoke", "c2": "theirs spoke"}
+    daemon.logs = {"c1": spoke(201)[0], "c2": spoke(202)[0]}
 
     said = last_words(STACK, set())
 
@@ -187,8 +202,8 @@ def test_before_a_run_is_known_only_the_services_have_last_words(daemon: Daemon)
 
 
 def test_a_run_the_database_names_has_last_words_too(daemon: Daemon) -> None:
-    daemon.logs = {"c1": "ours spoke"}
-    assert "ours spoke" in "\n".join(last_words(STACK, set()))
+    daemon.logs = {"c1": spoke(201)[0]}
+    assert spoke(201)[1] in "\n".join(last_words(STACK, set()))
 
 
 KEY = (
@@ -199,18 +214,126 @@ KEY = (
 FLAG = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
 
 
-def test_a_log_that_holds_a_key_or_a_flag_is_shown_without_them(daemon: Daemon) -> None:
-    daemon.logs = {
-        "c1": f"job said {FLAG}\nrecord {json.dumps({'private_key': KEY})}\n"
-        f"{KEY}\none line {'Ab' * 35}",
-        "the-worker": "image sha256:" + "0f" * 32 + " is here",
-    }
+# What a run holds, in the shapes the framework makes them: a password a walk chooses, an access
+# code (8 characters of the unambiguous alphabet, which may be digits alone), a flag, the session's
+# and the pre-session's cookie, and a password that looks like an id.
+HELD = {
+    "a password": "a password of anna",
+    "an access code": "Ab3kZ9qL",
+    "an access code of digits": "23456789",
+    "a flag": FLAG,
+    "a session cookie": "kq0Yv3nD8sLr2xTg5bWcJh7mPzAeUf4iRo1aQt9yXlM",
+    "a pre-session cookie": "9f1c2b7a4d8e4f0ab3c5d6e7f8091a2b",
+    "a password shaped as an id": "3f2b1c9e-8a7d-4c6b-9e0f-1a2b3c4d5e6f",
+}
+
+
+def planted(value: str) -> list[str]:
+    """`value` where a log could carry it: in a line of its own, and in every part of every shape
+    of line that is shown."""
+    return [
+        value,
+        f"solved with {value}",
+        access(f"GET /api/v1/{value}", 404),
+        access(f"GET /api/v1/health?code={value}"),
+        access(f"POST /api/v1/challenges/{value}/flag"),
+        access("GET /api/v1/health", client=value),
+        access(f"{value} /api/v1/health"),
+        access("GET /api/v1/health", status=value),
+        f"forward-auth denied: {value}",
+        f"INFO:gameframework.worker:worker {value} ran a {value} job: state={value} attempts=1",
+        f"INFO:gameframework.worker:worker w ran a start job: state=dead attempts={value}",
+        f"INFO:gameframework.worker:worker w ran a start job: state={value} attempts=1",
+        "Traceback (most recent call last):",
+        f'  File "/app/src/gameframework/{value}.py", line 3, in run',
+        f'  File "/app/src/gameframework/worker.py", line {value}, in run',
+        f'  File "/app/src/gameframework/worker.py", line 3, in {value}',
+        f'  File "/{value}/gameframework/worker.py", line 3, in run',
+        f"    password = {value!r}",
+        f"ValueError: {value}",
+        f"{value}: refused",
+        f"{value}Error: refused",
+        f"builtins.{value}: refused",
+        f"sqlalchemy.exc.{value}: refused",
+    ]
+
+
+def test_nothing_the_run_holds_is_in_the_last_words(daemon: Daemon) -> None:
+    values = dict(HELD)
+    lines = [KEY, f"record {json.dumps({'private_key': KEY})}"]
+    for value in [*values.values(), *KEY.splitlines()]:
+        lines += planted(value)
+    daemon.logs = {"c1": "\n".join(lines)}
+    daemon.errors = {"the-backend": "\n".join(lines)}
+    daemon.logs["the-worker"] = "\n".join(lines)
+    parts = [*values.values(), *(line for line in KEY.splitlines() if "-----" not in line)]
+    assert all(part in daemon.logs["c1"] for part in parts)  # there to be found
 
     said = "\n".join(last_words(STACK, {OURS}))
 
-    for part in (FLAG, "b3BlbnNzaC1rZXktdjEsynthetic", "Ab" * 35):
-        assert part not in said
-    assert "job said" in said and "0f" * 32 in said  # what is no secret stays
+    survived = [part for part in parts if part in said]
+    assert survived == []
+
+
+def test_each_shape_of_line_that_is_admitted_is_shown_rebuilt(daemon: Daemon) -> None:
+    daemon.held = []  # no game: the two services alone
+    daemon.logs = {
+        "the-backend": "\n".join(
+            [
+                access("POST /api/v1/challenges/0b5c/flag?x=1", 422),
+                access("GET /internal/traefik-config"),
+                access("GET /internal/forward-auth", 403),
+                access("GET /favicon.ico", 404),
+                "something said in words of its own",
+                "Traceback (most recent call last):",
+                '  File "/app/src/gameframework/services/jobs.py", line 12, in run_once',
+                '  File "/app/.venv/lib/python3.12/site-packages/x/y.py", line 1, in z',
+                "gameframework.services.jobs.PermanentJobError: the manifest is invalid",
+            ]
+        ),
+        "the-worker": "INFO:gameframework.worker:worker w-1 ran a provision job: "
+        "state=succeeded attempts=1",
+    }
+    daemon.errors = {
+        "the-backend": "\n".join(
+            [
+                "forward-auth denied: no_active_challenge",
+                "KeyError: 'x'",
+                "sqlalchemy.exc.IntegrityError: (psycopg.errors.UniqueViolation) duplicate",
+            ]
+        )
+    }
+
+    said = last_words(STACK, set())
+
+    assert said == [
+        "--- worker\nran a provision job: state=succeeded attempts=1",
+        "--- backend\n"
+        "POST /api/v1/challenges/{challenge_id}/flag 422\n"
+        "GET /internal/traefik-config 200\n"
+        "GET /internal/forward-auth 403\n"
+        "GET <other path> 404\n"
+        "Traceback (most recent call last):\n"
+        "  gameframework/services/jobs.py line 12\n"
+        "gameframework.services.jobs.PermanentJobError\n"
+        "forward-auth denied: no_active_challenge\n"
+        "KeyError\n"
+        "sqlalchemy.exc.IntegrityError\n"
+        "(2 other lines withheld)",
+    ]
+
+
+def test_every_reason_forward_auth_denies_with_is_one_that_is_shown() -> None:
+    tree = ast.parse(Path(forward_auth.__file__).read_text())
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    returned = {
+        node.value.value
+        for node in ast.walk(functions["_authorize"])
+        if isinstance(node, ast.Return)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+    assert returned == set(clearing.DENIED_BECAUSE)
 
 
 def test_logs_that_cannot_be_read_do_not_keep_anybody_from_clearing_up(daemon: Daemon) -> None:

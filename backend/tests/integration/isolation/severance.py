@@ -22,6 +22,7 @@ from typing import Any
 
 from ...stack.compose_cli import REQUIRED
 from ..h7.person import Connection, Held, Person
+from ..h7.secret import Secret
 from ..harness import DECODE_ERROR, Stack, await_poll, in_backend, polls, proxy_log
 from . import compose
 
@@ -173,7 +174,7 @@ class Session:
         self._lines += 1
         line, sent = f"line {self._lines}", time.monotonic()
         try:
-            assert self._held.says(line) == line
+            assert self._held.says(line) == Secret(line)
         except (AssertionError, OSError):
             self._failed = time.monotonic()
         else:

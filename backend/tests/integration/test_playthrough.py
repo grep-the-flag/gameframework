@@ -23,7 +23,15 @@ import yaml
 from ..stack.compose_cli import REQUIRED
 from .h7.board import solve
 from .h7.clearing import clear, images_as_they_were, last_words, sweep
-from .h7.event import DISPLAY_NAMES, FINISH_SECONDS, TEARDOWN_SECONDS, Loot, Player, Staff
+from .h7.event import (
+    DISPLAY_NAMES,
+    FINISH_SECONDS,
+    REFUSED,
+    TEARDOWN_SECONDS,
+    Loot,
+    Player,
+    Staff,
+)
 from .h7.look import (
     Files,
     Object,
@@ -226,8 +234,10 @@ def test_the_players_machine_has_ssh_and_knows_where_the_games_are(machine: Mach
     tried = early.ssh(Connection("p-0", REQUIRED["GF_PLAYER_TCP_HOST"], "20000"), "true")
     early.leave()
 
-    assert tried.returncode == 255
-    assert f"{REQUIRED['GF_PLAYER_TCP_HOST']} port 20000: Connection refused" in tried.stderr
+    # Looked at first and asserted on after: a failed check prints nothing `ssh` said.
+    said = f"{REQUIRED['GF_PLAYER_TCP_HOST']} port 20000: Connection refused" in tried.stderr
+    refused = tried.returncode, said
+    assert refused == (255, True)
 
 
 # ==================================================================== two teams
@@ -551,9 +561,10 @@ def test_everyone_logs_in_as_themselves_with_the_line_from_their_text(two: World
         own = team.handles[player.person.name]
         told = player.read_where_to_log_in(2)
         assert (told.user, told.port) == (own, str(two.box_port))
-        assert player.log_in() == own
+        assert player.log_in() == Secret(own)
     assert len({*two.north.handles.values(), *two.south.handles.values()}) == 3
-    assert two.cora.knock().startswith("SSH-2.0-")  # what will not be there after the run
+    greets = two.cora.knock().startswith("SSH-2.0-")  # what will not be there after the run
+    assert greets
 
 
 def test_another_teams_flag_is_refused(two: World, tell: Tell) -> None:
@@ -562,7 +573,7 @@ def test_another_teams_flag_is_refused(two: World, tell: Tell) -> None:
         "cora": two.cora.person.hold(two.cora.at),
     }
     for name, session in two.held.items():
-        assert session.says(f"{name} is in") == f"{name} is in"
+        assert session.says(f"{name} is in") == Secret(f"{name} is in")
 
     began = time.monotonic()
     two.anna.change_the_script()
@@ -594,7 +605,7 @@ def credentials(box: Files, team: Team) -> dict[str, list[str]]:
 
 def test_a_flag_solves_b_and_the_announcement_names_nobody(two: World) -> None:
     for name, session in two.held.items():
-        assert session.says(f"{name} is still in") == f"{name} is still in"
+        assert session.says(f"{name} is still in") == Secret(f"{name} is still in")
     two.box_before = two.files(BOX)
 
     two.anna.submit(2, two.north.flag)
@@ -636,10 +647,10 @@ def test_north_is_out_of_b_and_souths_open_session_goes_on(two: World) -> None:
 
     assert two.held["anna"].ended(seconds=15)
     for player in (two.anna, two.ben):
-        assert player.try_to_log_in() == player.refusal
+        assert player.try_to_log_in() == REFUSED
 
-    assert two.held["cora"].says("cora plays on") == "cora plays on"
-    assert two.cora.log_in() == two.south.handles["cora"]
+    assert two.held["cora"].says("cora plays on") == Secret("cora plays on")
+    assert two.cora.log_in() == Secret(two.south.handles["cora"])
     status = two.cora.person.api("GET", "/event")["run"]["status"]
     assert status == "running"
 
@@ -729,7 +740,8 @@ def test_two_people_play_alone_and_the_standings_are_per_person(solo: Solo, tell
         player.start(2, solo.staff)
         assert player.read_where_to_log_in(2).port == str(solo.box_port)
         player.log_in()
-        assert player.knock().startswith("SSH-2.0-")
+        greets = player.knock().startswith("SSH-2.0-")
+        assert greets
 
     began = time.monotonic()
     for player in both:

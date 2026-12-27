@@ -185,6 +185,33 @@ jobs:
           docker ps -a || true
       - run: uv run pytest -m browser --no-cov -v
 
+  # M4 criterion 1: the demo event played in the browser, the released games by their digests
+  # (M4-Task-Plan.md Task 20; backend/tests/browser/test_demo_event.py). Its steps rest on each
+  # other, so it stops at the first that fails, and it has a stack of its own, so a job of its own.
+  # Nothing it saw is uploaded: what a failure may say is in the log.
+  browser-playthrough:
+    runs-on: ubuntu-latest
+    # As `playthrough`: the games' images may take their time to come.
+    timeout-minutes: 30
+    env:
+      GF_AGENT_PROXY_BIND_ADDRESS: 127.0.0.1
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: docker version
+      - run: docker compose version
+      - run: uv sync
+      - name: Show what holds port 443 before the tests
+        run: |
+          sudo ss -ltnp 'sport = :443' || true
+          docker ps -a || true
+      - run: uv run pytest -m browser_playthrough -x --no-cov -v --durations=10
+
   # The owned Traefik plugin (ADR-0008; M3-Task-Plan.md Task 7): standard library only, formatted,
   # vetted and tested in the toolchain stage of deploy/traefik-plugin/Dockerfile — the Go release
   # the pinned Traefik is built with, pinned there where Dependabot tracks it — run through docker

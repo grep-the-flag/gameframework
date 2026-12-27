@@ -18,12 +18,23 @@ No step is said to be done that was not, and none keeps the next from being trie
 written: the database goes with the stack. A run that came to its end needs none of this, and has
 shown before that nothing was left."""
 
+import builtins
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+
+import psycopg.errors
+import sqlalchemy.exc
+
+import gameframework
+from gameframework.db.models.infrastructure import JobState
+from gameframework.services import jobs
 
 from ..harness import Stack, docker, remove_instances, sql
 from .look import objects
@@ -34,13 +45,36 @@ from .look import objects
 REMOVING_SECONDS = 150
 # For each question before the removals, which must not use their time up.
 ASKING_SECONDS = 30
-# A private key, whole or one line of it, and a flag (SDK contract §5.2: 32 characters of base32).
-SECRETS = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
-    r"|(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[A-Z])[A-Za-z0-9+/]{40,}={0,2}"
-    r"|(?<![A-Z2-7])[A-Z2-7]{32}(?![A-Z2-7])",
-    re.DOTALL,
+# The API's access log (uvicorn). The query and the client's address are not taken.
+ACCESS = re.compile(
+    r'^INFO:\s+\S+ - "(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) ([^ "?]+)(?:\?[^ "]*)?'
+    r" HTTP/1\.[01]\" ([1-5]\d\d)(?: [A-Za-z' -]+)?$"
 )
+# The reasons `api/forward_auth.py` refuses with.
+DENIED_BECAUSE = (
+    "session_missing",
+    "session_ambiguous",
+    "session_invalid",
+    "session_restricted",
+    "run_not_running",
+    "no_team",
+    "no_active_challenge",
+    "host_not_authorized",
+    "cross_site_request",
+)
+DENIAL = re.compile(rf"^forward-auth denied: ({'|'.join(DENIED_BECAUSE)})$")
+JOB_TYPES = tuple(value for name, value in vars(jobs).items() if name.endswith("_JOB_TYPE"))
+# The worker's word for a job it ran (`worker.py`). Its own identity is not taken.
+RAN = re.compile(
+    rf"^INFO:gameframework\.worker:worker \S+ ran a ({'|'.join(JOB_TYPES)}) job: "
+    rf"state=({'|'.join(JobState)}) attempts=(\d{{1,3}})$"
+)
+TRACEBACK = "Traceback (most recent call last):"
+# A traceback's place, where the file is one of the framework's own. The function is not taken.
+FRAME = re.compile(r'^  File "(?:[^"]*/)?gameframework/([\w/]+\.py)", line (\d{1,5}), in ')
+# The last line of a traceback, up to its message.
+RAISED = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)(?::.*)?$")
+LIBRARIES = {"": builtins, "sqlalchemy.exc": sqlalchemy.exc, "psycopg.errors": psycopg.errors}
 LOG_LINES = "60"
 # What asking for a container, or the daemon for anything, may end in.
 FAILED = (subprocess.SubprocessError, OSError, KeyError, ValueError)
@@ -61,15 +95,92 @@ def last_words(stack: Stack, runs: set[str]) -> list[str]:
             if found.kind == "container" and found.run in runs:
                 containers[f"{found.game} ({found.id[:12]})"] = found.id
     except FAILED as error:
-        said.append(f"--- the games: not known, {error}")
+        said.append(f"--- the games: not known ({type(error).__name__})")
     for name, container in containers.items():
         try:
             target = container or stack.container(name, timeout=ASKING_SECONDS)
             log = docker("logs", "--tail", LOG_LINES, target, timeout=30)
-            said.append(f"--- {name}\n{SECRETS.sub('<removed>', log.stdout + log.stderr)}")
+            said.append(f"--- {name}\n{_shown(log.stdout.splitlines() + log.stderr.splitlines())}")
         except FAILED:
             said.append(f"--- {name}: no log")
     return said
+
+
+def _shown(lines: list[str]) -> str:
+    """The admitted lines of a log, rebuilt, and how many others there were."""
+    admitted: list[str] = []
+    withheld = 0
+    for line in lines:
+        if (rebuilt := _admitted(line)) is not None:
+            admitted.append(rebuilt)
+        elif line.strip():
+            withheld += 1
+    if withheld:
+        admitted.append(f"({withheld} other lines withheld)")
+    return "\n".join(admitted)
+
+
+def _admitted(line: str) -> str | None:
+    if found := ACCESS.match(line):
+        return f"{found[1]} {_route(found[2])} {found[3]}"
+    if found := DENIAL.match(line):
+        return f"forward-auth denied: {found[1]}"
+    if found := RAN.match(line):
+        return f"ran a {found[1]} job: state={found[2]} attempts={found[3]}"
+    if line == TRACEBACK:
+        return TRACEBACK
+    if found := FRAME.match(line):
+        if 0 < int(found[2]) <= _framework_files().get(found[1], 0):
+            return f"  gameframework/{found[1]} line {int(found[2])}"
+        return None
+    if (found := RAISED.match(line)) and _is_an_exception(found[1]):
+        return found[1]
+    return None
+
+
+def _route(path: str) -> str:
+    """The route of the app a path is one of, as the app writes it: nothing of the path itself."""
+    asked = path.split("/")
+    for route in _routes():
+        shape = route.split("/")
+        if len(shape) == len(asked) and all(
+            part == given or (part.startswith("{") and given)
+            for part, given in zip(shape, asked, strict=True)
+        ):
+            return route
+    return "<other path>"
+
+
+@cache
+def _routes() -> list[str]:
+    # Built at import, from the settings the tests give it: not before a log is read.
+    from gameframework.api.forward_auth import FORWARD_AUTH_PATH
+    from gameframework.main import app
+
+    routes = [*app.openapi()["paths"], "/internal/traefik-config", FORWARD_AUTH_PATH]
+    return sorted(routes, key=lambda route: route.count("{"))  # a literal before a parameter
+
+
+@cache
+def _framework_files() -> dict[str, int]:
+    """Each source file of the framework, with how many lines it has: the image holds these."""
+    package = Path(gameframework.__file__).parent
+    return {
+        path.relative_to(package).as_posix(): len(path.read_text().splitlines())
+        for path in package.rglob("*.py")
+    }
+
+
+def _is_an_exception(name: str) -> bool:
+    module, _, short = name.rpartition(".")
+    if module in LIBRARIES:
+        holder = LIBRARIES[module]
+    elif module.startswith("gameframework."):
+        holder = sys.modules.get(module)
+    else:
+        return False
+    found = getattr(holder, short, None)
+    return isinstance(found, type) and issubclass(found, BaseException)
 
 
 def clear(stack: Stack, runs: set[str], unconfirmed: dict[str, str] | None = None) -> list[str]:

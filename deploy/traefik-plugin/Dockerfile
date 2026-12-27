@@ -10,7 +10,7 @@ FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f366835
 # The stack's edge proxy (compose.yaml): Traefik with the plugin where its local-plugin loader looks
 # for the module --experimental.localplugins names, under the working directory, /. Only what
 # Traefik interprets is copied.
-FROM traefik:v3.8.3@sha256:06107e29a84b949f5c194b49407c5d09370ebc7e43d4fb1ae2b4652231cf7fb7 AS proxy
+FROM traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09 AS proxy
 # The digest pin freezes the Alpine snapshot, so security fixes published
 # after the pin (openssl, busybox, ...) only arrive via an upgrade here.
 RUN apk upgrade --no-cache

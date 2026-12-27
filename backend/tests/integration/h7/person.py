@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from .secret import Secret, opened
 
@@ -45,6 +46,7 @@ except (ConnectionResetError, BrokenPipeError):
     print("closed")
 """
 POLL_SECONDS = 0.5
+SSH_SECONDS = 60  # how long one command at the other end may take
 # What the proxy answers for an address it has no route for.
 NO_ROUTE_BODY = b"404 page not found"
 
@@ -149,6 +151,33 @@ def until[T](
     raise AssertionError(f"waited {seconds:g} s in vain for {what}")
 
 
+def error_class(said: str) -> str:
+    """The class of an error that is told as `Class: words`. The words are those of whatever failed,
+    and a failure of a test is public (PLAN-033)."""
+    name = said.partition(":")[0]
+    return name if all(part.isidentifier() for part in name.split(".")) else "no error class"
+
+
+ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+ADDRESS = re.compile(r"\S*/\S*")  # a word with a slash in it, as an address or a path has
+
+
+def _route(address: str) -> str:
+    """What was asked for, as a public log may name it: the path, without its ids and query."""
+    return ID.sub("{id}", urlsplit(address).path.removeprefix("/api/v1"))
+
+
+def _run(
+    what: str, command: list[str], seconds: float, given: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """`command`, run to its end. Where it does not come to one, or says what cannot be read, what
+    was tried is told and nothing else: Python's own trace is handed what had come until then."""
+    try:
+        return subprocess.run(command, input=given, capture_output=True, text=True, timeout=seconds)
+    except (subprocess.TimeoutExpired, UnicodeDecodeError) as error:
+        raise AssertionError(f"{what}: {type(error).__name__}") from None
+
+
 class Person:
     def __init__(self, machine: Machine, name: str) -> None:
         self.name = name
@@ -188,7 +217,8 @@ class Person:
         assert line, f"{self.name}'s browser has ended"
         answer = jsonlib.loads(line)
         if "error" in answer:
-            raise NoAnswer(f"{self.name}: {method} {url}: {answer['error']}")
+            why = ADDRESS.sub("...", answer["error"])
+            raise NoAnswer(f"{self.name}: {method} {_route(url)}: {why}")
         headers_sent = [(name, value) for name, value in answer["headers"]]
         return Answer(answer["status"], headers_sent, base64.b64decode(answer["body"]))
 
@@ -246,7 +276,7 @@ class Person:
         assert 200 <= answer.status < 300, told
 
     def _told(self, method: str, path: str, answer: Answer) -> str:
-        return f"{self.name}: {method} {path}: {answer}"
+        return f"{self.name}: {method} {_route(path)}: {answer}"
 
     # ------------------------------------------------------------ logging in to a game
 
@@ -263,19 +293,17 @@ class Person:
         self, to: Connection, command: str, given: str = ""
     ) -> subprocess.CompletedProcess[str]:
         """One command at the other end, `given` on its standard input."""
-        return subprocess.run(
-            [*self._login(to), command], input=given, capture_output=True, text=True, timeout=60
-        )
+        words = [*self._login(to), command]
+        return _run(f"{self.name}: ssh", words, SSH_SECONDS, given)
 
     def knock(self, at: Connection, seconds: float = 10) -> str:
         """What is behind the port the game was at. `ssh` does not tell a server that is gone from
         one that ends every session. Not getting there at all is neither, and a failure."""
         words = ["python", "-c", KNOCK, at.host, at.port, str(seconds)]
-        knocked = subprocess.run(
-            [*self._machine.run, *words], capture_output=True, text=True, timeout=seconds + 30
-        )
-        why = knocked.stderr.strip().rpartition("\n")[2]
-        assert knocked.returncode == 0, f"{self.name} could not knock at {at.host}: {why}"
+        knocked = _run(f"{self.name}: a knock", [*self._machine.run, *words], seconds + 30)
+        why = error_class(knocked.stderr.strip().rpartition("\n")[2])
+        failed = f"{self.name} could not knock at {at.host}: status {knocked.returncode}, {why}"
+        assert knocked.returncode == 0, failed
         return knocked.stdout.strip()
 
     def hold(self, to: Connection) -> "Held":
@@ -290,7 +318,11 @@ class Person:
 class Held:
     def __init__(self, command: list[str]) -> None:
         self._process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,  # inherited, it would reach the log of a failed run
+            text=True,
         )
         self._heard: queue.SimpleQueue[str] = queue.SimpleQueue()
         # When its output ended, which is when the session did.
@@ -303,12 +335,13 @@ class Held:
             self._heard.put(line.rstrip("\n"))
         self.ended_at = time.monotonic()
 
-    def says(self, line: str, seconds: float = 10) -> str:
+    def says(self, line: str, seconds: float = 10) -> Secret[str]:
+        """The line sent, and what comes back, closed: the other end may answer anything."""
         assert self._process.stdin is not None
         self._process.stdin.write(line + "\n")
         self._process.stdin.flush()
         try:
-            return self._heard.get(timeout=seconds)
+            return Secret(self._heard.get(timeout=seconds))
         except queue.Empty:
             raise AssertionError(f"the session did not answer within {seconds:g} s") from None
 

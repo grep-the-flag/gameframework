@@ -12,7 +12,17 @@ from gameframework.services.preflight import NO_DISK_BOUND, NO_MANDATORY_ACCESS,
 
 from ..harness import Stack
 from .board import requests, solve
-from .person import Answer, Connection, NoAnswer, NoRoute, Person, captain, connection, until
+from .person import (
+    Answer,
+    Connection,
+    NoAnswer,
+    NoRoute,
+    Person,
+    captain,
+    connection,
+    error_class,
+    until,
+)
 from .secret import Secret
 
 RUNNING_SECONDS = 180
@@ -70,6 +80,54 @@ DISPLAY_NAMES = {
 
 # Where an operator puts the manifests (backend/Dockerfile, GF_DATA_DIR; api-surface.md §2.18).
 DROP_IN = "/var/lib/gameframework/dropin"
+
+# What a login ends in when the game does not know the player's key.
+REFUSED = "refused by the game"
+
+
+def log_in(person: Person, at: Connection) -> Secret[str]:
+    """Who one is at the other end, closed: what a box answers may be anything, its flag too."""
+    statuses: list[int] = []
+
+    def name() -> Secret[str] | None:
+        said = person.ssh(at, "id -un")
+        statuses.append(said.returncode)
+        answered = said.stdout.strip()
+        return Secret(answered) if said.returncode == 0 and answered else None
+
+    try:
+        return until(f"{person.name} to log in", name, ROUTED_SECONDS)
+    except AssertionError as error:
+        raise AssertionError(f"{error}: ssh ended with {statuses[-1]}") from None
+
+
+def change_the_script(person: Person, at: Connection) -> None:
+    """The script somebody else runs once a minute, in the directory called as one's group."""
+    path = "/opt/maintenance/$(id -gn)/maintenance.sh"
+    done = person.ssh(at, f"cat > {path}", given="#!/bin/sh\ncat ~/flag\n")
+    failed = f"{person.name} could not change the script: ssh ended with {done.returncode}"
+    assert done.returncode == 0, failed
+
+
+def wait_for_the_flag(person: Person, at: Connection) -> Secret[str]:
+    """What the changed script leaves in its log."""
+
+    def flag() -> Secret[str] | None:
+        log = person.ssh(at, "cat /opt/maintenance/$(id -gn)/maintenance.log").stdout
+        found = re.search(r"^[A-Z2-7]{32}$", log, re.M)
+        return Secret(found[0]) if found else None
+
+    return until(f"{person.name} to find the flag in the log", flag, FLAG_SECONDS)
+
+
+def _bounded(job: dict[str, Any]) -> dict[str, Any]:
+    """A job as it is passed on: of its error the class alone."""
+    error = job.get("last_error")
+    return job if error is None else {**job, "last_error": error_class(error)}
+
+
+def _why(job: dict[str, Any]) -> str:
+    return f"{job['job_type']}: {job['last_error']}"
 
 
 @dataclass(frozen=True)
@@ -139,7 +197,7 @@ class Staff:
         self.admin.api("POST", f"/runs/{run}/transition", json={"action": "start"})
 
         def running() -> bool:
-            dead = [job["last_error"] for job in self.jobs("start", run) if job["state"] == "dead"]
+            dead = [_why(job) for job in self.jobs("start", run) if job["state"] == "dead"]
             assert not dead, f"the run did not start: {dead}"
             now = self.admin.api("GET", "/event")["run"]
             return (now["id"], now["status"]) == (run, "running")
@@ -159,10 +217,10 @@ class Staff:
         """The jobs of a kind for one thing: a run, or a game and a team."""
         listed = self.supervisor.api("GET", f"/jobs?job_type={kind}&limit=200")
         assert listed["next_cursor"] is None
-        return [job for job in listed["items"] if job["business_key"] == key]
+        return [_bounded(job) for job in listed["items"] if job["business_key"] == key]
 
     def dead_jobs(self) -> list[dict[str, Any]]:
-        return self.supervisor.api("GET", "/jobs?state=dead")["items"]
+        return [_bounded(job) for job in self.supervisor.api("GET", "/jobs?state=dead")["items"]]
 
     def finished(self, kind: str, key: str, seconds: float) -> bool:
         """Whether the job is through within that time. Not being so is no failure here: what it
@@ -210,7 +268,7 @@ class Player:
 
         def active() -> bool:
             state = self.challenge(order)["state"]
-            why = [job["last_error"] for job in staff.dead_jobs()] if "failed" in state else []
+            why = [_why(job) for job in staff.dead_jobs()] if "failed" in state else []
             assert state != "provision_failed", f"challenge {order} is {state}: {why}"
             return state == "active"
 
@@ -293,44 +351,23 @@ class Player:
         assert self._at is not None, "nobody logs in before they have read where"
         return self._at
 
-    @property
-    def refusal(self) -> tuple[int, str]:
-        """How a login ends when the game does not know the player's key: these words and no
-        others, of a missing key file or a name not found least of all."""
-        return 255, f"{self.at.user}@{self.at.host}: Permission denied (publickey)."
+    def log_in(self) -> Secret[str]:
+        return log_in(self.person, self.at)
 
-    def log_in(self) -> str:
-        """Who one is at the other end."""
-
-        def name() -> str | None:
-            said = self.person.ssh(self.at, "id -un")
-            last.append(said.stderr)
-            return said.stdout.strip() if said.returncode == 0 else None
-
-        last: list[str] = []
-        try:
-            return until(f"{self.person.name} to log in", name, ROUTED_SECONDS)
-        except AssertionError as error:
-            raise AssertionError(f"{error}: {last[-1].strip()}") from None
-
-    def try_to_log_in(self) -> tuple[int, str]:
-        """Once: what `ssh` ended with, and what it said."""
+    def try_to_log_in(self) -> str:
+        """Once: REFUSED when the game does not know the player's key, in these words and no
+        others, of a missing key file or a name not found least of all; else how `ssh` ended."""
         tried = self.person.ssh(self.at, "true")
-        return tried.returncode, tried.stderr.strip()
+        refusal = f"{self.at.user}@{self.at.host}: Permission denied (publickey)."
+        if (tried.returncode, tried.stderr.strip()) == (255, refusal):
+            return REFUSED
+        return f"ssh ended with {tried.returncode}"
 
     def change_the_script(self) -> None:
-        """The script somebody else runs once a minute, in the directory called as one's group."""
-        path = "/opt/maintenance/$(id -gn)/maintenance.sh"
-        done = self.person.ssh(self.at, f"cat > {path}", given="#!/bin/sh\ncat ~/flag\n")
-        assert done.returncode == 0, done.stderr
+        change_the_script(self.person, self.at)
 
     def wait_for_the_flag(self) -> Secret[str]:
-        def flag() -> Secret[str] | None:
-            log = self.person.ssh(self.at, "cat /opt/maintenance/$(id -gn)/maintenance.log").stdout
-            found = re.search(r"^[A-Z2-7]{32}$", log, re.M)
-            return Secret(found[0]) if found else None
-
-        return until(f"{self.person.name} to find the flag in the log", flag, FLAG_SECONDS)
+        return wait_for_the_flag(self.person, self.at)
 
     def submit(self, order: int, flag: Secret[str]) -> None:
         path = f"/challenges/{self.challenge(order)['id']}/flag"

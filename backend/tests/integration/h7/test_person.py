@@ -18,7 +18,7 @@ import yaml
 
 from ...stack.compose_cli import REPO
 from . import person as persons
-from .person import Connection, Machine, NoAnswer, Person, captain, connection, until
+from .person import Connection, Held, Machine, NoAnswer, Person, captain, connection, until
 from .secret import Secret
 
 EVENT = yaml.safe_load((REPO / "fixtures/events/demo-heist/event.yaml").read_text())
@@ -34,12 +34,13 @@ def said(status, body):
     print(json.dumps({"status": status, "headers": [["X-Id", "r"]], "body": data}), flush=True)
 for line in sys.stdin:
     asked = json.loads(line)
-    if asked["url"].endswith("/auth/csrf"):
+    path = asked["url"].partition("?")[0]
+    if path.endswith("/auth/csrf"):
         tokens += 1
         said(200, {"csrf_token": f"token-{tokens}"})
-    elif asked["url"].endswith("/refused"):
+    elif path.endswith("/refused"):
         said(409, {"status": 409, "code": "team_occupied", "challenge_state": "active"})
-    elif asked["url"].endswith("/nobody"):
+    elif path.endswith("/nobody"):
         print(json.dumps({"error": "Connection refused"}), flush=True)
     else:
         said(200, asked | {"body": base64.b64decode(asked.get("body", "")).decode()})
@@ -227,6 +228,45 @@ def test_after_a_pause_that_crossed_the_deadline_nobody_is_asked_again(
     assert asked == [0.0]
 
 
+AN_ID = "0b9c1f6e-1111-4222-8333-944444444444"
+
+
+@pytest.mark.parametrize("end", ["refused", "nobody"])
+def test_a_call_that_fails_names_its_route_and_not_its_address(anna: Person, end: str) -> None:
+    with pytest.raises((AssertionError, NoAnswer)) as failed:
+        anna.api("GET", f"/challenges/{AN_ID}/{end}?key=of-the-query")
+
+    told = str(failed.value)
+    assert f"GET /challenges/{{id}}/{end}" in told
+    assert not any(part in told for part in (AN_ID, "of-the-query", "event.test"))
+
+
+def test_a_held_session_is_compared_closed_so_that_a_failed_check_prints_none_of_it(
+    tmp_path: Path,
+) -> None:
+    flag = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+    (tmp_path / "said").write_text(flag + "\n")
+    held = Held(["sh", "-c", 'read line; exec cat "$0"', str(tmp_path / "said")])
+
+    with pytest.raises(AssertionError) as failed:
+        assert held.says("still here") == Secret("still here")
+
+    assert flag not in str(failed.value)
+
+
+def test_a_held_session_prints_nothing_of_its_other_stream(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    flag = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+    (tmp_path / "said").write_text(flag + "\n")
+    held = Held(["sh", "-c", 'cat "$0" >&2; exec cat', str(tmp_path / "said")])
+
+    heard = held.says("still here")
+
+    assert flag not in capfd.readouterr().err
+    assert heard
+
+
 def test_waiting_in_vain_says_for_what(anna: Person) -> None:
     with pytest.raises(NoAnswer, match="Connection refused"):
         anna.api("GET", "/nobody")
@@ -267,7 +307,7 @@ def test_a_held_session_answers_until_it_ends_and_its_end_is_noticed(tmp_path: P
     echoing = Machine(("sh", "-c", "exec cat", "sh"), ("true",), str(tmp_path), "")
     held = Person(echoing, "cora").hold(LINE)
 
-    assert held.says("still here") == "still here"
+    assert held.says("still here") == Secret("still here")
     assert not held.ended(seconds=0.2)
     assert held.ended_at is None
     before = time.monotonic()
@@ -345,10 +385,13 @@ def test_the_proxys_own_answer_is_nobody_behind_the_door_and_no_other_is(knocker
 
 
 def test_not_getting_to_the_door_is_not_finding_nobody_there(knocker: Person) -> None:
-    with pytest.raises(AssertionError, match="timed out"):
+    with pytest.raises(AssertionError, match="status 1, TimeoutError$"):
         knocker.knock(behind(lambda caller: time.sleep(5)), seconds=0.3)
-    with pytest.raises(AssertionError, match="could not knock at .*no.such.host.invalid"):
+    with pytest.raises(AssertionError) as failed:
         knocker.knock(Connection("p-1", "no.such.host.invalid", "22"))
+    # The status and the error's class, and not its words.
+    said = "emil could not knock at no.such.host.invalid: status 1, socket.gaierror"
+    assert str(failed.value).split("\n")[0] == said
 
 
 @pytest.fixture

@@ -12,8 +12,17 @@ import pytest
 from gameframework.services.preflight import NO_DISK_BOUND, NO_MANDATORY_ACCESS, NO_USER_NAMESPACE
 
 from ..harness import Stack
+from . import event as events
 from . import person as persons
-from .event import Loot, Player, Staff
+from .event import (
+    REFUSED,
+    Loot,
+    Player,
+    Staff,
+    change_the_script,
+    log_in,
+    wait_for_the_flag,
+)
 from .person import Connection, Machine, NoAnswer, Person
 from .secret import Secret
 
@@ -86,7 +95,11 @@ def staff(
             "GET /event": event,
         },
     )
-    supervisor = sits("supervisor", {"GET /jobs?job_type=start&limit=200": jobs or none})
+    listed = jobs or none
+    supervisor = sits(
+        "supervisor",
+        {"GET /jobs?job_type=start&limit=200": listed, "GET /jobs?state=dead": listed},
+    )
     return Staff(STACK, admin, supervisor, set())
 
 
@@ -251,4 +264,108 @@ def test_a_login_is_refused_by_the_game_or_it_failed_for_another_reason(
         "",
     )
     anna.read_where_to_log_in(2)
-    assert (anna.try_to_log_in() == anna.refusal) is refused
+    assert anna.try_to_log_in() == (REFUSED if refused else "ssh ended with 255")
+
+
+# ---------------------------------------------------------------- what a failure says (PLAN-033)
+
+# Words of a process or of a job that no failure may repeat.
+TOLD = "Ab3kZ9qL"
+
+
+def dead(job_type: str) -> list[Any]:
+    job = {"job_type": job_type, "business_key": RUN, "state": "dead"}
+    job["last_error"] = f"RuntimeError: the answer was {TOLD}"
+    return [said(200, {"items": [job], "next_cursor": None})]
+
+
+def test_a_jobs_error_leaves_the_operator_as_its_class_alone(sits: Sits) -> None:
+    operator = staff(sits, [STARTING], jobs=dead("start"))
+
+    with pytest.raises(AssertionError) as failed:
+        operator.start(RUN)
+
+    assert "start: RuntimeError" in str(failed.value) and TOLD not in str(failed.value)
+    [listed] = operator.jobs("start", RUN)
+    [gone] = operator.dead_jobs()
+    assert (listed["last_error"], gone["last_error"]) == ("RuntimeError", "RuntimeError")
+
+
+def test_a_failed_challenge_names_the_job_and_the_errors_class(sits: Sits) -> None:
+    challenge = {"id": "b", "order": 2, "state": "provision_failed"}
+    listed = said(200, {"items": [challenge]})
+    anna = sits(
+        "anna",
+        {
+            "GET /auth/csrf": TOKEN,
+            "GET /challenges": [listed],
+            "POST /challenges/b/start": [said(200, {})],
+        },
+    )
+    operator = staff(sits, [RUNNING], jobs=dead("provision"))
+
+    with pytest.raises(AssertionError) as failed:
+        Player(anna, "en", "").start(2, operator)
+
+    assert "provision: RuntimeError" in str(failed.value) and TOLD not in str(failed.value)
+
+
+# `ssh`, on the players' machine, that says words of its own and ends with a status.
+def failing(status: int) -> tuple[str, ...]:
+    return ("sh", "-c", f'printf "%s\\n" "$0" >&2; exit {status}', TOLD)
+
+
+def test_a_login_that_never_works_tells_the_status_ssh_ended_with(
+    sits: Sits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(events, "ROUTED_SECONDS", 0.2)
+    anna = sits("anna", {}, failing(255))
+
+    with pytest.raises(AssertionError, match="ssh ended with 255") as failed:
+        log_in(anna, AT)
+
+    assert TOLD not in str(failed.value)
+
+
+def test_a_script_that_was_not_changed_tells_the_status_alone(sits: Sits) -> None:
+    anna = sits("anna", {}, failing(3))
+
+    with pytest.raises(AssertionError, match="ssh ended with 3") as failed:
+        change_the_script(anna, AT)
+
+    assert TOLD not in str(failed.value)
+
+
+def test_who_logs_in_and_finds_the_flag_needs_the_line_and_a_machine_alone(sits: Sits) -> None:
+    flag = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+    anna = sits("anna", {}, ("sh", "-c", 'printf "%s\\n" "$0"', flag))
+
+    assert log_in(anna, AT) == Secret(flag)  # whatever the other end names it
+    change_the_script(anna, AT)
+    assert wait_for_the_flag(anna, AT) == Secret(flag)
+
+
+def test_a_command_that_hangs_leaves_what_it_had_said_out_of_the_trace(
+    sits: Sits, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Made here, so that the source a trace shows does not hold it.
+    flag = "".join(reversed("MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"))
+    (tmp_path / "said").write_text(flag)
+    monkeypatch.setattr(persons, "SSH_SECONDS", 1)
+    anna = sits("anna", {}, ("sh", "-c", 'cat "$0"; exec sleep 30', str(tmp_path / "said")))
+
+    with pytest.raises(Exception) as failed:  # noqa: PT011
+        anna.ssh(AT, "id -un")
+
+    # As pytest writes it into a log: every frame of the trace with what it was handed.
+    assert flag not in str(failed.getrepr(funcargs=True, style="long"))
+
+
+def test_a_failed_check_of_who_logged_in_prints_nothing_the_other_end_said(sits: Sits) -> None:
+    flag = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+    anna = sits("anna", {}, ("sh", "-c", 'printf "%s\\n" "$0"', flag))
+
+    with pytest.raises(AssertionError) as failed:
+        assert log_in(anna, AT) == Secret(AT.user)
+
+    assert flag not in str(failed.value)

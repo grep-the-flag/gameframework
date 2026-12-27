@@ -1,6 +1,6 @@
 import { render } from "@testing-library/react";
 import { beforeAll, describe, expect, test } from "vitest";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import i18n from "../i18n";
 import { isMarked, mark, registry, unmarked, ways } from "./states";
 
@@ -25,6 +25,21 @@ describe("the marked rendering's control", () => {
     render(<Keyed />);
     expect(unmarked(document.body, [])).toEqual([]);
     expect(isMarked(document.body.textContent ?? "")).toBe(true);
+  });
+
+  test("a translated sentence that holds a component passes, and a string beside it does not", () => {
+    function Sentence() {
+      const { t } = useTranslation("team");
+      const sentence = <Trans t={t} i18nKey="otp.title" components={{ name: <b>Reto</b> }} />;
+      return (
+        <>
+          <h2>{sentence}</h2>
+          <p>Hi {sentence} there</p>
+        </>
+      );
+    }
+    render(<Sentence />);
+    expect(unmarked(document.body, ["Reto"])).toEqual(["text: Hi", "text: there"]);
   });
 
   test("served content passes as the state declares it, line by line, and nothing else does", () => {

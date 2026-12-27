@@ -39,6 +39,22 @@ export const isMarked = (text: string) => text.includes(OPEN) && text.includes(C
 const ATTRIBUTES = ["alt", "title", "placeholder", "label", "aria-label", "aria-description", "aria-roledescription", "aria-valuetext", "aria-placeholder"];
 const IGNORED = "script, style, noscript, [hidden], [data-testid='location']";
 
+// A translated sentence that holds a component (`Trans`) reaches the page as more than one text
+// node: one opens the mark, the component follows, another closes it. What stands from the opening
+// to the closing among one element's own text is the sentence's.
+function inSentence(node: Node): boolean {
+  let open = false;
+  for (const sibling of node.parentNode?.childNodes ?? []) {
+    if (sibling.nodeType !== Node.TEXT_NODE) continue;
+    const text = sibling.textContent ?? "";
+    const marked = text.includes(OPEN) || text.includes(CLOSE);
+    const opens = marked && text.lastIndexOf(OPEN) > text.lastIndexOf(CLOSE);
+    if (sibling === node) return open || opens;
+    if (marked) open = opens;
+  }
+  return false;
+}
+
 // What is visible or user-facing under `root` and neither marked nor a line of the served content
 // the state declares.
 export function unmarked(root: HTMLElement, served: readonly string[]): string[] {
@@ -47,7 +63,7 @@ export function unmarked(root: HTMLElement, served: readonly string[]): string[]
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
     const text = (node.textContent ?? "").trim();
-    if (text === "" || node.parentElement?.closest(IGNORED) || isMarked(text) || lines.has(text)) continue;
+    if (text === "" || node.parentElement?.closest(IGNORED) || isMarked(text) || inSentence(node) || lines.has(text)) continue;
     found.push(`text: ${text}`);
   }
   for (const element of root.querySelectorAll("*")) {

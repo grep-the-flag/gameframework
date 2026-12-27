@@ -1,0 +1,21 @@
+# H10's game (M4 Task 19): the callback fixture's image under a manifest name that carries the
+# payloads of backend/tests/browser/payloads.py. The harness sets `image` to the digest it pushed;
+# the one here reaches no registry. A name that carries `{{` is withheld from a player
+# (services/visibility.py), so the interpolation example is not here.
+schema_version: 1
+contract: ">=0.1,<1.0"
+id: hostile-text
+version: 1.0.0
+name:
+  en: |-
+    game-en <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+  de: |-
+    game-de <script>alert('script')</script> <img src=//h10.invalid/handler onerror=alert('handler')> <iframe src=javascript:alert('javascript')> <svg onload=alert('svg')> <math><mtext><img src=x onerror=alert('mathml')> "'></span></li><img src=x onerror=alert('breakout')> &lt;b&gt; &amp;amp; &#60;i&#62; $t(team:otp.close) https://h10.invalid/address www.h10.invalid
+description:
+  en: The suites' hostile-text fixture.
+image: registry.invalid/hostile-text@sha256:0000000000000000000000000000000000000000000000000000000000000000
+solve_mode: callback
+http: { port: 8080, player_facing: true }
+tcp_ports: []
+rewards: { consumes: [], produces: [] }
+resources: { cpu: "0.5", memory: 128M, pids: 64 }

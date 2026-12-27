@@ -196,10 +196,11 @@ class Person:
 
     def api(
         self, method: str, path: str, *, json: object = None,
-        upload: tuple[str, str] | None = None,
+        upload: tuple[str, str] | None = None, headers: dict[str, str] | None = None,
     ) -> Any:  # fmt: skip
-        """A call that is expected to succeed."""
-        answer = self._call(method, path, json, upload)
+        """A call that is expected to succeed, with any header the route asks for beside those
+        every call carries."""
+        answer = self._call(method, path, json, upload, headers)
         self._succeeded(method, path, answer)
         return answer.json()
 
@@ -217,9 +218,12 @@ class Person:
         assert answer.json()["code"] == code, told
         return answer.json()
 
-    def _call(self, method: str, path: str, json: object, upload: tuple[str, str] | None) -> Answer:
+    def _call(
+        self, method: str, path: str, json: object, upload: tuple[str, str] | None,
+        also: dict[str, str] | None = None,
+    ) -> Answer:  # fmt: skip
         base = f"{self._machine.app}/api/v1"
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(also or {})
         if method != "GET":
             token = self.fetch("GET", f"{base}/auth/csrf")
             self._succeeded("GET", "/auth/csrf", token)

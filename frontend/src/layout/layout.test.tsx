@@ -78,6 +78,14 @@ describe("the top bar (`ui-mocks/player.html:135-153`)", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /^Account/ })).toHaveTextContent("<b>bold</b>"));
     expect(screen.getByRole("button", { name: /^Account/ }).querySelector("b")).toBeNull();
   });
+
+  // Sequencing decision 4: the line break shows which component renders. `AuthoredText` keeps it as
+  // one; a plain string in a text node does not.
+  test("the trigger shows the username through the one renderer of such text", async () => {
+    await loadShell({ [SESSION]: [live("u-a", { username: "anna\nmeier" })] });
+    const trigger = await screen.findByRole("button", { name: /^Account/ });
+    expect(trigger.querySelectorAll("br")).toHaveLength(1);
+  });
 });
 
 describe("the footer (`ui-mocks/player.html:290-293`)", () => {

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { AuthoredText } from "@/content/AuthoredText";
 import { ChangePasswordDialog } from "@/screens/password/ChangePasswordDialog";
 import { useSession } from "@/session/useSession";
 import { ProblemNotice } from "./ProblemNotice";
@@ -25,7 +26,7 @@ export function UserMenu() {
         className="flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm"
         onClick={() => setOpen((was) => !was)}
       >
-        <span>{username}</span>
+        <AuthoredText text={username} />
         <svg viewBox="0 0 24 24" aria-hidden="true" className="size-3.5 fill-none stroke-current stroke-2">
           <path d="m6 9 6 6 6-6" />
         </svg>

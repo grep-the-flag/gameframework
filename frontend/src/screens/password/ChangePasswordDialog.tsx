@@ -1,8 +1,10 @@
-import { Dialog } from "@base-ui/react/dialog";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation } from "react-router";
 import { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Modal, ModalFoot } from "@/components/Modal";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { useWait } from "@/i18n/errors";
 import { ProblemNotice } from "@/layout/ProblemNotice";
 import { useSession } from "@/session/useSession";
@@ -17,7 +19,7 @@ import { refusalOf, type FieldName, type Mark, type Refusal } from "./refusals";
 const NONE: Refusal = { marks: {}, banner: null };
 const OFFERED: FieldName[] = ["current", "next"];
 
-export function ChangePasswordDialog({ onClose }: { onClose: () => void }) {
+export function ChangePasswordDialog({ onClose, finalFocus }: { onClose: () => void; finalFocus?: RefObject<HTMLElement | null> }) {
   const { t } = useTranslation("auth");
   const { voluntaryChange } = useSession();
   const { pathname } = useLocation();
@@ -28,6 +30,7 @@ export function ChangePasswordDialog({ onClose }: { onClose: () => void }) {
   const [done, setDone] = useState(false);
   const [refusal, setRefusal] = useState<Refusal>(NONE);
   const wait = useWait(refusal.banner?.retryAfter ?? null);
+  const { box, sending } = useReturnedFocus<HTMLDivElement>(busy);
 
   // Where the read after the change sends the person elsewhere, the dialog is gone with the route.
   useEffect(() => {
@@ -42,6 +45,7 @@ export function ChangePasswordDialog({ onClose }: { onClose: () => void }) {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (busy) return;
+    sending();
     setBusy(true);
     setRefusal(NONE);
     try {
@@ -56,39 +60,38 @@ export function ChangePasswordDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-20 bg-black/50" />
-        <Dialog.Popup className="fixed top-1/2 left-1/2 z-30 w-[min(92vw,26rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-border bg-card p-6 shadow-lg">
-          <Dialog.Title className="mb-3 text-lg font-bold">{t("dialog.title")}</Dialog.Title>
-          {done ? (
-            <div>
-              <p className="mb-4">{t("dialog.done")}</p>
-              <button type="button" className="w-full rounded-md bg-primary px-4 py-2 text-primary-foreground" onClick={onClose}>
-                {t("dialog.close")}
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={(event) => void submit(event)}>
-              {refusal.banner !== null && (
+    <Modal title={t("dialog.title")} onClose={onClose} finalFocus={finalFocus}>
+      <div ref={box} tabIndex={-1}>
+        {/* There before it is said, so that it is announced. */}
+        <p role="status" className={done ? "rounded-lg border border-ok-border px-3 py-2.5 text-[13px] text-ok" : "sr-only"}>
+          {done ? t("dialog.done") : ""}
+        </p>
+        {done ? (
+          <ModalFoot>
+            <button type="button" className={button({ kind: "ghost", size: "small" })} onClick={onClose}>
+              {t("dialog.close")}
+            </button>
+          </ModalFoot>
+        ) : (
+          <form onSubmit={(event) => void submit(event)}>
+            {refusal.banner !== null && (
+              <div className="mb-3">
                 <ProblemNotice problem={refusal.banner} message={refusal.banner.code === "source_blocked" ? t("password.sourceBlocked", { wait }) : undefined} />
-              )}
-              <div className="mt-3">
-                <Field label={t("dialog.current")} type="password" value={current} onChange={setCurrent} autoComplete="current-password" error={text(refusal.marks.current)} />
-                <Field label={t("dialog.new")} type="password" value={next} onChange={setNext} autoComplete="new-password" error={text(refusal.marks.next)} />
               </div>
-              <div className="flex justify-end gap-2">
-                <button type="button" className="rounded-md border border-border px-4 py-2" onClick={onClose}>
-                  {t("dialog.cancel")}
-                </button>
-                <button type="submit" disabled={busy} aria-busy={busy} className="rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-60">
-                  {busy ? t("dialog.saving") : t("dialog.save")}
-                </button>
-              </div>
-            </form>
-          )}
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+            )}
+            <Field label={t("dialog.current")} type="password" value={current} onChange={setCurrent} autoComplete="current-password" error={text(refusal.marks.current)} />
+            <Field label={t("dialog.new")} type="password" value={next} onChange={setNext} autoComplete="new-password" hint={t("password.newHint")} error={text(refusal.marks.next)} />
+            <ModalFoot>
+              <button type="button" className={button({ kind: "ghost" })} onClick={onClose}>
+                {t("dialog.cancel")}
+              </button>
+              <button type="submit" disabled={busy} aria-busy={busy} className={button()}>
+                {busy ? t("dialog.saving") : t("dialog.save")}
+              </button>
+            </ModalFoot>
+          </form>
+        )}
+      </div>
+    </Modal>
   );
 }

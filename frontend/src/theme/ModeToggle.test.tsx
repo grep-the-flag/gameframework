@@ -27,7 +27,7 @@ describe("the mode toggle", () => {
         <ModeToggle />
       </ThemeProvider>,
     );
-    const button = screen.getByRole("button", { name: "Switch between light and dark mode" });
+    const button = screen.getByRole("button", { name: "Dark mode" });
     expect(container.querySelector(".lucide-moon")).not.toBeNull();
     expect(container.querySelector(".lucide-sun")).toBeNull();
     fireEvent.click(button);

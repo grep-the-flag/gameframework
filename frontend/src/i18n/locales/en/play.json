@@ -29,11 +29,10 @@
     "provision_failed": "Failed",
     "solved": "Solved"
   },
-  "flag": { "label": "Flag", "submit": "Submit", "submitting": "Submitting", "notAccepted": "This input is not accepted." },
+  "flag": { "label": "Flag", "submit": "Submit", "submitting": "Submitting", "notAccepted": "This input is not accepted.", "solved": "Challenge solved" },
   "rail": { "solved": "Solved", "count": "{{solved}}/{{total}}", "loot": "Team loot" },
   "loot": {
     "heading": "Team loot",
-    "back": "Back to the page",
     "empty": "Your team has no loot yet.",
     "copy": "Copy",
     "copied": "Copied",

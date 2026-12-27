@@ -1,7 +1,8 @@
 """The shell as the browser serves it (M4-Task-Plan.md Task 13 Step 7; M4-Plan-Findings.md Q15,
 Q17, Q19, Q24, PLAN-032, PLAN-059): the served paths, both token sets and the toggle and the
-accessibility scan over every state `screens.py` reaches, and the logo. `test_auth_runs.py` reads
-the states of its own runs the same way, and compares the registry with both (PLAN-T15-014)."""
+accessibility scan to WCAG 2.1 AA over every state `screens.py` reaches, and the logo.
+`test_auth_runs.py` reads the states of its own runs the same way, and compares the registry with
+both (PLAN-T15-014)."""
 
 import re
 from collections.abc import Callable
@@ -20,7 +21,7 @@ pytestmark = pytest.mark.browser
 SHELL_STATES = [state for state in states() if state["id"] in WAYS]
 
 INDEX_CSS = STATES_FILE.parents[1] / "index.css"
-TOGGLE = "Switch between light and dark mode"
+TOGGLE = "Dark mode"
 SCHEMES: list[Scheme] = ["dark", "light"]
 OPPOSITE: dict[Scheme, Scheme] = {"dark": "light", "light": "dark"}
 ASSET_PATHS = ["/assets/not-there-0123456789.js", "/assets/not-there.css", "/not-there.png"]
@@ -182,8 +183,8 @@ def test_a_mode_toggled_away_from_the_system_setting_holds_across_a_reload(
 
 
 def test_the_scan_finds_a_planted_violation(person: Arrives) -> None:
-    """The scan's control: a clean state reports nothing blocking; the same page with an image
-    that has no alternative text reports `image-alt`, critical."""
+    """The WCAG 2.1 AA scan's control: a clean state reports nothing blocking; the same page with
+    an image that has no alternative text reports `image-alt`, critical."""
     visitor = person("anna")
     visitor.open(f"{FRAMEWORK}/privacy")
     the_app_is_shown(visitor.page)
@@ -194,12 +195,33 @@ def test_the_scan_finds_a_planted_violation(person: Arrives) -> None:
     ]
 
 
+def test_the_scan_holds_a_page_to_wcag_21_aa(person: Arrives) -> None:
+    """PRODUCT.md's target is WCAG 2.1 AA: axe runs its four tag sets for it, and its
+    best-practice rules beside them."""
+    visitor = person("anna")
+    visitor.open(f"{FRAMEWORK}/privacy")
+    the_app_is_shown(visitor.page)
+    standard = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"]
+    assert scan.standard(visitor.page) == standard
+
+
+# The page's level-one headings, and how wide what it draws is.
+OUTLINE = """() => [document.querySelectorAll("h1").length, document.documentElement.scrollWidth]"""
+NARROW = 320  # WCAG 1.4.10's width
+
+
 def scan_state(visitor: Person, way: Callable[[], None]) -> None:
     way()
     if visitor.clock_stopped:
         # axe schedules its work on the page's timers: on a stopped clock the scan never ends.
         act("starting the page's clock again", visitor.page.clock.resume)
     assert scan.blocking(scan.scan(visitor.page)) == []
+    # One level-one heading, and nothing off a narrow screen's side (M4 Task 21, A1 and A2): the
+    # scan rates a missing heading below what blocks, and it judges no width.
+    narrow = lambda: visitor.page.set_viewport_size({"width": NARROW, "height": 800})  # noqa: E731
+    act("narrowing the window", narrow)
+    headings, width = act("reading the page's outline", lambda: visitor.page.evaluate(OUTLINE))
+    assert (headings, width <= NARROW) == (1, True), width
 
 
 @pytest.mark.parametrize("scheme", SCHEMES)

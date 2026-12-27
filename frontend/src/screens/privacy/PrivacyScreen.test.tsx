@@ -24,7 +24,8 @@ describe("the privacy page (Q14)", () => {
   test("an address in the notice becomes no link", async () => {
     await open(answer.json({ privacy_notice_md: NOTICE }));
     await screen.findByText(/it-events@example.org/);
-    expect(within(main()).queryAllByRole("link")).toEqual([]);
+    // The page's one link is its way back: the notice's addresses make none.
+    expect(within(main()).queryAllByRole("link").map((link) => link.textContent)).toEqual(["Back to the page"]);
   });
 
   test("while the read is in flight it shows a loading status and none of the notice", async () => {

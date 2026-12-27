@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import type { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Modal, ModalFoot } from "@/components/Modal";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { AuthoredText } from "@/content/AuthoredText";
 import { ProblemNotice } from "@/layout/ProblemNotice";
 import type { Issued } from "@/play/usePlayerDashboard";
-import { TeamDialog } from "./TeamDialog";
 
 type Code = { otp: string; expiresAt: string };
 type Shown = {
@@ -60,6 +62,7 @@ export function OtpDialog({
   const { t } = useTranslation("team");
   const [shown, setShown] = useState<Shown>(NOTHING);
   const { code, expired, problem, unknown } = shown;
+  const { box, sending } = useReturnedFocus<HTMLDivElement>(busy);
 
   function ask() {
     void onIssue().then((answer) => {
@@ -89,26 +92,40 @@ export function OtpDialog({
 
   const offersAnother = busy || (eligible && (code !== null || expired || unknown));
   return (
-    <TeamDialog title={<Trans t={t} i18nKey="otp.title" components={{ name: <AuthoredText text={member} /> }} />} onClose={onClose}>
-      {problem !== null && <ProblemNotice problem={problem} message={problem.code === "object_not_found" ? t("otp.notInTeam") : undefined} />}
-      {unknown && <p className="mt-3">{t("otp.unknown")}</p>}
-      {code !== null && (
-        <>
-          <p className="mt-3 rounded-md border border-border bg-background py-3 text-center font-mono text-3xl tracking-[.22em] break-all">{code.otp}</p>
-          <p className="mt-3">{t("otp.shown", { time: clock(code.expiresAt) })}</p>
-        </>
-      )}
-      {expired && !unknown && <p className="mt-3">{t("otp.expired")}</p>}
-      <div className="mt-4 flex justify-end gap-2">
-        <button type="button" className="rounded-md border border-border px-4 py-2" onClick={onClose}>
-          {t("otp.close")}
-        </button>
-        {offersAnother && (
-          <button type="button" disabled={busy || held} aria-busy={busy} className="rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-60" onClick={ask}>
-            {busy ? t("otp.issuing") : unknown ? t("otp.retry") : t("otp.again")}
+    <Modal title={<Trans t={t} i18nKey="otp.title" components={{ name: <AuthoredText text={member} /> }} />} onClose={onClose}>
+      {/* The box holds the foot too: the button that asks for another code gets its focus back. */}
+      <div ref={box} tabIndex={-1}>
+        <div className="grid gap-3">
+          {problem !== null && <ProblemNotice problem={problem} message={problem.code === "object_not_found" ? t("otp.notInTeam") : undefined} />}
+          {unknown && <p>{t("otp.unknown")}</p>}
+          {code !== null && (
+            <>
+              <p className="rounded-lg border border-border bg-background py-3 text-center font-mono text-[30px] tracking-[.22em] break-all text-accent-text">{code.otp}</p>
+              <p className="text-center text-[13px] text-muted-foreground">{t("otp.shown", { time: clock(code.expiresAt) })}</p>
+            </>
+          )}
+          {expired && !unknown && <p>{t("otp.expired")}</p>}
+        </div>
+        <ModalFoot>
+          <button type="button" className={button({ kind: "ghost" })} onClick={onClose}>
+            {t("otp.close")}
           </button>
-        )}
+          {offersAnother && (
+            <button
+              type="button"
+              disabled={busy || held}
+              aria-busy={busy}
+              className={button()}
+              onClick={() => {
+                sending();
+                ask();
+              }}
+            >
+              {busy ? t("otp.issuing") : unknown ? t("otp.retry") : t("otp.again")}
+            </button>
+          )}
+        </ModalFoot>
       </div>
-    </TeamDialog>
+    </Modal>
   );
 }

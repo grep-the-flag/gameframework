@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { components } from "@/api/schema";
+import { button } from "@/components/button";
 
 export type Reward = components["schemas"]["TeamRewardOut"];
 
@@ -27,21 +28,27 @@ function Copy({ value, of }: { value: string; of: string }) {
   }
 
   return (
-    <button type="button" aria-describedby={of} className="rounded-md border border-border px-3 py-1 text-sm" onClick={() => void copy()}>
-      {copied ? t("loot.copied") : t("loot.copy")}
-    </button>
+    <>
+      <button type="button" aria-describedby={of} className={button({ kind: "ghost", size: "small" })} onClick={() => void copy()}>
+        {copied ? t("loot.copied") : t("loot.copy")}
+      </button>
+      {/* The button's new words are not announced; this says them. */}
+      <span role="status" className="sr-only">
+        {copied ? t("loot.copied") : ""}
+      </span>
+    </>
   );
 }
 
 function Value({ text }: { text: string }) {
-  return <pre className="mt-1 rounded-md bg-muted/40 p-2 font-mono text-sm break-all whitespace-pre-wrap">{text}</pre>;
+  return <pre className="mt-1.5 rounded-[7px] border border-border bg-background px-3 py-[9px] font-mono text-[12.5px] break-all whitespace-pre-wrap">{text}</pre>;
 }
 
 function Member({ name, value }: { name: string; value: string }) {
   const id = useId();
   return (
-    <div className="mt-2">
-      <dt id={id} className="font-mono text-xs text-muted-foreground">
+    <div className="mt-2.5">
+      <dt id={id} className="font-mono text-xs break-all text-muted-foreground">
         {name}
       </dt>
       <dd>
@@ -60,12 +67,12 @@ export function LootItem({ item }: { item: Reward }) {
   const id = useId();
   const { value } = item;
   return (
-    <li className="border-t border-border px-4 py-3 first:border-t-0">
+    <li className="border-t border-border px-4 py-3.5 first:border-t-0">
       <div className="flex flex-wrap items-center gap-3">
-        <h2 id={id} className="font-bold">
+        <h2 id={id} className="min-w-0 font-mono text-[13.5px] font-semibold break-all">
           {item.name}
         </h2>
-        <span data-testid="loot-type" className="rounded border border-border px-2 py-0.5 text-xs uppercase tracking-wide">
+        <span data-testid="loot-type" className="rounded border border-accent-dim px-2 py-0.5 font-mono text-[10.5px] tracking-wide text-accent-text uppercase">
           {t(`loot.type.${item.type}`)}
         </span>
         <span className="flex-1" />

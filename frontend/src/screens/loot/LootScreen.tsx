@@ -1,9 +1,14 @@
+import { ChevronLeft, Gift } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { readTeamRewards } from "@/api/endpoints";
 import { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Panel } from "@/components/Panel";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { ProblemNotice } from "@/layout/ProblemNotice";
+import { usePageTitle } from "@/layout/usePageTitle";
 import { useRunNotRunning } from "@/play/useRunNotRunning";
 import { SessionLoading } from "@/routing/guards";
 import { useSession } from "@/session/useSession";
@@ -17,6 +22,8 @@ const unanswered = () => new ApiProblem({ status: 0, code: "no_answer" });
 // been held since the read began (PLAN-T16-019, 025); otherwise nothing of it is kept.
 export function LootScreen() {
   const { t } = useTranslation("play");
+  const { t: shell } = useTranslation();
+  const back = shell("shell.back");
   const { view, held, epoch } = useSession();
   const userId = view.status === "live" ? view.session.user_id : null;
   const [items, setItems] = useState<Reward[] | null>(null);
@@ -77,25 +84,35 @@ export function LootScreen() {
   }, [loading, userId, held, epoch, nudge, read]);
 
   const status = useRunNotRunning(failure);
+  usePageTitle(t("loot.heading"));
+  const { box, sending } = useReturnedFocus<HTMLElement>(busy);
   if (loading) return <SessionLoading />;
   return (
-    <div className="mx-auto flex max-w-3xl flex-col gap-3">
-      <Link to="/" className="self-start text-sm underline">
-        {t("loot.back")}
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+      <Link to="/" className="inline-flex items-center gap-1 self-start text-[13px] font-semibold text-accent-text underline-offset-2 hover:underline">
+        <ChevronLeft aria-hidden="true" className="size-4" />
+        {back}
       </Link>
-      <section aria-labelledby="loot-heading" className="rounded-lg border border-border bg-card">
-        <h1 id="loot-heading" className="px-4 py-3 text-lg font-bold">
-          {t("loot.heading")}
-        </h1>
+      <Panel ref={box} id="loot-heading" level={1} title={t("loot.heading")} icon={<Gift aria-hidden="true" />}>
         {items === null && failure !== null ? (
-          <div className="px-4 pb-4">
-            <ProblemNotice problem={failure} message={status} />
-            <button type="button" disabled={busy || held} aria-busy={busy} className="mt-3 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50" onClick={read}>
-              {busy ? t("loot.retrying") : t("page.tryAgain")}
-            </button>
+          <div className="p-4">
+            <ProblemNotice problem={failure} message={status}>
+              <button
+                type="button"
+                disabled={busy || held}
+                aria-busy={busy}
+                className={button({ kind: "ghost", size: "small" })}
+                onClick={() => {
+                  sending();
+                  read();
+                }}
+              >
+                {busy ? t("loot.retrying") : t("page.tryAgain")}
+              </button>
+            </ProblemNotice>
           </div>
         ) : items?.length === 0 ? (
-          <p className="px-4 pb-4">{t("loot.empty")}</p>
+          <p className="p-5">{t("loot.empty")}</p>
         ) : (
           <ul>
             {items?.map((item) => (
@@ -103,7 +120,7 @@ export function LootScreen() {
             ))}
           </ul>
         )}
-      </section>
+      </Panel>
     </div>
   );
 }

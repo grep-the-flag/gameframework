@@ -130,7 +130,7 @@ export const ways: Record<string, Way> = {
   "shell.privacy-loading": async (state) => {
     await open(state, { [SESSION]: [signedOut], [PRIVACY]: [answer.deferred().answer] });
     // The session guard's spinner reads the same; the page's own heading says it is the page's.
-    const page = (await screen.findByRole("heading", { level: 1 })).closest("section");
+    const page = (await screen.findByRole("heading", { level: 1, name: /Privacy notice/ })).closest("section");
     expect(page).not.toBeNull();
     expect(within(page as HTMLElement).getByRole("status", { name: /Loading/ })).toBeTruthy();
     return { served: [] };

@@ -40,11 +40,12 @@ test("shows the player page to a live participant", async () => {
   expect(await screen.findByRole("region", { name: "Challenges" })).toBeInTheDocument();
 });
 
-test("the document's title is the translated app.title", async () => {
+test("the document's title ends in the translated app.title", async () => {
   render(<App />);
-  expect(document.title).toBe("Gameframework");
+  expect(await screen.findByRole("heading", { level: 1, name: "The Event" })).toBeInTheDocument();
+  expect(document.title).toBe("The Event · Gameframework");
   await act(() => i18n.changeLanguage("de"));
-  expect(document.title).toBe("Spielrahmen");
+  expect(document.title).toBe("The Event · Spielrahmen");
 });
 
 test("the document's language is the active language", async () => {

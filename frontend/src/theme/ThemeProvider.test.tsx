@@ -18,7 +18,7 @@ function system(scheme: Scheme) {
 
 const other = (scheme: Scheme): Scheme => (scheme === "dark" ? "light" : "dark");
 const shown = (): Scheme => (document.documentElement.classList.contains("dark") ? "dark" : "light");
-const toggle = () => screen.getByRole("button", { name: "Switch between light and dark mode" });
+const toggle = () => screen.getByRole("button", { name: "Dark mode" });
 const mount = () =>
   render(
     <ThemeProvider>

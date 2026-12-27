@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
 import { messageOf } from "@/i18n/errors";
 import { ProblemNotice } from "@/layout/ProblemNotice";
 import { useRunNotRunning } from "@/play/useRunNotRunning";
@@ -42,7 +43,7 @@ export function FlagForm({ busy, held, refusal, onSubmit }: FlagControl) {
         </div>
       )}
       <Field label={t("flag.label")} value={flag} onChange={setFlag} error={atField} mono autoComplete="off" readOnly={busy} />
-      <button type="submit" disabled={busy || held} aria-busy={busy} className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50">
+      <button type="submit" disabled={busy || held} aria-busy={busy} className={button()}>
         {busy ? t("flag.submitting") : t("flag.submit")}
       </button>
     </form>

@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { answer, sent, type Answer } from "../../test/fetch";
 import { AGGREGATE, CSRF, csrf, dashboard, entry, fakeClock, focusWindow, served, tick, visibility } from "../../test/play";
@@ -117,6 +117,21 @@ describe("issuing an access code (inventory #45, #46)", () => {
     expect(within(dialog()).getByText(NEXT)).toBeInTheDocument();
     expect(within(dialog()).getByText(validUntil(second))).toBeInTheDocument();
     expect(within(dialog()).queryByText(validUntil(first))).toBeNull();
+  });
+
+  test("the focus comes back to the button that asked for another code", async () => {
+    const second = answer.deferred();
+    await start({ [OTP]: [issued(CODE, inMinutes(10)), second.answer] });
+    issue();
+    await flush();
+    const again = within(dialog()).getByRole("button", { name: "Issue a new code" });
+    again.focus();
+    fireEvent.click(again);
+    // A browser drops the focus of a control it disables; jsdom keeps it, so the test drops it.
+    act(() => again.blur());
+    await act(async () => second.resolve(await issued(NEXT, inMinutes(25))()));
+    await flush();
+    expect(again).toHaveFocus();
   });
 
   test("closing takes the code out of the page, and a reopened dialog shows none of it", async () => {

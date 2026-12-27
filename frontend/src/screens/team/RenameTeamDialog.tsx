@@ -1,10 +1,12 @@
 import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Modal, ModalFoot } from "@/components/Modal";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { ProblemNotice } from "@/layout/ProblemNotice";
 import type { Renamed } from "@/play/usePlayerDashboard";
 import { Field } from "../auth/Field";
-import { TeamDialog } from "./TeamDialog";
 
 // The captain's rename (`ui-mocks/player-play.html`, `team.rename-dialog`). The name is sent as
 // typed and no rule of the client's is applied to it (inventory ruling F8): a refusal of it marks
@@ -27,10 +29,12 @@ export function RenameTeamDialog({
   const [typed, setTyped] = useState(name);
   const [marked, setMarked] = useState(false);
   const [refusal, setRefusal] = useState<ApiProblem | null>(null);
+  const { box, sending } = useReturnedFocus<HTMLFormElement>(busy);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (busy || held) return;
+    sending();
     setMarked(false);
     setRefusal(null);
     const answered = await onRename(typed);
@@ -42,21 +46,23 @@ export function RenameTeamDialog({
   }
 
   return (
-    <TeamDialog title={t("rename.title")} onClose={onClose}>
-      <form onSubmit={(event) => void submit(event)}>
-        {refusal !== null && <ProblemNotice problem={refusal} />}
-        <div className="mt-3">
-          <Field label={t("rename.name")} value={typed} onChange={setTyped} autoComplete="off" error={marked ? t("rename.fieldInvalid") : null} />
-        </div>
-        <div className="flex justify-end gap-2">
-          <button type="button" className="rounded-md border border-border px-4 py-2" onClick={onClose}>
+    <Modal title={t("rename.title")} onClose={onClose}>
+      <form ref={box} tabIndex={-1} onSubmit={(event) => void submit(event)}>
+        {refusal !== null && (
+          <div className="mb-3">
+            <ProblemNotice problem={refusal} />
+          </div>
+        )}
+        <Field label={t("rename.name")} value={typed} onChange={setTyped} autoComplete="off" error={marked ? t("rename.fieldInvalid") : null} />
+        <ModalFoot>
+          <button type="button" className={button({ kind: "ghost" })} onClick={onClose}>
             {t("rename.cancel")}
           </button>
-          <button type="submit" disabled={busy || held} aria-busy={busy} className="rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-60">
+          <button type="submit" disabled={busy || held} aria-busy={busy} className={button()}>
             {busy ? t("rename.saving") : t("rename.save")}
           </button>
-        </div>
+        </ModalFoot>
       </form>
-    </TeamDialog>
+    </Modal>
   );
 }

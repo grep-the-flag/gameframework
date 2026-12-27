@@ -24,7 +24,7 @@ def test_the_app_is_served_through_the_edge_and_cannot_be_framed(
 
     served = emil.open(f"{FRAMEWORK}/")
     assert served.status == 200
-    assert titled(emil.page, "Gameframework")
+    assert titled(emil.page, "Browser harness · Gameframework")
 
     page = f"{browser_stack.game}/plant?later=1"
     assert emil.open(page).status == 200

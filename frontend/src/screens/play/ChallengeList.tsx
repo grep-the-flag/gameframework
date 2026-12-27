@@ -1,8 +1,13 @@
+import { Flag, RefreshCw } from "lucide-react";
+import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import type { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Panel } from "@/components/Panel";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { AuthoredText } from "@/content/AuthoredText";
 import { messageOf, useProblemText } from "@/i18n/errors";
-import { pickText, type Languages } from "@/i18n/content";
+import { pick, type Languages } from "@/i18n/content";
 import { ChallengeRow, type Entry } from "./ChallengeRow";
 
 export type ListProps = {
@@ -45,13 +50,13 @@ function StartRefusal({ problem, entries, languages }: { problem: ApiProblem; en
   if (key === "runNotRunning" && isOneOf(RUN_STATUSES, runStatus)) {
     message = errors("runNotRunning", { status: t(`run.status.${runStatus}`) });
   } else if (key === "teamOccupied" && isOneOf(OCCUPYING, state)) {
-    const title = pickText(entries.find((entry) => entry.id === challengeId)?.title ?? {}, languages);
+    const title = pick(entries.find((entry) => entry.id === challengeId)?.title ?? {}, languages);
     const label = t(`state.${state}`).toLocaleLowerCase();
     message =
       title === undefined ? (
         errors("teamOccupiedUnnamed", { state: label })
       ) : (
-        <Trans t={errors} i18nKey="teamOccupied" values={{ state: label }} components={{ title: <AuthoredText text={title} /> }} />
+        <Trans t={errors} i18nKey="teamOccupied" values={{ state: label }} components={{ title: <AuthoredText text={title.text} lang={title.lang} /> }} />
       );
   } else if (key === "challengeNotOffered") {
     message = errors("challengeNotOffered");
@@ -60,9 +65,9 @@ function StartRefusal({ problem, entries, languages }: { problem: ApiProblem; en
     reloaded = false;
   }
   return (
-    <div role="alert" className="mx-4 my-2 flex flex-wrap gap-x-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm">
+    <div role="alert" className="mx-4 my-2 flex flex-wrap gap-x-2 rounded-lg border border-destructive bg-err-bg px-3 py-2.5 text-[13px] text-err">
       <span>{message}</span> {reloaded && <span>{t("challenges.reloaded")}</span>}{" "}
-      {requestId !== null && <span className="font-mono text-xs text-muted-foreground">{requestId}</span>}
+      {requestId !== null && <span className="font-mono text-[11px] text-muted-foreground">{requestId}</span>}
     </div>
   );
 }
@@ -70,18 +75,38 @@ function StartRefusal({ problem, entries, languages }: { problem: ApiProblem; en
 export function ChallengeList(props: ListProps) {
   const { entries, languages, starting, refusal, refreshing, held = false, notice, onStart, onRefresh, flags, unread = null } = props;
   const { t } = useTranslation("play");
+  const { box, sending } = useReturnedFocus<HTMLElement>(refreshing);
+  // A solve is announced, and stays said until the next submission: the read that shows the row
+  // solved clears `unread` at once.
+  const [heard, setHeard] = useState(false);
+  const solved = (flags?.submitting.size ?? 0) === 0 && (unread !== null || heard);
+  if (solved !== heard) setHeard(solved);
   return (
-    <section aria-labelledby="challenges-heading" className="rounded-lg border border-border bg-card">
-      <div className="flex items-center gap-3 px-4 py-3">
-        <h2 id="challenges-heading" className="flex-1 text-lg font-bold">
-          {t("challenges.heading")}
-        </h2>
-        <button type="button" disabled={refreshing} className="rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50" onClick={onRefresh}>
+    <Panel
+      ref={box}
+      id="challenges-heading"
+      title={t("challenges.heading")}
+      icon={<Flag aria-hidden="true" />}
+      actions={
+        <button
+          type="button"
+          disabled={refreshing}
+          className={button({ kind: "ghost", size: "small" })}
+          onClick={() => {
+            sending();
+            onRefresh();
+          }}
+        >
+          <RefreshCw aria-hidden="true" />
           {refreshing ? t("page.refreshing") : t("page.refresh")}
         </button>
-      </div>
+      }
+    >
       {notice}
       {refusal !== null && <StartRefusal problem={refusal.problem} entries={entries} languages={languages} />}
+      <p role="status" className="sr-only">
+        {solved ? t("flag.solved") : ""}
+      </p>
       <ul>
         {entries.map((entry) => (
           <ChallengeRow
@@ -103,6 +128,6 @@ export function ChallengeList(props: ListProps) {
           />
         ))}
       </ul>
-    </section>
+    </Panel>
   );
 }

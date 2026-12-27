@@ -12,7 +12,7 @@ export function ModeToggle() {
       type="button"
       aria-label={t("shell.modeToggle")}
       aria-pressed={mode === "dark"}
-      className="grid size-8 place-items-center rounded-md border border-border"
+      className="grid size-[34px] shrink-0 place-items-center rounded-full border border-border bg-muted"
       onClick={toggle}
     >
       {mode === "dark" ? <Moon aria-hidden="true" className="size-4" /> : <Sun aria-hidden="true" className="size-4" />}

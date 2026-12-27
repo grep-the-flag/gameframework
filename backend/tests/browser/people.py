@@ -64,8 +64,8 @@ TABS = 100  # no view has as many controls
 
 @dataclass
 class Keys(Pointer):
-    """A person with no pointer: Tab to what they mean, then Space on a button and Enter on whatever
-    else, and in the puzzle the arrow keys."""
+    """A person with no pointer: Tab to what they mean, in a menu the arrow down, then Space on a
+    button and Enter on whatever else, and in the puzzle the arrow keys."""
 
     def press(self, control: Locator) -> None:
         self._note(control)
@@ -84,16 +84,19 @@ class Keys(Pointer):
         act(f"pressing {key}", lambda: page.keyboard.press(key))
 
     def _reach(self, control: Locator) -> str:
-        """Tab until the control has the focus: what kind of element it is."""
+        """Tab until the control has the focus, or the arrow down where it is a menu's item: what
+        kind of element it is."""
         enabled = lambda: control.is_enabled(timeout=ACTION_MS)  # noqa: E731
         until(f"{control} to be enabled", lambda: act(f"finding {control}", enabled), 10)
+        role = lambda: control.get_attribute("role", timeout=ACTION_MS)  # noqa: E731
+        key = "ArrowDown" if act(f"reading {control}", role) == "menuitem" else "Tab"
         focused = lambda: control.evaluate("e => e === document.activeElement")  # noqa: E731
         for _ in range(TABS):
             if act(f"looking for the focus on {control}", focused):
                 kind = lambda: control.evaluate("e => e.tagName.toLowerCase()")  # noqa: E731
                 return act(f"reading {control}", kind)
-            act("tabbing on", lambda: control.page.keyboard.press("Tab"))
-        raise AssertionError(f"Tab does not reach {control}")
+            act(f"pressing {key}", lambda: control.page.keyboard.press(key))
+        raise AssertionError(f"{key} does not reach {control}")
 
 
 def go(page: Page, url: str) -> Response:

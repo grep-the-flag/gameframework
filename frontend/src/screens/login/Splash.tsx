@@ -1,5 +1,9 @@
+import { Clock } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { button } from "@/components/button";
+import { Panel } from "@/components/Panel";
+import { usePageTitle } from "@/layout/usePageTitle";
 
 // The mission-briefing splash (Concept §1; api-surface.md §2.2, `run_not_started`; Q17, PLAN-062):
 // the pre-event state a participant's login is answered with, counting down to `scheduled_start`,
@@ -35,6 +39,8 @@ export function Splash({ scheduledStart, onBack }: { scheduledStart: string | nu
     body = null;
   }
 
+  usePageTitle(title);
+
   const left = target === null ? 0 : Math.max(0, Math.floor((target - now) / SECOND));
   const days = Math.floor(left / 86_400);
   const hours = Math.floor((left % 86_400) / 3_600);
@@ -54,36 +60,35 @@ export function Splash({ scheduledStart, onBack }: { scheduledStart: string | nu
         );
 
   return (
-    <section aria-labelledby="splash-title" className="mx-auto mt-16 max-w-lg rounded-lg border border-border bg-card p-6">
-      <h1 id="splash-title" className="mb-3 text-lg font-bold">
-        {title}
-      </h1>
-      {body !== null && <p className="mb-4 text-muted-foreground">{body}</p>}
-      {target !== null && !ended && (
-        <>
-          <p className="mb-3">{t("splash.startsAt", { when })}</p>
-          <div
-            role="timer"
-            aria-label={t("splash.timerLabel", {
-              days: t("splash.dayCount", { count: days }),
-              hours: t("splash.hourCount", { count: hours }),
-              minutes: t("splash.minuteCount", { count: minutes }),
-              seconds: t("splash.secondCount", { count: seconds }),
-            })}
-            className="mb-4 flex gap-4"
-          >
-            {cells.map(({ value, unit }) => (
-              <div key={unit} className="text-center">
-                <div className="font-mono text-2xl font-bold">{t("splash.digits", { value: pad(value) })}</div>
-                <div className="text-xs text-muted-foreground">{unit}</div>
-              </div>
-            ))}
-          </div>
-        </>
-      )}
-      <button type="button" className="w-full rounded-md border border-border px-4 py-2" onClick={onBack}>
-        {t("splash.back")}
-      </button>
-    </section>
+    <Panel id="splash-title" level={1} title={title} icon={<Clock aria-hidden="true" />} className="mx-auto mt-10 w-full max-w-[430px]">
+      <div className="grid gap-4 p-5 text-center">
+        {body !== null && <p className="text-muted-foreground">{body}</p>}
+        {target !== null && !ended && (
+          <>
+            <p className="text-[13px] text-muted-foreground">{t("splash.startsAt", { when })}</p>
+            <div
+              role="timer"
+              aria-label={t("splash.timerLabel", {
+                days: t("splash.dayCount", { count: days }),
+                hours: t("splash.hourCount", { count: hours }),
+                minutes: t("splash.minuteCount", { count: minutes }),
+                seconds: t("splash.secondCount", { count: seconds }),
+              })}
+              className="flex flex-wrap justify-center gap-5"
+            >
+              {cells.map(({ value, unit }) => (
+                <div key={unit}>
+                  <div className="font-mono text-[28px] font-semibold text-accent-text">{t("splash.digits", { value: pad(value) })}</div>
+                  <div className="text-[10.5px] tracking-[.1em] text-muted-foreground uppercase">{unit}</div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+        <button type="button" className={button({ kind: "ghost", className: "w-full" })} onClick={onBack}>
+          {t("splash.back")}
+        </button>
+      </div>
+    </Panel>
   );
 }

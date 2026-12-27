@@ -333,7 +333,7 @@ def test_the_member_signs_in_with_the_code_and_the_captain_sees_it(walk: Walk) -
 
 
 # What every view of a player offers beside the account menu, and the player's page in every state.
-EVERYWHERE = ["a:Privacy notice", "button:Switch between light and dark mode"]
+EVERYWHERE = ["a:Privacy notice", "button:Dark mode"]
 PLAY = ["a:Team loot", "button:Refresh"]
 
 
@@ -692,14 +692,13 @@ def test_the_captain_presses_whatever_else_is_offered_and_none_of_it_asks_a_game
 
     theme = lambda: page.evaluate("document.documentElement.className")  # noqa: E731
     before = act("reading the mode", theme)
-    walk.hand.press(button(page, "Switch between light and dark mode"))
+    walk.hand.press(button(page, "Dark mode"))
     assert act("reading the mode", theme) != before
 
-    # The view of the notice has no way back of its own: the browser's is the way.
     walk.hand.press(link_named(page, "Privacy notice"))
     shows("the notice's view", heading(page, "Privacy notice"))
     looks_over(walk, page)
-    act("going back", lambda: page.go_back(timeout=NAVIGATION_MS))
+    walk.hand.press(link_named(page, "Back to the page"))
     shows("the page", heading(page, "Challenges"))
 
     dialog = page.get_by_role("dialog")

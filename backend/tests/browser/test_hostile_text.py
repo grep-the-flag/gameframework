@@ -371,7 +371,7 @@ def maps_not_as_text(page: Page, language: str) -> list[str]:
     for order, disclosure in enumerate(solved, 1):
         press(f"opening row {order}'s text", disclosure.locator("summary"))
 
-    title = page.locator("header > span.font-bold > span")
+    title = page.locator("header h1 > span")
     story = page.locator("section[aria-labelledby=story-heading] > div > span")
     opened = [disclosure.locator("p > span") for disclosure in solved]
     active = rows[2].locator("div.basis-full > p > span")
@@ -380,8 +380,8 @@ def maps_not_as_text(page: Page, language: str) -> list[str]:
     shown: list[tuple[str, Locator, dict[str, str], str]] = [
         ("row 1", title, definition["name"], "name"),
         ("row 2", story, definition["story"], "story"),
-        ("row 3, first", rows[0].locator("div.font-bold > span"), first["title"], "title-1"),
-        ("row 3, second", rows[1].locator("div.font-bold > span"), second["title"], "title-2"),
+        ("row 3, first", rows[0].locator("div.font-semibold > span"), first["title"], "title-1"),
+        ("row 3, second", rows[1].locator("div.font-semibold > span"), second["title"], "title-2"),
         ("row 4, on row 2", needed_by_2, second["requires"][0]["title"], "title-1"),
         ("row 4, on row 3", needed_by_3, third["requires"][0]["title"], "title-2"),
         ("row 5", active, third["text"], "text-3"),
@@ -413,7 +413,8 @@ def team_name_not_as_text(how: str, page: Page, canary: Canary, key: str) -> lis
     """Rows 8 to 10, once the team has been renamed to the payload."""
     name = api(page, "GET", "/dashboard/player")["team"]["name"]
     failed = kept(f"the served team name, {how}, {key}", name, payloads.EVERY[key])
-    chip = page.locator("header > span.rounded-full > span")
+    # The run's chip holds plain words; the team's alone holds an authored element.
+    chip = page.locator("header > span.rounded-full > span > span")
     failed += held(f"row 8, {how}", read(chip), name, [key])
     failed += held(f"row 9, {how}", read(team_block(page).locator("b > span")), name, [key])
     field = renaming(page).get_by_role("textbox")
@@ -434,7 +435,7 @@ def test_a_team_name_and_a_username_are_shown_as_text(
     username = session["username"]
     failed = kept(f"the served username, {key}", username, CAPTAINS[key])
     trigger = page.locator("header button[aria-haspopup=menu]")
-    failed += held("row 11", read(trigger.locator(":scope > span")), username, [key])
+    failed += held("row 11", read(trigger.locator(":scope > span > span")), username, [key])
     label = act("reading the menu's label", lambda: trigger.get_attribute("aria-label"))
     failed += kept(f"row 12, {key}", label, f"Account {username}")
     failed += disturbed(f"rows 11 and 12, {key}", page, canary)
@@ -516,7 +517,8 @@ def test_the_privacy_notice_is_shown_as_text(
     reader = person(OBSERVER)
     canary = Canary(reader.page)
     reader.open(f"{FRAMEWORK}/privacy")
-    notice = read(reader.page.locator("h1 + div > div > span"))
+    panel = "section[aria-labelledby=privacy-heading]"
+    notice = read(reader.page.locator(f"{panel} > div > div > span"))
     served = api(reader.page, "GET", "/privacy-notice")["privacy_notice_md"]
     failed = held("row 16", notice, served, payloads.EVERY)
     failed += disturbed("row 16", reader.page, canary)

@@ -385,13 +385,36 @@ describe("the user menu (PLAN-T13-005, 011)", () => {
     const menu = await openMenu();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Log out" }));
     await waitFor(() => expect(count(fake, LOGOUT)).toBe(1));
-    expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeDisabled();
+    // A menu's item stays in reach of the keyboard while it is off, and pressing it sends nothing more.
+    const item = within(menu).getByRole("menuitem", { name: "Log out" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(item);
     held.resolve(ok());
     await waitFor(() => expect(location()).toBe("/login"));
     expect(menuShown()).toBe(false);
     expect(shownScreen()).toBe("/login");
     expect(count(fake, LOGOUT)).toBe(1);
     expect(count(fake, SESSION)).toBe(1);
+  });
+
+  test("under a hold its items are off: they open nothing and send nothing", async () => {
+    const reread = answer.deferred();
+    const { fake } = await loadShell({
+      [SESSION]: [live(), reread.answer],
+      [CSRF]: [answer.csrf("tok-a", "u-a")],
+      [LOGOUT]: [answer.problem(401, "session_invalid")],
+    });
+    const menu = await openMenu();
+    const item = (name: string) => within(menu).getByRole("menuitem", { name });
+    fireEvent.click(item("Log out"));
+    await waitFor(() => expect(item("Change password")).toHaveAttribute("aria-disabled", "true"));
+    expect(item("Log out")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(item("Change password"));
+    fireEvent.click(item("Log out"));
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(within(menu).queryByRole("alert")).toBeNull();
+    expect(count(fake, LOGOUT)).toBe(1);
   });
 
   test("a log out refused with a session code enters the hold, and the fresh read decides", async () => {
@@ -424,10 +447,10 @@ describe("the user menu (PLAN-T13-005, 011)", () => {
     await waitFor(() => expect(within(menu).getByRole("alert")).toHaveTextContent(GENERIC));
     if (requestId === null) expect(within(menu).queryByText(/Request ID/)).toBeNull();
     else expect(within(menu).getByText(requestId)).toBeInTheDocument();
-    expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeDisabled();
+    expect(within(menu).getByRole("menuitem", { name: "Log out" })).toHaveAttribute("aria-disabled", "true");
     stale.resolve(staff()());
     await waitFor(() => expect(count(fake, SESSION)).toBe(3));
-    await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "Log out" })).toBeEnabled());
+    await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "Log out" })).not.toHaveAttribute("aria-disabled", "true"));
     expect(location()).toBe("/");
     expect(shownScreen()).toBe("/");
     expect(count(fake, LOGOUT)).toBe(1);
@@ -601,12 +624,12 @@ describe("a log out belongs to the account that began it (PLAN-T16-024)", () => 
     // and it reads the owner's log out state, which the change of account ended.
     await waitFor(() => expect(screen.getByRole("button", { name: /^Account/ })).toHaveTextContent("name-of-u-b"));
     const other = await openMenu();
-    expect(within(other).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
+    expect(within(other).getByRole("menuitem", { name: "Log out" })).not.toHaveAttribute("aria-disabled", "true");
     held.resolve(refuse());
     await settle();
     await settle();
     expect(within(other).queryByRole("alert")).toBeNull();
-    expect(within(other).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
+    expect(within(other).getByRole("menuitem", { name: "Log out" })).not.toHaveAttribute("aria-disabled", "true");
   });
 
   test("the same holds through an unanswered state and through a return to the first account", async () => {
@@ -632,7 +655,7 @@ describe("a log out belongs to the account that began it (PLAN-T16-024)", () => 
     fireEvent.click(screen.getByRole("button", { name: /^Account/ }));
     const again = screen.getByRole("menu");
     expect(within(again).queryByRole("alert")).toBeNull();
-    expect(within(again).getByRole("menuitem", { name: "Log out" })).toBeEnabled();
+    expect(within(again).getByRole("menuitem", { name: "Log out" })).not.toHaveAttribute("aria-disabled", "true");
   });
 });
 

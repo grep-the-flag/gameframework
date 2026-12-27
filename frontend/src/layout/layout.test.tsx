@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 import { AGGREGATE, SESSION, live, loadShell, ok, restricted, shownScreen, signedOut } from "../test/shell";
 
-const TOGGLE = "Switch between light and dark mode";
+const TOGGLE = "Dark mode";
 
 // The width and height in a PNG data URL's IHDR chunk: big-endian, at bytes 16 to 23.
 function pngSize(dataUrl: string): { width: number; height: number } {

@@ -158,7 +158,7 @@ describe("a correct answer", () => {
     expect(field()).toBeNull();
     expect(rowOf().queryByText("Text of 3")).toBeNull();
     expect(counter()).toBe("1/2");
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(rowOf().getByText("Active")).toBeInTheDocument());
     expect(field()?.value).toBe("");
     expect(count(fake, AGGREGATE)).toBe(3);

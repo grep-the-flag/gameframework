@@ -1,7 +1,12 @@
+import { LogIn } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Panel } from "@/components/Panel";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { ProblemNotice } from "@/layout/ProblemNotice";
+import { usePageTitle } from "@/layout/usePageTitle";
 import { useSession } from "@/session/useSession";
 import { Field } from "../auth/Field";
 import { Splash } from "./Splash";
@@ -19,10 +24,14 @@ export function LoginScreen() {
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   // The splash holds the run's `scheduled_start`, null when it has none.
   const [splash, setSplash] = useState<{ start: string | null } | null>(null);
+  // The splash names the page itself while it stands.
+  usePageTitle(splash === null ? t("login.title") : undefined);
+  const { box, sending } = useReturnedFocus<HTMLElement>(busy);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (busy) return;
+    sending();
     setBusy(true);
     setProblem(null);
     try {
@@ -48,25 +57,24 @@ export function LoginScreen() {
   if (splash !== null) return <Splash scheduledStart={splash.start} onBack={() => setSplash(null)} />;
   const ended = view.status === "signed-out" && view.ended;
   return (
-    <section aria-labelledby="login-title" className="mx-auto mt-16 max-w-sm rounded-lg border border-border bg-card p-6">
-      <h1 id="login-title" className="mb-3 text-lg font-bold">
-        {t("login.title")}
-      </h1>
-      <form onSubmit={(event) => void submit(event)}>
+    <Panel ref={box} id="login-title" level={1} title={t("login.title")} icon={<LogIn aria-hidden="true" />} className="mx-auto mt-10 w-full max-w-[430px]">
+      <form className="p-5" onSubmit={(event) => void submit(event)}>
         {ended && (
-          <p role="status" className="mb-3 rounded-md border border-border bg-muted px-3 py-2 text-sm">
+          <p role="status" className="mb-3 rounded-lg border border-border bg-muted px-3 py-2.5 text-[13px]">
             {t("login.sessionEnded")}
           </p>
         )}
-        {problem !== null && <ProblemNotice problem={problem} />}
-        <div className="mt-3">
-          <Field label={t("login.username")} value={username} onChange={setUsername} autoComplete="username" />
-          <Field label={t("login.password")} type="password" value={password} onChange={setPassword} autoComplete="current-password" />
-        </div>
-        <button type="submit" disabled={busy} aria-busy={busy} className="w-full rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-60">
+        {problem !== null && (
+          <div className="mb-3">
+            <ProblemNotice problem={problem} />
+          </div>
+        )}
+        <Field label={t("login.username")} value={username} onChange={setUsername} autoComplete="username" />
+        <Field label={t("login.password")} type="password" value={password} onChange={setPassword} autoComplete="current-password" />
+        <button type="submit" disabled={busy} aria-busy={busy} className={button({ className: "w-full" })}>
           {busy ? t("login.busy") : t("login.submit")}
         </button>
       </form>
-    </section>
+    </Panel>
   );
 }

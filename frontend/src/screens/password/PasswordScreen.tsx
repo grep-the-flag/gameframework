@@ -1,8 +1,13 @@
+import { KeyRound } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Panel } from "@/components/Panel";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { useWait } from "@/i18n/errors";
 import { ProblemNotice } from "@/layout/ProblemNotice";
+import { usePageTitle } from "@/layout/usePageTitle";
 import { useSession } from "@/session/useSession";
 import { Field } from "../auth/Field";
 import { refusalOf, type FieldName, type Mark, type Refusal } from "./refusals";
@@ -29,6 +34,8 @@ export function PasswordScreen() {
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal>(NONE);
   const wait = useWait(refusal.banner?.retryAfter ?? null);
+  usePageTitle(t("password.title"));
+  const { box, sending } = useReturnedFocus<HTMLElement>(busy);
 
   // The session is read when the screen is shown.
   useEffect(() => {
@@ -55,6 +62,7 @@ export function PasswordScreen() {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (busy) return;
+    sending();
     setBusy(true);
     setRefusal(NONE);
     try {
@@ -71,26 +79,25 @@ export function PasswordScreen() {
   }
 
   return (
-    <section aria-labelledby="password-title" className="mx-auto mt-16 max-w-md rounded-lg border border-border bg-card p-6">
-      <h1 id="password-title" className="mb-2 text-lg font-bold">
-        {t("password.title")}
-      </h1>
-      <p className="mb-3 text-sm text-muted-foreground">{t("password.intro")}</p>
-      <form onSubmit={(event) => void submit(event)}>
-        {refusal.banner !== null && (
-          <ProblemNotice problem={refusal.banner} message={refusal.banner.code === "source_blocked" ? t("password.sourceBlocked", { wait }) : undefined} />
-        )}
-        <div className="mt-3">
+    <Panel ref={box} id="password-title" level={1} title={t("password.title")} icon={<KeyRound aria-hidden="true" />} className="mx-auto mt-10 w-full max-w-[430px]">
+      <div className="p-5">
+        <p className="mb-3 text-[13px] text-muted-foreground">{t("password.intro")}</p>
+        <form onSubmit={(event) => void submit(event)}>
+          {refusal.banner !== null && (
+            <div className="mb-3">
+              <ProblemNotice problem={refusal.banner} message={refusal.banner.code === "source_blocked" ? t("password.sourceBlocked", { wait }) : undefined} />
+            </div>
+          )}
           {asksCode && <Field label={t("password.otp")} value={otp} onChange={setOtp} mono autoComplete="one-time-code" error={text(refusal.marks.otp)} />}
           {asksCurrent && (
             <Field label={t("password.current")} type="password" value={current} onChange={setCurrent} autoComplete="current-password" error={text(refusal.marks.current)} />
           )}
-          <Field label={t("password.new")} type="password" value={next} onChange={setNext} autoComplete="new-password" error={text(refusal.marks.next)} />
-        </div>
-        <button type="submit" disabled={busy} aria-busy={busy} className="w-full rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-60">
-          {busy ? t("password.saving") : t("password.save")}
-        </button>
-      </form>
-    </section>
+          <Field label={t("password.new")} type="password" value={next} onChange={setNext} autoComplete="new-password" hint={t("password.newHint")} error={text(refusal.marks.next)} />
+          <button type="submit" disabled={busy} aria-busy={busy} className={button({ className: "w-full" })}>
+            {busy ? t("password.saving") : t("password.save")}
+          </button>
+        </form>
+      </div>
+    </Panel>
   );
 }

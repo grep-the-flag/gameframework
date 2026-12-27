@@ -14,7 +14,10 @@ export function pickLanguage(map: Readonly<Record<string, string>>, languages: L
   return Object.keys(map).sort()[0];
 }
 
-export function pickText(map: Readonly<Record<string, string>>, languages: Languages): string | undefined {
+// The picked text with the key it was picked by: the language the text says it is in (`lang`).
+export type Picked = { text: string; lang: string };
+
+export function pick(map: Readonly<Record<string, string>>, languages: Languages): Picked | undefined {
   const language = pickLanguage(map, languages);
-  return language === undefined ? undefined : map[language];
+  return language === undefined ? undefined : { text: map[language], lang: language };
 }

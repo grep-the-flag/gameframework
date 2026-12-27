@@ -1,6 +1,10 @@
+import { Users } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { PlayerDashboard } from "@/api/endpoints";
+import { button } from "@/components/button";
+import { Panel } from "@/components/Panel";
+import { useReturnedFocus } from "@/components/useReturnedFocus";
 import { AuthoredText } from "@/content/AuthoredText";
 import type { Issued, Renamed } from "@/play/usePlayerDashboard";
 import { useSession } from "@/session/useSession";
@@ -17,6 +21,8 @@ export type TeamActions = {
   issue: (memberId: string) => Promise<Issued | null>;
 };
 type Open = { kind: "rename" } | { kind: "code"; memberId: string };
+// A member's marks: captain, and whether they have activated.
+const TAG = "rounded border px-1.5 py-0.5 font-mono text-[10.5px] tracking-wide uppercase";
 
 // An erased member has neither name; one who never set a display name goes by the username.
 const nameOf = (member: Member) => member.display_name ?? member.username;
@@ -39,6 +45,10 @@ export function TeamPanel({ team, actions }: { team: Team; actions: TeamActions 
     session.team_id === team.id &&
     team.roster.some((member) => member.user_id === session.user_id && member.is_captain);
   const [open, setOpen] = useState<Open | null>(null);
+  // The member last asked a code for: its button is disabled while that request is out, so the
+  // focus returns to it once the dialog is closed and the answer is in, whichever is later.
+  const [asked, setAsked] = useState("");
+  const { box, sending } = useReturnedFocus<HTMLElement>(open !== null || actions.issuing.has(asked));
   const coded = open?.kind === "code" ? team.roster.find((member) => member.user_id === open.memberId) : undefined;
   // What a dialog is about can be gone: it closes, and does not come back when that returns.
   const gone = open !== null && (!captain || (open.kind === "code" && (coded === undefined || coded.username === null)));
@@ -47,16 +57,13 @@ export function TeamPanel({ team, actions }: { team: Team; actions: TeamActions 
   const close = () => setOpen((was) => (was === open ? null : was));
 
   return (
-    <section aria-labelledby="team-heading" className="rounded-lg border border-border bg-card">
-      <h2 id="team-heading" className="border-b border-border px-4 py-3 text-sm font-bold">
-        {t("panel.title")}
-      </h2>
+    <Panel ref={box} id="team-heading"title={t("panel.title")} icon={<Users aria-hidden="true" />}>
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-        <b className="min-w-0 break-words">
+        <b className="min-w-0 font-mono text-[13.5px] font-semibold break-words">
           <AuthoredText text={team.name} />
         </b>
         {captain && (
-          <button type="button" disabled={actions.held} className="ml-auto rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50" onClick={() => setOpen({ kind: "rename" })}>
+          <button type="button" disabled={actions.held} className={button({ kind: "ghost", size: "small", className: "ml-auto" })} onClick={() => setOpen({ kind: "rename" })}>
             {t("panel.rename")}
           </button>
         )}
@@ -66,8 +73,8 @@ export function TeamPanel({ team, actions }: { team: Team; actions: TeamActions 
           const name = nameOf(member);
           const busy = actions.issuing.has(member.user_id);
           return (
-            <li key={member.user_id} className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-sm last:border-b-0">
-              <span className={name === null ? "italic text-muted-foreground" : "min-w-0 break-words"}>
+            <li key={member.user_id} className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5 text-[13px] last:border-b-0">
+              <span className={name === null ? "italic text-muted-foreground" : "min-w-0 font-semibold break-words"}>
                 {name === null ? t("panel.deletedUser") : <AuthoredText text={name} />}
               </span>
               {member.display_name !== null && member.username !== null && (
@@ -75,15 +82,21 @@ export function TeamPanel({ team, actions }: { team: Team; actions: TeamActions 
                   <AuthoredText text={member.username} />
                 </span>
               )}
-              {member.is_captain && <span className="rounded border border-border px-1.5 py-0.5 text-xs uppercase tracking-wide">{t("panel.captain")}</span>}
-              <span className="ml-auto text-xs text-muted-foreground">{t(member.activated ? "panel.activated" : "panel.notActivated")}</span>
+              {member.is_captain && <span className={`${TAG} border-accent-dim text-accent-text`}>{t("panel.captain")}</span>}
+              <span className={`${TAG} ml-auto ${member.activated ? "border-ok-border text-ok" : "border-border text-muted-foreground"}`}>
+                {t(member.activated ? "panel.activated" : "panel.notActivated")}
+              </span>
               {captain && takesACode(member) && (
                 <button
                   type="button"
                   disabled={busy || actions.held}
                   aria-busy={busy}
-                  className="rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
-                  onClick={() => setOpen({ kind: "code", memberId: member.user_id })}
+                  className={button({ kind: "ghost", size: "small" })}
+                  onClick={() => {
+                    sending();
+                    setAsked(member.user_id);
+                    setOpen({ kind: "code", memberId: member.user_id });
+                  }}
                 >
                   {busy ? t("panel.issuing") : t("panel.issue")}
                 </button>
@@ -106,6 +119,6 @@ export function TeamPanel({ team, actions }: { team: Team; actions: TeamActions 
           onClose={close}
         />
       )}
-    </section>
+    </Panel>
   );
 }

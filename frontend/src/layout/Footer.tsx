@@ -6,7 +6,7 @@ import { Link } from "react-router";
 export function Footer() {
   const { t } = useTranslation();
   return (
-    <footer className="flex gap-4 border-t border-border px-6 py-3.5 text-xs text-muted-foreground">
+    <footer className="mx-auto mb-[26px] flex w-full max-w-[1200px] flex-wrap gap-4 px-[22px] pb-3 text-xs text-muted-foreground">
       <Link to="/privacy" className="underline-offset-2 hover:underline">
         {t("shell.privacy")}
       </Link>

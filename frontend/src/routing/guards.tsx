@@ -2,7 +2,10 @@ import { Fragment, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, useLocation } from "react-router";
 import type { ApiProblem } from "@/api/problem";
+import { button } from "@/components/button";
+import { Panel } from "@/components/Panel";
 import { ProblemNotice } from "@/layout/ProblemNotice";
+import { usePageTitle } from "@/layout/usePageTitle";
 import { useSession } from "@/session/useSession";
 import { destination, type Route } from "./routes";
 
@@ -10,7 +13,12 @@ export type Screens = Readonly<Record<string, () => ReactNode>>;
 
 export function SessionLoading() {
   const { t } = useTranslation("auth");
-  return <div role="status" aria-label={t("session.loading")} className="mx-auto mt-16 size-8 animate-spin rounded-full border-2 border-border border-t-primary motion-reduce:animate-none" />;
+  return (
+    <>
+      <h1 className="sr-only">{t("session.loading")}</h1>
+      <div role="status" aria-label={t("session.loading")} className="mx-auto mt-16 size-8 animate-spin rounded-full border-2 border-border border-t-primary motion-reduce:animate-none" />
+    </>
+  );
 }
 
 // The state that the server did not answer (Q33, point 4): the generic message, a way to try
@@ -18,17 +26,17 @@ export function SessionLoading() {
 function SessionUnanswered({ problem }: { problem: ApiProblem }) {
   const { t } = useTranslation("auth");
   const { retry } = useSession();
+  usePageTitle(t("session.unansweredTitle"));
   return (
-    <section aria-labelledby="session-unanswered" className="mx-auto mt-16 max-w-lg rounded-lg border border-border bg-card p-6">
-      <h2 id="session-unanswered" className="mb-3 text-lg font-bold">
-        {t("session.unansweredTitle")}
-      </h2>
-      <ProblemNotice problem={problem} />
-      <p className="my-3 text-muted-foreground">{t("session.unansweredBody")}</p>
-      <button type="button" className="rounded-md bg-primary px-4 py-2 text-primary-foreground" onClick={retry}>
-        {t("session.tryAgain")}
-      </button>
-    </section>
+    <Panel id="session-unanswered" level={1} title={t("session.unansweredTitle")} className="mx-auto mt-10 w-full max-w-[560px]">
+      <div className="grid gap-3 p-5">
+        <ProblemNotice problem={problem} />
+        <p className="text-muted-foreground">{t("session.unansweredBody")}</p>
+        <button type="button" className={button({ className: "w-full" })} onClick={retry}>
+          {t("session.tryAgain")}
+        </button>
+      </div>
+    </Panel>
   );
 }
 

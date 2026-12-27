@@ -179,7 +179,7 @@ describe("a read that is refused or left without an answer (Q33, point 4)", () =
     if (requestId !== null) expect(screen.getByText(requestId)).toBeInTheDocument();
     await tick(60_000);
     expect(count(fake, AGGREGATE)).toBe(2);
-    refresh();
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "Refresh" }));
     await flush();
     expect(count(fake, AGGREGATE)).toBe(3);
     expect(stateOf().getByText("Active")).toBeInTheDocument();

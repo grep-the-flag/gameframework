@@ -66,6 +66,7 @@ from .people import (
     sign_in,
     win_the_puzzle,
 )
+from .recorder import Recording, handed_out, hits, outside_the_list
 
 pytestmark = pytest.mark.browser_playthrough
 
@@ -121,6 +122,7 @@ class Walk:
     asked: list[Request] = field(default_factory=list[Request])  # of a game, not looked at yet
     pointed: list[str] = field(default_factory=list[str])  # who has had a pointer go down
     over: bool = False  # the last step has passed, and nothing is left to clear up
+    recorded: Recording = field(default_factory=Recording)  # every browser context of the walk
 
     @property
     def staff(self) -> Staff:
@@ -129,14 +131,15 @@ class Walk:
     def at(self, name: str) -> Page:
         """The tab of one person, in a browser context of their own."""
         if name not in self.pages:
-            context = self.stage.browser.new_context()
+            watched = self.recorded.watch(self.stage.browser)
+            context = watched.context
             context.on("request", self._watch)
             context.expose_function("pointed", lambda: self.pointed.append(name))
             context.add_init_script(
                 """for (const kind of ["pointerdown", "mousedown"])
                   addEventListener(kind, () => window.pointed(), true);"""
             )
-            self.pages[name] = context.new_page()
+            self.pages[name] = watched.page()
         return self.pages[name]
 
     def captains(self) -> Page:
@@ -339,8 +342,8 @@ PLAY = ["a:Team loot", "button:Refresh"]
 
 def test_the_story_names_the_cabin_and_nothing_on_the_page_leads_there(walk: Walk) -> None:
     # Both checks find what they are there for, on a page of nobody's.
-    nobody = walk.stage.browser.new_context()
-    page = nobody.new_page()
+    nobody = walk.recorded.watch(walk.stage.browser)
+    page = nobody.page()
     go(page, f"{FRAMEWORK}/login")
     shows("the sign-in form", heading(page, "Sign in"))
     planted = f"""document.body.insertAdjacentHTML("beforeend",
@@ -348,7 +351,7 @@ def test_the_story_names_the_cabin_and_nothing_on_the_page_leads_there(walk: Wal
     act("planting a link and a button", lambda: page.evaluate(planted))
     assert leads_to(page, DOMAIN) == [f"ahab.{DOMAIN}"]
     assert {"a:there", "button:planted"} <= set(controls(page))
-    nobody.close()
+    walk.recorded.close(nobody)
 
     for name, own in ((walk.way.captain, ["button:Rename team"]), (walk.way.member, [])):
         page = walk.at(name)
@@ -404,6 +407,13 @@ def test_the_other_team_is_in_the_cabin_already(walk: Walk) -> None:
     walk.south.start(1, walk.staff)
     walk.south.go_to_the_cabin()
     assert walk.south.ask_for_the_board().status == 200
+
+
+@pytest.fixture(autouse=True)
+def looked_after(walk: Walk) -> Iterator[None]:
+    """After each step, the history and the jar of every context, as the step left them."""
+    yield
+    walk.recorded.look()
 
 
 def link(url: str, rel: str) -> str:
@@ -776,3 +786,26 @@ def test_the_captain_logs_out_and_everything_offered_has_been_pressed(walk: Walk
     # Whoever points was heard doing it on these pages; the keyboard's walk has pointed at none.
     assert bool(walk.pointed) is (walk.way.hand is Pointer)
     walk.over = True
+
+
+def test_the_walk_kept_nothing_it_may_not_and_put_no_value_in_an_address(walk: Walk) -> None:
+    """Claims (a) and (b) of the M4 security gate over the whole walk, from what every browser
+    context of it held and asked (recorder.py)."""
+    recorded = walk.recorded
+    values, differs = handed_out(recorded)
+    names = (walk.way.captain, walk.way.member)
+    values |= {
+        "a first password": [Secret(name) for name in names],
+        "a chosen password": [walk.password(name) for name in names],
+        "the flag": [walk.flag],
+    }
+    assert differs == []
+    assert walk.codes[walk.way.member] in values["an access code"]
+    assert walk.flag in values["the loot"] and walk.key in values["the loot"]
+    assert (recorded.failures, recorded.watched_late()) == ([], 0)
+
+    assert outside_the_list(recorded, values) == []
+    assert hits(recorded, values) == []
+    held = recorded.second_look(values)
+    assert held.pop("local") in ([], ["gf-theme"])
+    assert not any(held.values())

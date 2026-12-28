@@ -506,6 +506,30 @@ def test_the_disk_bound_reaches_the_agent_and_an_empty_value_stays_empty(
     assert environment(stack, "agent")["GF_AGENT_CONTAINER_DISK_LIMIT"] == expected
 
 
+# --- M4 security gate, (n): the app's policy ------------------------------------------------------
+
+RELAXED_POLICY = "GF_DEVELOPMENT_ONLY_RELAXED_CSP"
+
+
+@pytest.mark.parametrize("named", [None, "true"])
+def test_the_stack_alone_never_relaxes_the_apps_policy(named: str | None) -> None:
+    # Every installation gets the full policy: compose.yaml hands the setting to no service, a
+    # value in the operator's environment or .env included.
+    stack = config() if named is None else config(GF_DEVELOPMENT_ONLY_RELAXED_CSP=named)
+    holding = [
+        name
+        for name, svc in stack["services"].items()
+        if RELAXED_POLICY in (svc.get("environment") or {})
+    ]
+    assert holding == []
+
+
+def test_the_development_overlay_relaxes_the_apps_policy_for_the_api() -> None:
+    # The dev server's inline script and injected styles; the API renders the edge's headers.
+    developer = config(files=BOTH_FILES)
+    assert environment(developer, "backend")[RELAXED_POLICY] == "true"
+
+
 def test_the_development_overlay_switches_the_disk_bound_off() -> None:
     # M3 Task 20, item (h): a development daemon enforces no quota (Docker Desktop's store takes the
     # option and writes past it), and with a bound configured every preflight would fail.

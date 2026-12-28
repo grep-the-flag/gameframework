@@ -410,11 +410,22 @@ def link(url: str, rel: str) -> str:
     return f'<a id="planted" target="_blank" rel="{rel}" href="{url}">planted</a>'
 
 
+# A click on what was planted with `data-opens` opens that address.
+OPENS = """() => {
+  const planted = document.querySelector('#planted[data-opens]');
+  planted?.addEventListener('click', () => {
+    window.open(planted.dataset.opens, '_blank', 'noreferrer');
+  });
+}"""
+
+
 @contextmanager
 def planted(page: Page, markup: str) -> Generator[None]:
-    """Something put into the page for a while, for a check to find."""
+    """Something put into the page for a while, for a check to find. What opens a tab does it by a
+    listener: the app's policy runs no inline handler."""
     insert = "m => document.body.insertAdjacentHTML('afterbegin', m)"
     act("planting something", lambda: page.evaluate(insert, markup))
+    act("giving it its action", lambda: page.evaluate(OPENS))
     yield
     act("taking it away", lambda: page.evaluate("document.querySelector('#planted').remove()"))
 
@@ -544,8 +555,7 @@ def test_the_captain_starts_the_first_challenge_and_the_page_follows_it(walk: Wa
     # Planted while the challenge is active, a link and a button that opens the cabin are each
     # found by the checks of the state, and the button, pressed, by who watches the requests.
     door = f"{walk.cabin}/"
-    opens = f"window.open('{door}', '_blank', 'noreferrer')"
-    opener = f'<button id="planted" onclick="{opens}">planted</button>'
+    opener = f'<button id="planted" data-opens="{door}">planted</button>'
     with planted(page, link(door, "")):
         assert leads_to(page, DOMAIN) == [urlsplit(door).netloc]
     with planted(page, opener):

@@ -170,6 +170,11 @@ class Settings(BaseSettings):
     # startup when it overlaps `instance_network_pool`, `0.0.0.0/0` included — a player network
     # holding an instance network's addresses would let rule 7's allowlist admit a game itself.
     player_network_cidr: IPvAnyNetwork
+    # M4 security gate, (n): the edge serves the app's document under a content security policy
+    # that lets no inline script or style run, which the development overlay's Vite server sends.
+    # True leaves that document the framing header alone. Set by compose.dev.yaml and by nothing
+    # else: compose.yaml hands it to no service, so no installation can switch the policy off.
+    development_only_relaxed_csp: bool = False
     # M2-Task-Plan.md Task 17, data-model.md §7 / ADR-0010: the vault's
     # installation key, from the deployment's secret mechanism. Deliberately
     # NOT in the no-default family with `data_dir`/`frontend_origin`/

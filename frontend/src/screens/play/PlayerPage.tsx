@@ -12,6 +12,7 @@ import { ProblemNotice } from "@/layout/ProblemNotice";
 import { usePageTitle } from "@/layout/usePageTitle";
 import { publishBar, type RunStatus } from "@/play/bar";
 import { usePlayerDashboard } from "@/play/usePlayerDashboard";
+import { useRunNotRunning } from "@/play/useRunNotRunning";
 import { SessionLoading } from "@/routing/guards";
 import { useSession } from "@/session/useSession";
 import { TeamPanel } from "../team/TeamPanel";
@@ -41,10 +42,11 @@ type KeptProps = { problem: ApiProblem | null; refreshing: boolean; onRefresh: (
 // (Q33, point 4; RULING-003).
 function Kept({ problem, refreshing, onRefresh, className }: KeptProps) {
   const { t } = useTranslation("play");
+  const status = useRunNotRunning(problem);
   if (problem === null) return null;
   return (
     <div className={className}>
-      <ProblemNotice problem={problem}>
+      <ProblemNotice problem={problem} message={status}>
         <p>{t("page.kept")}</p>
         <Again label={t("page.refresh")} refreshing={refreshing} onClick={onRefresh} />
       </ProblemNotice>
@@ -82,6 +84,7 @@ export function PlayerPage() {
     return () => publishBar(null);
   }, [withTeam, title, titleLang, status, team]);
   usePageTitle(page.status === "loading" ? undefined : (title ?? t("page.title")));
+  const failedStatus = useRunNotRunning(page.status === "failed" ? page.problem : null);
   // The page's own reads: each state stands in this one box, which outlives the button pressed.
   const { box, sending } = useReturnedFocus<HTMLDivElement>(refreshing);
   const again = () => {
@@ -104,7 +107,7 @@ export function PlayerPage() {
     return (
       <div ref={box} tabIndex={-1}>
         <StateCard>
-          <ProblemNotice problem={page.problem}>
+          <ProblemNotice problem={page.problem} message={failedStatus}>
             <Again label={t("page.tryAgain")} refreshing={refreshing} onClick={again} />
           </ProblemNotice>
         </StateCard>

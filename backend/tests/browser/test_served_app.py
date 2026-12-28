@@ -12,6 +12,37 @@ pytestmark = pytest.mark.browser
 REFUSED_FRAME = "chrome-error://chromewebdata/"
 
 
+# The approved policy of the app's document (M4 security gate, (n)).
+APP_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; "
+    "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+# A script written into the page: whether it ran, and what the browser said it refused.
+PLANT_SCRIPT = """() => new Promise((done) => {
+  let refused = null;
+  addEventListener("securitypolicyviolation", (event) => {
+    refused = event.effectiveDirective;
+  }, true);
+  const script = document.createElement("script");
+  script.textContent = "window.h8Planted = true";
+  document.body.append(script);
+  setTimeout(() => done({ran: window.h8Planted === true, refused}), 500);
+})"""
+
+
+def test_the_apps_document_runs_no_script_written_into_it(person: Arrives) -> None:
+    """The header the browser got, and a script planted into the page it holds for."""
+    emil = person("emil")
+
+    served = emil.open(f"{FRAMEWORK}/login")
+
+    planted = act("planting a script", lambda: emil.page.evaluate(PLANT_SCRIPT))
+    assert planted == {"ran": False, "refused": "script-src-elem"}
+    headers = act("reading the headers", served.all_headers)
+    assert headers.get("content-security-policy") == APP_POLICY
+
+
 def test_the_app_is_served_through_the_edge_and_cannot_be_framed(
     browser_stack: BrowserStack, person: Arrives
 ) -> None:

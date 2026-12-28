@@ -85,6 +85,13 @@ NO_FRAMING = "gf-no-framing"
 NO_STORE = "gf-no-store"
 # The routers of the framework's own host.
 FRAMEWORK_ROUTERS = ("gf-api", "gf-frontend", "gf-frontend-assets")
+# M4 security gate, (n): the approved policy of the app's document.
+APP_POLICY = "gf-app-policy"
+POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; "
+    "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+    "frame-ancestors 'none'"
+)
 
 
 # --- fixtures ------------------------------------------------------------------------------------
@@ -714,12 +721,17 @@ def test_the_framework_routers_refuse_framing_by_response_headers_alone(
             }
         }
     }
+    # The API answers by that middleware, the app's document by the one that holds its policy.
     carrying = {
-        name
+        name: sorted({NO_FRAMING, APP_POLICY} & set(router["middlewares"]))
         for name, router in config["http"]["routers"].items()
-        if NO_FRAMING in router["middlewares"]
+        if {NO_FRAMING, APP_POLICY} & set(router["middlewares"])
     }
-    assert carrying == set(FRAMEWORK_ROUTERS)
+    assert carrying == {
+        "gf-api": [NO_FRAMING],
+        "gf-frontend": [APP_POLICY],
+        "gf-frontend-assets": [NO_FRAMING],
+    }
 
 
 def test_the_document_router_alone_sends_no_store(db_session: Session) -> None:
@@ -739,6 +751,41 @@ def test_the_document_router_alone_sends_no_store(db_session: Session) -> None:
         if NO_STORE in router["middlewares"]
     }
     assert carrying == {"gf-frontend"}
+
+
+# --- M4 security gate, (n): the policy the app's document runs under ------------------------------
+
+
+def test_the_apps_document_is_served_under_its_policy(db_session: Session) -> None:
+    config = render_traefik_config(db_session, _settings())
+
+    assert config["http"]["middlewares"][APP_POLICY] == {
+        "headers": {
+            "customResponseHeaders": {
+                "Content-Security-Policy": POLICY,
+                "X-Frame-Options": "DENY",
+            }
+        }
+    }
+
+
+def test_development_keeps_the_framing_header_alone_on_the_apps_document(
+    db_session: Session,
+) -> None:
+    # The development overlay's frontend is Vite's dev server, whose inline script and injected
+    # styles the policy refuses.
+    config = render_traefik_config(db_session, _settings(development_only_relaxed_csp=True))
+
+    document = config["http"]["routers"]["gf-frontend"]["middlewares"]
+    assert document == [ALLOWLIST, NO_STORE, NO_FRAMING, FRAMEWORK_HYGIENE]
+
+
+def test_the_policy_is_relaxed_only_where_the_setting_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Settings().development_only_relaxed_csp is False  # type: ignore[call-arg]
+    monkeypatch.setenv("GF_DEVELOPMENT_ONLY_RELAXED_CSP", "true")
+    assert Settings().development_only_relaxed_csp is True  # type: ignore[call-arg]
 
 
 # --- M3 Task 20, item (e): what reaches a backend as the client's address -------------------------
@@ -819,12 +866,15 @@ def test_the_framework_routers_carry_the_allowlist_and_the_internal_refusal_and_
 ) -> None:
     config = render_traefik_config(db_session, _settings())
 
+    headers = {
+        "gf-api": [NO_FRAMING],
+        "gf-frontend": [NO_STORE, APP_POLICY],
+        "gf-frontend-assets": [NO_FRAMING],
+    }
     for name in FRAMEWORK_ROUTERS:
-        stored = [NO_STORE] if name == "gf-frontend" else []
         assert config["http"]["routers"][name]["middlewares"] == [
             ALLOWLIST,
-            *stored,
-            NO_FRAMING,
+            *headers[name],
             FRAMEWORK_HYGIENE,
         ], name
 

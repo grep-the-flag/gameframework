@@ -26,6 +26,11 @@ services:
       context: backend
       target: dev
     image: gameframework-backend:dev
+    # For development only (M4 security gate, (n)): the frontend below is Vite's dev server, whose
+    # inline script and injected styles the app's content security policy refuses. The edge then
+    # sends the app's document the framing header alone.
+    environment:
+      GF_DEVELOPMENT_ONLY_RELAXED_CSP: "true"
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:

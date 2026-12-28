@@ -238,6 +238,20 @@ describe("the page's own states", () => {
     expect(screen.getByText("You see the last state it showed.")).toBeInTheDocument();
   });
 
+  // The refusal's sentence holds the run's status, on the first read as on a later one.
+  test.each([
+    ["the first read", []],
+    ["a later read", [served(dashboard({ challenges: [entry(1, "locked")] }))]],
+  ])("%s refused with run_not_running names the run's status", async (_name, before) => {
+    await mount({ [AGGREGATE]: [...before, answer.problem(409, "run_not_running", { run_status: "paused" })] });
+    if (before.length > 0) {
+      await shown("Challenge 1");
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    }
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("The event is paused right now."));
+    expect(document.body.textContent).not.toContain("{{");
+  });
+
   // The mock draws it inside the challenges panel, under its heading (player-play.html): on the
   // page's own background the request id misses the contrast H8's scan asks for.
   test("the failure of a later read stands inside the challenges panel", async () => {

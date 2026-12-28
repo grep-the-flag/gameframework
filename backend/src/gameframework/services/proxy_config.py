@@ -21,7 +21,8 @@ every entrypoint, the ping's included:
 - the player-network allowlist on every one of them (rule 7);
 - on every TCP router, after the allowlist, a cap on the connections one source holds at once
   (`GF_TCP_CONNECTIONS_PER_SOURCE`; M3 Task 20, item (i));
-- on the framework's own routers, the two response headers that let no page frame them;
+- on the framework's own routers, the two response headers that let no page frame them, which on
+  the app's document carry its content security policy (M4 security gate, (n));
 - the owned plugin (rules 2, 5 and 6, deploy/traefik-plugin/) on every HTTP router, as two
   instances: `game` mode — strip the framework's cookies, filter `Set-Cookie`, refuse `/internal/`
   — last on a game's router and the catch-all, after the forward-auth that reads the session
@@ -118,13 +119,31 @@ NO_STORE = "gf-no-store"
 NO_STORE_MIDDLEWARE: dict[str, Any] = {
     "headers": {"customResponseHeaders": {"Cache-Control": "no-store"}}
 }
+# M4 security gate, (n): the policy the app's document runs under, framing refused in it as above.
+# It loads from its own origin alone and runs no inline script or style. Not the API's answers,
+# which are no documents, and no game's page, which is its author's.
+APP_POLICY = "gf-app-policy"
+APP_POLICY_MIDDLEWARE: dict[str, Any] = {
+    "headers": {
+        "customResponseHeaders": {
+            "Content-Security-Policy": (
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+                "form-action 'self'; frame-ancestors 'none'"
+            ),
+            "X-Frame-Options": "DENY",
+        }
+    }
+}
 # M3 Task 20, item (i): how many connections one source holds at once on one entrypoint. A game
 # sees every player at the proxy's address and cannot tell them apart.
 CONNECTION_CAP = "gf-connection-cap"
 
 _GAME_CHAIN = [_ALLOWLIST, PROXY_SECRET_SET, FORWARD_AUTH, PROXY_SECRET_REMOVE, GAME_HYGIENE]
 _FRAMEWORK_CHAIN = [_ALLOWLIST, NO_FRAMING, FRAMEWORK_HYGIENE]
-_DOCUMENT_CHAIN = [_ALLOWLIST, NO_STORE, NO_FRAMING, FRAMEWORK_HYGIENE]
+_DOCUMENT_CHAIN = [_ALLOWLIST, NO_STORE, APP_POLICY, FRAMEWORK_HYGIENE]
+# The development overlay's: the app's document under the framing header alone.
+_RELAXED_DOCUMENT_CHAIN = [_ALLOWLIST, NO_STORE, NO_FRAMING, FRAMEWORK_HYGIENE]
 _TCP_CHAIN = [_ALLOWLIST, CONNECTION_CAP]
 _ACTIVE = (RunStatus.running, RunStatus.paused)
 
@@ -172,6 +191,9 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
     # (Traefik, matcher.go:146), where Host accepts one (muxer.go:47).
     unknown_host = rf"(?i)^[^.]+\.{re.escape(settings.event_domain)}\.?$"
 
+    # The app's document under its policy, but for the development overlay's dev server.
+    relaxed = settings.development_only_relaxed_csp
+    document_chain = _RELAXED_DOCUMENT_CHAIN if relaxed else _DOCUMENT_CHAIN
     http_routers: dict[str, Any] = {
         "gf-api": _http_router(
             f"Host(`{framework_host}`) && PathPrefix(`/api/v1`)", _FRAMEWORK_CHAIN, "gf-api"
@@ -180,7 +202,7 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
         "gf-frontend": _http_router(
             f"Host(`{framework_host}`) && !PathPrefix(`/api/v1`) && !PathPrefix(`/internal/`)"
             " && !PathPrefix(`/assets/`)",
-            _DOCUMENT_CHAIN,
+            document_chain,
             "gf-frontend",
         ),
         "gf-frontend-assets": _http_router(
@@ -274,6 +296,7 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 PROXY_SECRET_REMOVE: _proxy_secret_header(""),
                 NO_FRAMING: copy.deepcopy(NO_FRAMING_MIDDLEWARE),
                 NO_STORE: copy.deepcopy(NO_STORE_MIDDLEWARE),
+                APP_POLICY: copy.deepcopy(APP_POLICY_MIDDLEWARE),
                 **copy.deepcopy(HYGIENE_MIDDLEWARES),
             },
             "services": http_services,

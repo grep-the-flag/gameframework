@@ -951,13 +951,19 @@ def test_the_callback_route_is_refused_at_the_edge_in_every_spelling(
 
 
 def test_the_framework_answers_refuse_framing(player: Player, seeded: dict[str, Any]) -> None:
-    answers = player.send([request(FRAMEWORK_HOST, "/"), request(FRAMEWORK_HOST, "/api/v1/health")])
+    document, api = player.send(
+        [request(FRAMEWORK_HOST, "/"), request(FRAMEWORK_HOST, "/api/v1/health")]
+    )
 
-    for answer in answers:
+    for answer in (document, api):
         assert answer["status"] == 200, answer
-        policy = values(answer["headers"], "Content-Security-Policy")
-        assert policy == ["frame-ancestors 'none'"], answer["headers"]
         assert values(answer["headers"], "X-Frame-Options") == ["DENY"], answer["headers"]
+    # The API's policy refuses framing and no more; the app's document carries its whole one.
+    policy = values(api["headers"], "Content-Security-Policy")
+    assert policy == ["frame-ancestors 'none'"], api["headers"]
+    [app_policy] = values(document["headers"], "Content-Security-Policy")
+    assert app_policy.startswith("default-src 'none'; script-src 'self';"), app_policy
+    assert app_policy.endswith("; frame-ancestors 'none'"), app_policy
 
 
 def browser_of(player: Player, seeded: dict[str, Any], label: str) -> dict[str, Any]:

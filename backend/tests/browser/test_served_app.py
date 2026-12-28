@@ -1,10 +1,16 @@
 """The app as it stands, through H8 (M4-Task-Plan.md Task 11 Step 4; M3 Task 20, E-a-1;
 M4-Plan-Findings.md "Task 11, ruled at its section review", the framing control)."""
 
+from urllib.parse import urlsplit
+
 import pytest
 
+from ..integration.h7.person import until
 from .conftest import Arrives
-from .harness import FRAMEWORK, BrowserStack, act, titled
+from .harness import FRAMEWORK, NAVIGATION_MS, BrowserStack, act, titled
+from .people import controls
+from .recorder import EVENT_DOMAIN
+from .test_demo_event import planted
 
 pytestmark = pytest.mark.browser
 
@@ -31,6 +37,15 @@ PLANT_SCRIPT = """() => new Promise((done) => {
 })"""
 
 
+# What the browser refuses from here on, kept in the page to be asked for.
+HEARD = """() => {
+  window.h8Refused = [];
+  addEventListener("securitypolicyviolation", (event) => {
+    window.h8Refused.push(event.effectiveDirective);
+  }, true);
+}"""
+
+
 def test_the_apps_document_runs_no_script_written_into_it(person: Arrives) -> None:
     """The header the browser got, and a script planted into the page it holds for."""
     emil = person("emil")
@@ -41,6 +56,40 @@ def test_the_apps_document_runs_no_script_written_into_it(person: Arrives) -> No
     assert planted == {"ran": False, "refused": "script-src-elem"}
     headers = act("reading the headers", served.all_headers)
     assert headers.get("content-security-policy") == APP_POLICY
+
+
+def test_the_walks_planted_button_opens_its_tab_under_the_apps_policy(person: Arrives) -> None:
+    """The walk plants a button to show that its checks find one (M4 security gate, (n)): under the
+    policy the browser got, it is listed, it opens its tab, the policy refuses nothing, and it is
+    gone afterwards."""
+    emil = person("emil")
+    served = emil.open(f"{FRAMEWORK}/login")
+    headers = act("reading the headers", served.all_headers)
+    assert headers.get("content-security-policy") == APP_POLICY
+    page = emil.page
+    act("listening for refusals", lambda: page.evaluate(HEARD))
+    # A game's host that no run routes: the edge answers it.
+    door = f"https://cabin.{EVENT_DOMAIN}/"
+    button = f'<button id="planted" data-opens="{door}">planted</button>'
+
+    with planted(page, button):
+        assert "button:planted" in controls(page)
+        assert urlsplit(door).netloc in act("reading the page", page.content)
+        act("pressing it", page.locator("#planted").click)
+
+        def said() -> tuple[list[str], list[str]]:
+            refused = act("asking what was refused", lambda: page.evaluate("window.h8Refused"))
+            return list(refused), [tab.url for tab in emil.context.pages[1:]]
+
+        def settled() -> bool:
+            """The policy said no, or the new tab has got to an address."""
+            refused, tabs = said()
+            return bool(refused) or any(url not in ("", "about:blank") for url in tabs)
+
+        until("the tab or a refusal", settled, NAVIGATION_MS / 1000)
+        assert said() == ([], [door])
+
+    assert page.locator("#planted").count() == 0
 
 
 def test_the_app_is_served_through_the_edge_and_cannot_be_framed(

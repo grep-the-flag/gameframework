@@ -4,7 +4,7 @@ M4-Plan-Findings.md "Task 11, ruled at its section review", the framing control)
 import pytest
 
 from .conftest import Arrives
-from .harness import FRAMEWORK, BrowserStack, titled
+from .harness import FRAMEWORK, BrowserStack, act, titled
 
 pytestmark = pytest.mark.browser
 
@@ -34,3 +34,22 @@ def test_the_app_is_served_through_the_edge_and_cannot_be_framed(
     refused = emil.framed(f"{FRAMEWORK}/")
     assert refused.url == REFUSED_FRAME
     assert emil.refused_to_frame(f"{FRAMEWORK}/")
+
+
+def test_the_apps_document_is_never_stored_and_its_files_are(person: Arrives) -> None:
+    """The document is sent `no-store`, by whichever of its addresses it is reached (M4 security
+    gate, F-2), read from what the browser received. The build's files, named after their content,
+    carry no such header, and a missing one is no document."""
+    emil = person("emil")
+    for path in ("/", "/login", "/loot", "/privacy", "/index.html", "/nowhere"):
+        served = emil.open(f"{FRAMEWORK}{path}")
+        assert served.status == 200, path
+        assert served.all_headers().get("cache-control") == "no-store", path
+
+    emil.open(f"{FRAMEWORK}/")
+    script = "document.querySelector('script[src]').src"
+    address = str(act("reading the script's address", lambda: emil.page.evaluate(script)))
+    built = emil.open(address)
+    assert built.status == 200 and "/assets/" in address
+    assert "cache-control" not in built.all_headers()
+    assert emil.open(f"{FRAMEWORK}/assets/nothing").status == 404

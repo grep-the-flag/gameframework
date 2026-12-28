@@ -89,6 +89,9 @@ DEVTOOLS_SECONDS = 30
 HEADLESS_SHELL = (
     "/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell"
 )
+# The full browser of the same image, the one people run. It keeps a page that was left and brings
+# it back whole, which the headless shell does not: for what only such a page shows.
+FULL_CHROMIUM = "/ms-playwright/chromium-*/chrome-linux*/chrome"
 # Q11: the proxy's own certificate is accepted here and nowhere else, as M3's browser cases do.
 # The operator's certificate, and the control that an untrusted one stops the browser, are M6's.
 ACCEPT_THE_PROXYS_OWN_CERTIFICATE = "--ignore-certificate-errors"
@@ -205,16 +208,19 @@ def remove(kind: str, owner: str, *how: str) -> None:
 
 
 @contextmanager
-def chromium(container: str, network: str, edge: str) -> Generator[Chromium]:
+def chromium(
+    container: str, network: str, edge: str, *, executable: str | None = None
+) -> Generator[Chromium]:
     """A browser of the pinned image on `network` alone, every name resolving to `edge`; removed
-    afterwards, a `docker run` that failed after creating it included."""
+    afterwards, a `docker run` that failed after creating it included. The headless shell, unless
+    another `executable` of the image is named."""
     owner = secrets.token_hex(8)
     relay: Relay | None = None
     try:
         docker(
             "run", "--detach", "--name", container, "--label", f"{OWNER}={owner}",
             "--network", network, "--shm-size", "256m", "--entrypoint", "sh", BROWSER_IMAGE,
-            "-c", f'exec {HEADLESS_SHELL} "$@"', "chrome", *launch_flags(edge),
+            "-c", f'exec {executable or HEADLESS_SHELL} "$@"', "chrome", *launch_flags(edge),
         )  # fmt: skip
         relay = Relay(container)
         endpoint = relay.endpoint

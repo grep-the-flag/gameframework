@@ -81,6 +81,10 @@ FRAMEWORK_HYGIENE = "gf-hygiene-framework"
 # M3 Task 20: the cap on one source's TCP connections and the framework's refusal to be framed.
 TCP_CAP = "gf-connection-cap"
 NO_FRAMING = "gf-no-framing"
+# M4 security gate, F-2: the app's document is stored by nobody.
+NO_STORE = "gf-no-store"
+# The routers of the framework's own host.
+FRAMEWORK_ROUTERS = ("gf-api", "gf-frontend", "gf-frontend-assets")
 
 
 # --- fixtures ------------------------------------------------------------------------------------
@@ -554,7 +558,7 @@ def test_without_a_running_or_paused_run_no_game_is_routed(db_session: Session) 
 
     assert _routers_of(config, instance) == []
     assert "tcp" not in config
-    assert set(config["http"]["routers"]) == {"gf-api", "gf-frontend", "gf-catch-all"}
+    assert set(config["http"]["routers"]) == {*FRAMEWORK_ROUTERS, "gf-catch-all"}
 
 
 def _no_run(db_session: Session) -> None:
@@ -626,7 +630,7 @@ def test_every_router_carries_the_configured_player_network(db_session: Session,
     )
 
     http_routers = config["http"]["routers"]
-    assert set(http_routers) == {"gf-api", "gf-frontend", "gf-catch-all", _name(instance)}
+    assert set(http_routers) == {*FRAMEWORK_ROUTERS, "gf-catch-all", _name(instance)}
     for name, router in http_routers.items():
         assert router["middlewares"][0] == ALLOWLIST, name
     assert config["http"]["middlewares"][ALLOWLIST] == {"ipAllowList": {"sourceRange": [cidr]}}
@@ -715,7 +719,26 @@ def test_the_framework_routers_refuse_framing_by_response_headers_alone(
         for name, router in config["http"]["routers"].items()
         if NO_FRAMING in router["middlewares"]
     }
-    assert carrying == {"gf-api", "gf-frontend"}
+    assert carrying == set(FRAMEWORK_ROUTERS)
+
+
+def test_the_document_router_alone_sends_no_store(db_session: Session) -> None:
+    # The app's document is what a browser would keep and show again (M4 security gate, F-2); the
+    # build's files are named after their content, and the API sets its own header.
+    run = _running(db_session)
+    _game(db_session, run, hostname="ahab.event.example.com")
+
+    config = render_traefik_config(db_session, _settings())
+
+    assert config["http"]["middlewares"][NO_STORE] == {
+        "headers": {"customResponseHeaders": {"Cache-Control": "no-store"}}
+    }
+    carrying = {
+        name
+        for name, router in config["http"]["routers"].items()
+        if NO_STORE in router["middlewares"]
+    }
+    assert carrying == {"gf-frontend"}
 
 
 # --- M3 Task 20, item (e): what reaches a backend as the client's address -------------------------
@@ -734,8 +757,7 @@ def test_no_middleware_touches_x_forwarded_for(db_session: Session) -> None:
     config = render_traefik_config(db_session, _settings())
 
     assert set(config["http"]["routers"]) == {
-        "gf-api",
-        "gf-frontend",
+        *FRAMEWORK_ROUTERS,
         "gf-catch-all",
         _name(instance),
     }
@@ -760,7 +782,7 @@ def test_every_http_router_names_websecure_alone_with_tls(db_session: Session) -
 
     # The set first: a loop over no routers holds for any renderer.
     routers = config["http"]["routers"]
-    assert set(routers) == {"gf-api", "gf-frontend", "gf-catch-all", _name(instance)}
+    assert set(routers) == {*FRAMEWORK_ROUTERS, "gf-catch-all", _name(instance)}
     for name, router in routers.items():
         assert router["entryPoints"] == ["websecure"], name
         assert router["tls"] == {}, name
@@ -783,10 +805,13 @@ def test_the_framework_host_routes_the_api_and_the_frontend_and_never_internal(
     assert _route(config, host, "/api/v1") == "gf-api"
     assert _route(config, host, "/") == "gf-frontend"
     assert _route(config, host, "/challenges") == "gf-frontend"
+    assert _route(config, host, "/index.html") == "gf-frontend"
+    assert _route(config, host, "/assets/index-C0ntent1.js") == "gf-frontend-assets"
     assert _route(config, host, "/internal/traefik-config") is None
     assert _route(config, host, "/internal/forward-auth") is None
     assert _http_url(config, "gf-api") == "http://backend:8000"
     assert _http_url(config, "gf-frontend") == "http://frontend:8080"
+    assert _http_url(config, "gf-frontend-assets") == "http://frontend:8080"
 
 
 def test_the_framework_routers_carry_the_allowlist_and_the_internal_refusal_and_no_forward_auth(
@@ -794,9 +819,11 @@ def test_the_framework_routers_carry_the_allowlist_and_the_internal_refusal_and_
 ) -> None:
     config = render_traefik_config(db_session, _settings())
 
-    for name in ("gf-api", "gf-frontend"):
+    for name in FRAMEWORK_ROUTERS:
+        stored = [NO_STORE] if name == "gf-frontend" else []
         assert config["http"]["routers"][name]["middlewares"] == [
             ALLOWLIST,
+            *stored,
             NO_FRAMING,
             FRAMEWORK_HYGIENE,
         ], name
@@ -908,11 +935,11 @@ def test_every_http_router_carries_the_owned_plugin_in_the_mode_its_route_needs(
     config = render_traefik_config(db_session, _settings())
 
     routers = config["http"]["routers"]
-    assert set(routers) == {"gf-api", "gf-frontend", "gf-catch-all", _name(instance)}
+    assert set(routers) == {*FRAMEWORK_ROUTERS, "gf-catch-all", _name(instance)}
     for name in ("gf-catch-all", _name(instance)):
         assert routers[name]["middlewares"][-1] == GAME_HYGIENE, name
         assert FRAMEWORK_HYGIENE not in routers[name]["middlewares"], name
-    for name in ("gf-api", "gf-frontend"):
+    for name in FRAMEWORK_ROUTERS:
         assert routers[name]["middlewares"][-1] == FRAMEWORK_HYGIENE, name
         assert GAME_HYGIENE not in routers[name]["middlewares"], name
     for name, router in config["tcp"]["routers"].items():
@@ -1047,7 +1074,7 @@ def test_no_router_without_forward_auth_carries_the_proxy_secret(db_session: Ses
     for name, router in config["http"]["routers"].items():
         if FORWARD_AUTH not in router["middlewares"]:
             assert PROXY_SECRET_SET not in router["middlewares"], name
-    assert {"gf-api", "gf-frontend"} <= {
+    assert set(FRAMEWORK_ROUTERS) <= {
         name
         for name, router in config["http"]["routers"].items()
         if FORWARD_AUTH not in router["middlewares"]

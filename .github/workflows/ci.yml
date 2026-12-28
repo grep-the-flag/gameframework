@@ -8,6 +8,12 @@ on:
   # release/* branch is deleted (dispatched by redeploy-on-release-delete.yml).
   workflow_dispatch:
 
+# A newer push to a pull request's branch ends the older run. A push to develop and a dispatch each
+# have a group of their own, the run's id, so none of them waits for or ends another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   backend-lint:
     runs-on: ubuntu-latest
@@ -23,8 +29,142 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
 
-  backend-test:
+  # The default suite, in shards. Each shard runs its own modules against a database of its own and
+  # hands its coverage data on; `backend-test` below holds the threshold, over the shards' data
+  # together. A module belongs in exactly one shard (backend/tests/stack/test_ci_shards.py).
+  backend-test-shard:
+    name: backend-test-shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            modules: >-
+              tests/api/test_conventions.py
+              tests/artifacts/test_dropin.py
+              tests/auth/test_callback_key.py
+              tests/auth/test_csrf.py
+              tests/auth/test_otp.py
+              tests/auth/test_otp_targets.py
+              tests/auth/test_password_change_refusal.py
+              tests/auth/test_renewal_on_refusal.py
+              tests/auth/test_restricted_session.py
+              tests/auth/test_session_lifecycle.py
+              tests/auth/test_signing_key.py
+              tests/authz/test_every_route_is_a_row.py
+              tests/challenges/test_reads.py
+              tests/challenges/test_start.py
+              tests/challenges/test_visibility.py
+              tests/dashboard/test_player_dashboard.py
+              tests/dashboard/test_roster_race.py
+              tests/db/test_constraints.py
+              tests/db/test_transactional_invariants.py
+              tests/definitions/test_authoring.py
+              tests/definitions/test_demo_event.py
+              tests/definitions/test_import.py
+              tests/definitions/test_placeholder_and_theme_validation.py
+              tests/definitions/test_whitelist.py
+              tests/e2e/test_auth_lifecycle.py
+              tests/integration/h7/test_event.py
+              tests/integration/h7/test_look.py
+              tests/integration/h7/test_machine.py
+              tests/integration/h7/test_released.py
+              tests/integration/h7/test_secret.py
+              tests/integration/isolation/test_ending.py
+              tests/integration/isolation/test_severance.py
+              tests/integration/isolation/test_topology.py
+              tests/integration/isolation/test_world.py
+              tests/jobs/test_jobs_api.py
+              tests/jobs/test_outbox.py
+              tests/jobs/test_runner.py
+              tests/jobs/test_worker.py
+              tests/orchestrator/test_client.py
+              tests/orchestrator/test_fake_agent.py
+              tests/orchestrator/test_settings.py
+              tests/orchestrator/test_wire_drift.py
+              tests/provisioning/test_callback_token.py
+              tests/provisioning/test_minigame_app.py
+              tests/provisioning/test_provision.py
+              tests/provisioning/test_provision_retry.py
+              tests/provisioning/test_reconcile.py
+              tests/proxy/test_forward_auth.py
+              tests/rewards/test_generation.py
+              tests/rewards/test_player_tcp_host.py
+              tests/rewards/test_projections.py
+              tests/rewards/test_sha512_crypt.py
+              tests/runs/test_run_end.py
+              tests/runs/test_run_patch.py
+              tests/runs/test_start.py
+              tests/runs/test_transitions.py
+              tests/solve/test_callback_route.py
+              tests/stack/test_ci_shards.py
+              tests/stack/test_compose.py
+              tests/teams/test_atomic_creation.py
+              tests/teams/test_solo.py
+              tests/teams/test_team_name.py
+              tests/test_health.py
+              tests/test_leaks.py
+              tests/users/test_user_audit.py
+              tests/users/test_username_normalization.py
+              tests/vault/test_envelope.py
+          - shard: 2
+            modules: >-
+              tests/api/test_cache_control.py
+              tests/api/test_error_contract.py
+              tests/api/test_info.py
+              tests/api/test_openapi_contract.py
+              tests/api/test_problem_vocabulary.py
+              tests/artifacts/test_resolver.py
+              tests/auth/test_ambiguous_session.py
+              tests/auth/test_blocking.py
+              tests/auth/test_initial_admin.py
+              tests/auth/test_login.py
+              tests/auth/test_passwords.py
+              tests/auth/test_session_binding.py
+              tests/auth/test_session_identity.py
+              tests/authz/test_generated.py
+              tests/authz/test_sensitive_fields.py
+              tests/challenges/test_start_race.py
+              tests/challenges/test_substitution.py
+              tests/db/test_migrations.py
+              tests/definitions/test_factories.py
+              tests/definitions/test_fetch_hardening.py
+              tests/definitions/test_host_label_roundtrip.py
+              tests/definitions/test_lifecycle.py
+              tests/integration/h7/test_board.py
+              tests/integration/h7/test_clearing.py
+              tests/integration/h7/test_person.py
+              tests/integration/isolation/test_probes.py
+              tests/integration/isolation/test_startup_fetcher.py
+              tests/integration/test_harness.py
+              tests/orchestrator/test_round_trip.py
+              tests/provisioning/test_crash_recovery.py
+              tests/provisioning/test_finish_job.py
+              tests/provisioning/test_minigames_read.py
+              tests/provisioning/test_teardown.py
+              tests/proxy/test_traefik_config.py
+              tests/rewards/test_team_rewards.py
+              tests/runs/test_current_run.py
+              tests/runs/test_current_run_captaincy.py
+              tests/runs/test_preflight.py
+              tests/runs/test_preflight_runtime.py
+              tests/runs/test_run_creation.py
+              tests/runs/test_start_job.py
+              tests/scoring/test_ledger.py
+              tests/solve/test_callback.py
+              tests/solve/test_flag.py
+              tests/solve/test_solve.py
+              tests/solve/test_solve_race.py
+              tests/stack/test_frontend_toolchain.py
+              tests/teams/test_freeze_and_captain.py
+              tests/test_cli.py
+              tests/users/test_erasure_export.py
+              tests/users/test_import.py
+              tests/users/test_role_administration.py
+              tests/users/test_staff_creation.py
+              tests/users/test_user_row_lock.py
+              tests/vault/test_fail_closed.py
     defaults:
       run:
         working-directory: backend
@@ -48,7 +188,52 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync
-      - run: uv run pytest
+      # A shard covers only what its own modules reach, so the threshold is not this run's.
+      - run: uv run pytest --cov-fail-under=0 ${{ matrix.modules }}
+        env:
+          COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-backend-${{ matrix.shard }}
+          path: backend/.coverage.shard-${{ matrix.shard }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+          # A shard run again replaces the data its earlier attempt left.
+          overwrite: true
+
+  # The required check: passes when every shard passed and their coverage together reaches the
+  # threshold of pyproject.toml's `addopts`. `always()`, because a skipped required check counts as
+  # passed. The matrix's result alone has been reported to read `success` although a leg never ran
+  # (GitHub community discussion 211624), so each shard's own data is asked for as well: a shard
+  # hands it on only after its tests passed.
+  backend-test:
+    needs: [backend-test-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        env:
+          SHARDS: ${{ needs.backend-test-shard.result }}
+        run: test "$SHARDS" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-backend-*
+          path: backend
+          merge-multiple: true
+      - run: ls .coverage.shard-{1,2}
+        working-directory: backend
+      - run: uv sync
+        working-directory: backend
+      # A shard's list is all that runs the guard over those lists, so it runs here as well.
+      - run: uv run pytest tests/stack/test_ci_shards.py --no-cov
+        working-directory: backend
+      - run: uv run coverage combine && uv run coverage report --show-missing --fail-under=97
+        working-directory: backend
 
   backend-typecheck:
     runs-on: ubuntu-latest
@@ -70,8 +255,28 @@ jobs:
   # marker, which backend-test deselects, but the worker-kill tests under `fault`, which run in
   # integration-faults.yml. Coverage is backend-test's gate: these tests drive containers, not the
   # package in-process.
-  integration:
+  integration-shard:
+    name: integration-shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            modules: >-
+              tests/integration/test_provisioning_lifecycle.py
+              tests/integration/test_run_end.py
+              tests/integration/test_ssh_game.py
+              tests/integration/test_stack.py
+              tests/stack/test_callback_ingress.py
+          - shard: 2
+            modules: >-
+              tests/integration/test_callback_solve.py
+              tests/integration/test_proxy_hygiene.py
+              tests/integration/test_reward_cross_checks.py
+              tests/integration/test_start_job_faults.py
+              tests/stack/test_edge_proxy.py
+              tests/stack/test_traefik_plugin.py
     # The stack's edge on loopback, here and in the other jobs that bring the stack up: some
     # runners hold 127.0.0.2:443 from boot, which refuses a bind on every interface. The test
     # harness hands the address to the stack (contract §5.6).
@@ -92,7 +297,33 @@ jobs:
         run: |
           sudo ss -ltnp 'sport = :443' || true
           docker ps -a || true
-      - run: uv run pytest -m "integration and not fault" --no-cov
+      - run: uv run pytest -m "integration and not fault" --no-cov ${{ matrix.modules }}
+      # The shard's mark, left only after its tests passed; the aggregate asks for it.
+      - run: echo passed > "$RUNNER_TEMP/integration-${{ matrix.shard }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: passed-integration-${{ matrix.shard }}
+          path: ${{ runner.temp }}/integration-${{ matrix.shard }}
+          if-no-files-found: error
+          overwrite: true
+
+  # The required check: passes when every shard passed, by the matrix's result and by each shard's
+  # mark (as `backend-test`).
+  integration:
+    needs: [integration-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        env:
+          SHARDS: ${{ needs.integration-shard.result }}
+        run: test "$SHARDS" = success
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: passed-integration-*
+          path: passed
+          merge-multiple: true
+      - run: ls passed/integration-{1,2}
 
   # H7 (M3-Task-Plan.md Task 19): the demo event played from the operator's first login to the last
   # solve, with two teams and with two people alone, over a stack of its own with the two released
@@ -155,8 +386,33 @@ jobs:
   # with a fixture game, which H7's operator prepares over the routes (backend/tests/browser/).
   # Nothing of a walk is uploaded, no trace, screenshot or video: a walk holds passwords, codes and
   # keys, and the repository is public.
-  browser:
+  browser-shard:
+    name: browser-shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            modules: >-
+              tests/browser/test_shell.py
+          - shard: 2
+            modules: >-
+              tests/browser/test_player_page.py
+              tests/browser/test_recorder.py
+          - shard: 3
+            modules: >-
+              tests/browser/test_flag_and_loot.py
+              tests/browser/test_hostile_text.py
+              tests/browser/test_polish.py
+              tests/browser/test_served_app.py
+          - shard: 4
+            modules: >-
+              tests/browser/test_auth_runs.py
+              tests/browser/test_auth_screens.py
+              tests/browser/test_captain.py
+              tests/browser/test_harness.py
+              tests/browser/test_tokens_and_frames.py
     env:
       GF_AGENT_PROXY_BIND_ADDRESS: 127.0.0.1
     defaults:
@@ -183,7 +439,33 @@ jobs:
         run: |
           sudo ss -ltnp 'sport = :443' || true
           docker ps -a || true
-      - run: uv run pytest -m browser --no-cov -v
+      - run: uv run pytest -m browser --no-cov -v ${{ matrix.modules }}
+      # The shard's mark, as `integration-shard`'s: one word, nothing of a walk.
+      - run: echo passed > "$RUNNER_TEMP/browser-${{ matrix.shard }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: passed-browser-${{ matrix.shard }}
+          path: ${{ runner.temp }}/browser-${{ matrix.shard }}
+          if-no-files-found: error
+          overwrite: true
+
+  # The required check: passes when every shard passed, by the matrix's result and by each shard's
+  # mark (as `backend-test`).
+  browser:
+    needs: [browser-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        env:
+          SHARDS: ${{ needs.browser-shard.result }}
+        run: test "$SHARDS" = success
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: passed-browser-*
+          path: passed
+          merge-multiple: true
+      - run: ls passed/browser-{1,2,3,4}
 
   # M4 criterion 1: the demo event played in the browser, the released games by their digests
   # (M4-Task-Plan.md Task 20; backend/tests/browser/test_demo_event.py). Its steps rest on each

@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { attachSession, type SessionHooks } from "@/api/client";
 import { changePassword as sendChange, login as sendLogin, logout as sendLogout, readSession } from "@/api/endpoints";
 import { ApiProblem } from "@/api/problem";
@@ -164,6 +165,14 @@ function createOwner() {
     read();
   }
 
+  // A page the browser kept whole and brought back holds what it held when it was left, which may
+  // be of a session that has ended since (M4 security gate, F-2). Every screen goes, and nothing
+  // shows until a read made now has decided.
+  function restored() {
+    publish({ view: { status: "loading" } });
+    hold();
+  }
+
   // A dashboard that names another user than the page shows is news of the session, as a token
   // that does (`admit`): the hold starts, unless one is up whose read is still to decide. A read
   // already out when the answer came decides nothing, as after any hold (CODE-T18-001).
@@ -289,6 +298,7 @@ function createOwner() {
   return {
     hooks,
     anotherUser,
+    restored,
     start: read,
     retry: read,
     login,
@@ -311,8 +321,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [owner] = useState(createOwner);
   useEffect(() => {
     const detach = attachSession(owner.hooks);
+    // `flushSync`: the page that was brought back is painted right after this event, so what it
+    // must not show has to be gone when the listener returns.
+    const shown = (event: PageTransitionEvent) => {
+      if (event.persisted) flushSync(owner.restored);
+    };
+    window.addEventListener("pageshow", shown);
     owner.start();
-    return detach;
+    return () => {
+      window.removeEventListener("pageshow", shown);
+      detach();
+    };
   }, [owner]);
   return <OwnerContext value={owner}>{children}</OwnerContext>;
 }

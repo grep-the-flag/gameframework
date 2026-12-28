@@ -7,37 +7,50 @@ leaves its second row unsolved, so that no solve finishes the run."""
 
 import json
 import subprocess
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, cast
 from urllib.parse import unquote, unquote_plus
 
 import pytest
-from playwright.sync_api import Locator, Page
+from playwright.sync_api import Locator, Page, Playwright
 
+from ..integration.h7.event import ROUTED_SECONDS
+from ..integration.h7.person import until
 from ..integration.h7.secret import Secret
+from ..stack.compose_cli import REQUIRED
 from .conftest import Arrives
 from .harness import (
     ACTION_MS,
     FRAMEWORK,
+    FULL_CHROMIUM,
     LOOT,
     LOOT_GAME,
     NAVIGATION_MS,
+    BrowserActionFailed,
     BrowserStack,
     Person,
     Setup,
     act,
     api,
+    chromium,
     type_into,
 )
+from .test_auth_screens import log_out
 from .test_player_page import entry_of, reaches, row_of, sees, start
 
 pytestmark = pytest.mark.browser
 
-SETUP = Setup(LOOT, roster=(("anna",), ("ben",), ("cora",)))
+SETUP = Setup(LOOT, roster=(("anna",), ("ben",), ("cora",), ("dora",)))
 
 
 def provisioned(person: Person, browser_stack: BrowserStack) -> Secret[str]:
-    """The first challenge started and active, and the flag its game was handed for this team."""
+    """The person signed in and the first challenge provisioned; gives its flag."""
     person.log_in()
+    return handed_flag(person, browser_stack)
+
+
+def handed_flag(person: Person, browser_stack: BrowserStack) -> Secret[str]:
+    """The first challenge started and active, and the flag its game was handed for this team."""
     start(person, 1)
     reaches(person, 1, "active")
     team = person.session()["team_id"]
@@ -310,3 +323,126 @@ def test_no_loot_value_is_written_anywhere(person: Arrives, browser_stack: Brows
     assert values["flag"] == flag
     written = channels_holding(recorder.seen, values)
     assert written == set()
+
+
+# --- going back after a log out (M4 security gate, F-2) -------------------------------------------
+
+# A game's page of this event: the second row's, routed while that challenge is active.
+LOFT = f"https://loft.{REQUIRED['GF_EVENT_DOMAIN']}/"
+
+# Marks a document the browser brought back whole, instead of loading it again.
+BROUGHT_BACK = """addEventListener("pageshow", (event) => {
+  if (event.persisted) window.h8BroughtBack = true;
+});"""
+
+
+@pytest.fixture
+def keeping(
+    browser_stack: BrowserStack, driver: Playwright, the_run: str
+) -> Iterator[Callable[[str], Person]]:
+    """`person`, in a browser that keeps a page that was left and brings it back whole."""
+    players = browser_stack.players
+    name = f"{browser_stack.chromium.container}-keeping"
+    with chromium(
+        name, players.network, players.proxy_address, executable=FULL_CHROMIUM
+    ) as started:
+        browser = driver.chromium.connect_over_cdp(started.endpoint)
+        yield lambda who: Person(browser.new_context(), browser_stack.accounts[who])
+        browser.close()
+
+
+def solved_with_loot(person: Person, browser_stack: BrowserStack) -> dict[str, Secret[str]]:
+    """The first challenge solved, which leaves the team its loot, and the second active, so that
+    its game has a page. Gives the loot's values, by name."""
+    person.log_in()
+    if entry_of(person, 1)["state"] != "solved":
+        flag = handed_flag(person, browser_stack)
+        challenge = entry_of(person, 1)["id"]
+        api(person.page, "POST", f"/challenges/{challenge}/flag", json={"flag": flag})
+    if entry_of(person, 2)["state"] == "startable":
+        start(person, 2)
+    reaches(person, 2, "active")
+    served = loot_of(person)
+    until(
+        "the loft to be routed",
+        lambda: person.open(LOFT).status == 200,
+        ROUTED_SECONDS,
+        not_yet=(BrowserActionFailed,),  # the edge is still taking the route
+    )
+    return {
+        "flag": served["flag"],
+        "private half": served["player_key"].part("private_key"),
+        "public half": served["player_key"].part("public_key"),
+    }
+
+
+def go_back(page: Page) -> bool:
+    """One step back in the tab's history; whether the browser brought the page back whole."""
+    act("going back", lambda: page.evaluate("history.back()"))
+    page.wait_for_timeout(2_000)
+    return bool(act("asking the page", lambda: page.evaluate("window.h8BroughtBack === true")))
+
+
+def tab_history(page: Page) -> tuple[int, list[str]]:
+    """Where the tab stands in its history, and the addresses the history holds."""
+    session = page.context.new_cdp_session(page)
+    history = act(
+        "reading the history",
+        lambda: cast(dict[str, Any], session.send("Page.getNavigationHistory")),
+    )
+    session.detach()
+    return history["currentIndex"], [entry["url"] for entry in history["entries"]]
+
+
+def shown_values(page: Page, values: dict[str, Secret[str]]) -> list[str]:
+    """The names of the values the page holds; a failure names them and shows none."""
+    body = str(act("reading the page", lambda: page.evaluate("document.body.textContent")))
+    return sorted(name for name, value in values.items() if value.value in body)
+
+
+@pytest.mark.parametrize("where", ["logged-out-here", "logged-out-in-another-tab"])
+def test_going_back_after_a_log_out_shows_nothing_of_the_loot(
+    keeping: Callable[[str], Person], browser_stack: BrowserStack, where: str
+) -> None:
+    """The next person at the same browser presses back. Nothing of the ended session's loot shows,
+    and no page of the app is brought back whole: it is never stored."""
+    dora = keeping("dora")
+    dora.context.add_init_script(BROUGHT_BACK)
+    values = solved_with_loot(dora, browser_stack)
+    page = dora.page
+
+    # The control: this browser does bring a whole page back, shown with a game's page, one of the
+    # test's own. Without it, the app's page not coming back would prove nothing.
+    dora.open(f"{LOFT}?elsewhere")
+    assert go_back(page), "the browser brought no page back"
+    assert page.url == LOFT
+
+    dora.open(f"{FRAMEWORK}/")
+    open_the_loot(page)
+    assert shown_values(page, values) == sorted(values)
+    dora.open(LOFT)
+    if where == "logged-out-here":
+        dora.open(f"{FRAMEWORK}/")
+        log_out(dora)
+        shown("the sign-in form", page.get_by_role("heading", name="Sign in"))
+    else:
+        dora.page = dora.context.new_page()
+        dora.open(f"{FRAMEWORK}/")
+        log_out(dora)
+        shown("the sign-in form", dora.page.get_by_role("heading", name="Sign in"))
+        dora.page = page
+
+    # The page that showed the loot is two steps back, behind the game: the log out replaced the
+    # entry it was made on. In the other tab it is one step back. Both are read off the tab's own
+    # history, so that a step that did not happen is not taken for a clean page.
+    back = 2 if where == "logged-out-here" else 1
+    at, entries = tab_history(page)
+    assert entries[at - back] == f"{FRAMEWORK}/loot"
+    for _ in range(back - 1):
+        go_back(page)
+    brought_back = go_back(page)
+    assert tab_history(page)[0] == at - back
+    assert shown_values(page, values) == []
+    assert not brought_back, "a page of the app was brought back whole"
+    shown("the sign-in form", page.get_by_role("heading", name="Sign in"))
+    assert page.url == f"{FRAMEWORK}/login"

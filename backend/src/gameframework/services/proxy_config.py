@@ -111,12 +111,20 @@ NO_FRAMING_MIDDLEWARE: dict[str, Any] = {
         }
     }
 }
+# M4 security gate, F-2: a browser may keep the app's document and show it again after the session
+# has ended, with what it had rendered. The build's files under /assets/ are named after their
+# content and stay cacheable; nginx answers no document under that path.
+NO_STORE = "gf-no-store"
+NO_STORE_MIDDLEWARE: dict[str, Any] = {
+    "headers": {"customResponseHeaders": {"Cache-Control": "no-store"}}
+}
 # M3 Task 20, item (i): how many connections one source holds at once on one entrypoint. A game
 # sees every player at the proxy's address and cannot tell them apart.
 CONNECTION_CAP = "gf-connection-cap"
 
 _GAME_CHAIN = [_ALLOWLIST, PROXY_SECRET_SET, FORWARD_AUTH, PROXY_SECRET_REMOVE, GAME_HYGIENE]
 _FRAMEWORK_CHAIN = [_ALLOWLIST, NO_FRAMING, FRAMEWORK_HYGIENE]
+_DOCUMENT_CHAIN = [_ALLOWLIST, NO_STORE, NO_FRAMING, FRAMEWORK_HYGIENE]
 _TCP_CHAIN = [_ALLOWLIST, CONNECTION_CAP]
 _ACTIVE = (RunStatus.running, RunStatus.paused)
 
@@ -168,8 +176,15 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
         "gf-api": _http_router(
             f"Host(`{framework_host}`) && PathPrefix(`/api/v1`)", _FRAMEWORK_CHAIN, "gf-api"
         ),
+        # The app's document, whatever the path: every other path of the host answers it.
         "gf-frontend": _http_router(
-            f"Host(`{framework_host}`) && !PathPrefix(`/api/v1`) && !PathPrefix(`/internal/`)",
+            f"Host(`{framework_host}`) && !PathPrefix(`/api/v1`) && !PathPrefix(`/internal/`)"
+            " && !PathPrefix(`/assets/`)",
+            _DOCUMENT_CHAIN,
+            "gf-frontend",
+        ),
+        "gf-frontend-assets": _http_router(
+            f"Host(`{framework_host}`) && PathPrefix(`/assets/`)",
             _FRAMEWORK_CHAIN,
             "gf-frontend",
         ),
@@ -258,6 +273,7 @@ def render_traefik_config(db: Session, settings: Settings) -> dict[str, Any]:
                 FORWARD_AUTH: copy.deepcopy(FORWARD_AUTH_MIDDLEWARE),
                 PROXY_SECRET_REMOVE: _proxy_secret_header(""),
                 NO_FRAMING: copy.deepcopy(NO_FRAMING_MIDDLEWARE),
+                NO_STORE: copy.deepcopy(NO_STORE_MIDDLEWARE),
                 **copy.deepcopy(HYGIENE_MIDDLEWARES),
             },
             "services": http_services,

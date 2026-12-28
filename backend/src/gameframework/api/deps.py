@@ -91,7 +91,9 @@ def _expiry_for_every_cookie_carried(request: Request) -> list[tuple[str, str]]:
     it down to two labels, times `Path` `/` and every prefix of the request's path at a segment
     boundary, with and without the trailing slash — each with the attributes the `__Secure-`
     prefix needs. Nothing in the `Cookie` header says which `Domain` or `Path` a value came from,
-    so the server addresses all of them. Only the first `EXPIRED_PATH_SEGMENTS` segments are
+    so the server addresses all of them, and each a second time with `Partitioned`: a browser keeps
+    a partitioned cookie apart from an unpartitioned one of the same name, `Domain` and `Path`, and
+    a page can plant either (ADR-0007). Only the first `EXPIRED_PATH_SEGMENTS` segments are
     enumerated: the response's size is not the request's to choose."""
     labels = (request.url.hostname or "").lower().rstrip(".").split(".")
     domains = [".".join(labels[start:]) for start in range(max(1, len(labels) - 1))]
@@ -112,7 +114,12 @@ def _expiry_for_every_cookie_carried(request: Request) -> list[tuple[str, str]]:
                 secure=True,
                 samesite="lax",
             )
-    return [("set-cookie", value) for value in scratch.headers.getlist("set-cookie")]
+    # Written into the header's text: Starlette refuses `partitioned=True` before Python 3.14.
+    return [
+        ("set-cookie", each)
+        for value in scratch.headers.getlist("set-cookie")
+        for each in (value, f"{value}; Partitioned")
+    ]
 
 
 def refuse_ambiguous_session(

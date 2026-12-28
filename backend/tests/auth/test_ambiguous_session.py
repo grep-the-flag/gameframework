@@ -6,7 +6,8 @@ Expiring only the server's own cookie would leave a duplicate planted at another
 browser's only session — a silent switch into somebody else's account. So the sessions are
 revoked server-side, and the expiry covers every `Domain` the request's host could have received
 a cookie for (the host and each parent down to two labels) times every `Path` its own path could
-have matched (`/` and each prefix at a segment boundary, with and without the trailing slash).
+have matched (`/` and each prefix at a segment boundary, with and without the trailing slash) —
+each of them a second time with `Partitioned`.
 
 Forward-auth revokes the same way and keeps its one `403` denial, without `Set-Cookie`.
 """
@@ -52,11 +53,11 @@ def _live(db_session: Session, sid: uuid.UUID) -> bool:
     return db_session.get(SessionModel, sid) is not None
 
 
-def _expired(response: Any) -> set[tuple[str, str]]:
-    """(Domain, Path) of every Set-Cookie expiring the session's name; each must carry what the
-    `__Secure-` prefix needs and actually expire. Beside them the one expiry of the binding, which
-    is host-only and at `/` (api-surface.md §2.2) and so has one place to be."""
-    pairs: set[tuple[str, str]] = set()
+def _expired(response: Any) -> set[tuple[str, str, bool]]:
+    """(Domain, Path, `Partitioned`) of every Set-Cookie expiring the session's name; each must
+    carry what the `__Secure-` prefix needs and actually expire. Beside them the one expiry of the
+    binding, which is host-only and at `/` (api-surface.md §2.2) and so has one place to be."""
+    pairs: set[tuple[str, str, bool]] = set()
     bindings = 0
     for header in response.headers.get_list("set-cookie"):
         name, _, rest = header.partition("=")
@@ -72,7 +73,7 @@ def _expired(response: Any) -> set[tuple[str, str]]:
             bindings += 1
             continue
         assert name == SESSION_COOKIE_NAME, header
-        pairs.add((attributes["domain"], attributes["path"]))
+        pairs.add((attributes["domain"], attributes["path"], "partitioned" in attributes))
     assert bindings == 1, response.headers.get_list("set-cookie")
     return pairs
 
@@ -102,7 +103,13 @@ def test_the_401_expires_every_domain_and_path_the_request_can_have_carried(
         for prefix in ("/api", "/api/v1", "/api/v1/auth", "/api/v1/auth/session")
         for slash in ("", "/")
     ]
-    assert _expired(response) == {(domain, path) for domain in domains for path in paths}
+    # Each a second time with `Partitioned`: a browser keeps a partitioned cookie apart.
+    assert _expired(response) == {
+        (domain, path, kept_apart)
+        for domain in domains
+        for path in paths
+        for kept_apart in (False, True)
+    }
 
 
 @pytest.mark.parametrize("depth", [SEGMENTS, SEGMENTS + 1])
@@ -123,13 +130,13 @@ def test_the_expiry_enumerates_at_most_the_first_sixteen_path_segments(depth: in
         }
     )
 
-    expired: set[tuple[str, str]] = set()
+    expired: set[tuple[str, str, bool]] = set()
     for _, value in _expiry_for_every_cookie_carried(request):
         attributes = {
             key.strip(): attribute.strip()
             for key, _, attribute in (part.partition("=") for part in value.split(";")[1:])
         }
-        expired.add((attributes["Domain"], attributes["Path"]))
+        expired.add((attributes["Domain"], attributes["Path"], "Partitioned" in attributes))
 
     paths = ["/"] + [
         prefix + slash
@@ -137,7 +144,12 @@ def test_the_expiry_enumerates_at_most_the_first_sixteen_path_segments(depth: in
         for slash in ("", "/")
     ]
     domains = [".app.event.example.com", ".event.example.com", ".example.com"]
-    assert expired == {(domain, path) for domain in domains for path in paths}
+    assert expired == {
+        (domain, path, kept_apart)
+        for domain in domains
+        for path in paths
+        for kept_apart in (False, True)
+    }
 
 
 @pytest.mark.parametrize("path", ["/api/v1/auth/session", "/api/v1/auth/csrf"])

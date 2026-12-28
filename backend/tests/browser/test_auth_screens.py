@@ -200,6 +200,33 @@ def test_script_reads_no_session(person: Arrives) -> None:
     assert act("reading document.cookie", lambda: visitor.page.evaluate("document.cookie")) == ""
 
 
+def test_a_partitioned_cookie_a_game_planted_goes_with_the_refusal(
+    person: Arrives, browser_stack: BrowserStack
+) -> None:
+    """ADR-0007 (M4 security gate, F-1): a game's page plants a partitioned cookie of the session's
+    name on the dashboard's path. A browser keeps it apart from the unpartitioned one, so only an
+    expiry that names the attribute takes it: after the one refusal, one login is enough."""
+    visitor = person("emil")
+    visitor.log_in()
+    visitor.start_the_game(browser_stack.game)  # leaves the page on the game's host
+    plant = f"{SESSION}=planted; Domain={COOKIE_DOMAIN}; Path=/api/v1/dashboard; Secure"
+    act("planting", lambda: visitor.page.evaluate(f"document.cookie = '{plant}; Partitioned'"))
+
+    def sessions() -> list[str]:
+        held = visitor.context.cookies()
+        return sorted(str(each.get("path")) for each in held if each.get("name") == SESSION)
+
+    assert sessions() == ["/", "/api/v1/dashboard"]
+    visitor.open(f"{FRAMEWORK}/privacy")
+    refused = fetch(visitor.page, "GET", f"{API}/dashboard/player")
+    assert (refused.status, refused.json()["code"]) == (401, "session_cookie_ambiguous")
+    assert sessions() == []
+
+    sign_in(visitor, visitor.account.name, visitor.account.password)
+    at(visitor.page, "/")
+    assert fetch(visitor.page, "GET", f"{API}/dashboard/player").status == 200
+
+
 def test_a_change_request_carries_the_token_and_one_without_is_refused(person: Arrives) -> None:
     """A mutating request of the page carries `X-CSRF-Token`; the same request sent without one is
     refused `403 csrf_token_invalid`, and the session is not harmed by it."""

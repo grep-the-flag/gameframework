@@ -37,8 +37,11 @@ def test_the_session_names_its_own_caller_and_no_other(
         "Grace",
     )
     assert grace_read.json()["preferred_language"] == "de"
-    assert "grace" not in ada_read.text.lower()
-    assert "ada" not in grace_read.text.lower()
+    assert ada_read.json()["user_id"] == str(ada.id)
+    assert grace_read.json()["user_id"] == str(grace.id)
+    # An id is random hex and can spell "ada": the caller's own is set aside before the search.
+    assert "grace" not in ada_read.text.lower().replace(str(ada.id), "")
+    assert "ada" not in grace_read.text.lower().replace(str(grace.id), "")
 
 
 def test_a_restricted_session_reads_the_same_three_fields(

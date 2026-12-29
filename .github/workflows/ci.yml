@@ -157,6 +157,7 @@ jobs:
               tests/solve/test_solve.py
               tests/solve/test_solve_race.py
               tests/stack/test_frontend_toolchain.py
+              tests/stack/test_postgres_pin.py
               tests/teams/test_freeze_and_captain.py
               tests/test_cli.py
               tests/users/test_erasure_export.py
@@ -170,7 +171,7 @@ jobs:
         working-directory: backend
     services:
       postgres:
-        image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_USER: gameframework
           POSTGRES_PASSWORD: gameframework

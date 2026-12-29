@@ -257,7 +257,7 @@ class MatrixRow:
     audited: bool
     skip_milestone: str | None = None
     """`None` for a row active in M2. Otherwise the milestone that ships
-    the route (`"M3"`, `"M5"`, `"M6"`) — `test_generated.py` skips it and
+    the route (`"M5"`, `"M6"`) — `test_generated.py` skips it and
     that milestone's own Task 18-equivalent step unskips rather than
     re-derives (M2-Task-Plan.md Task 18)."""
     lifecycle_refusal_untested: bool = False
@@ -1237,7 +1237,7 @@ MATRIX: list[MatrixRow] = [
         scoped_id_field=None,
         lifecycle=frozenset({RunStatus.created}),
         audited=True,
-        skip_milestone="M3",  # Implementation-Plan.md §M3, port/resources overrides
+        skip_milestone="M5",  # Implementation-Plan.md §M5 item 12, port/resources overrides
     ),
     MatrixRow(
         name="minigames_resources_override",
@@ -1256,7 +1256,7 @@ MATRIX: list[MatrixRow] = [
         scoped_id_field=None,
         lifecycle=frozenset({RunStatus.created}),
         audited=True,
-        skip_milestone="M3",
+        skip_milestone="M5",
     ),
     # `lifecycle=None` on the four rows below is a placeholder, not a
     # reading of "any" — none of §2.6's prose for `keep`/`legal-hold`/
